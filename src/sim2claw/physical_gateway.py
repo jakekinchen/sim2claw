@@ -2122,6 +2122,58 @@ def probe_reduced_arm_elbow(
     )
 
 
+def probe_full_arm_elbow(
+    port: str,
+    expected_serial_number: str,
+    *,
+    raw_limits: tuple[int, int],
+    expected_homing_offset: int,
+    peer_calibrations: dict[int, tuple[tuple[int, int], int]],
+    camera_guard: Callable[[], None],
+    goal_offset_raw: int = 0,
+    observation_seconds: int = 1,
+    upstream_witness: bool = False,
+    admission_only: bool = False,
+    sleep: SleepFunction = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Probe elbow 3 with the whole arm connected and the other five joints passive.
+
+    Only elbow 3 may receive writes. Peers 1, 2, 4, 5 and 6 must each match
+    their declared stored limits and offset, stay torque off, stationary and
+    healthy, and are read as bus witnesses. Steps are limited to 57 counts
+    (about 5 degrees) at output setting 50. raw_limits must equal the elbow's
+    stored limits and must contain its present position: a servo whose
+    position lies outside its stored limits is refused before any write,
+    because a current-position goal would then not be a stationary command.
+    Stored limits are not evidence of the mechanical range of a reassembled
+    joint; the caller establishes that separately. admission_only performs
+    every check and returns without sending any write.
+    """
+    if (not isinstance(peer_calibrations, dict) or set(peer_calibrations) != {1, 2, 4, 5, 6}
+            or type(goal_offset_raw) is not int or abs(goal_offset_raw) > 57):
+        raise PhysicalGatewayError("Full arm requires explicit calibration for peers 1, 2, 4, 5 and 6 and steps within 57 counts.")
+    for peer, calibration in peer_calibrations.items():
+        if (type(peer) is not int or not isinstance(calibration, tuple) or len(calibration) != 2
+            or not isinstance(calibration[0], tuple) or len(calibration[0]) != 2
+            or any(type(v) is not int for v in (*calibration[0], calibration[1]))
+            or not 0 <= calibration[0][0] < calibration[0][1] <= 4095
+            or not -2047 <= calibration[1] <= 2047):
+            raise PhysicalGatewayError("Invalid full-arm peer calibration.")
+    return _probe_bounded_servo_position(
+        port, expected_serial_number, raw_limits=raw_limits,
+        expected_homing_offset=expected_homing_offset, camera_guard=camera_guard,
+        output_limit=50, servo_id=3, goal_offset_raw=goal_offset_raw,
+        passive_peer_calibrations=dict(peer_calibrations),
+        observation_seconds=observation_seconds, upstream_witness=upstream_witness,
+        admission_only=admission_only, sleep=sleep, clock=clock,
+    )
+
+
+class _AdmissionComplete(Exception):
+    """Internal: every admission check passed and no write was requested."""
+
+
 def _probe_bounded_servo_position(
     port: str,
     expected_serial_number: str,
@@ -2136,6 +2188,7 @@ def _probe_bounded_servo_position(
     passive_peer_calibrations: dict[int, tuple[tuple[int, int], int]] | None = None,
     observation_seconds: int = 1,
     upstream_witness: bool = False,
+    admission_only: bool = False,
     sleep: SleepFunction = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
@@ -2174,6 +2227,7 @@ def _probe_bounded_servo_position(
         or not callable(camera_guard)
         or type(upstream_witness) is not bool
         or (upstream_witness and (not peers or goal_offset_raw != 0 or observation_seconds != 1))
+        or type(admission_only) is not bool
     ):
         raise PhysicalGatewayError("Invalid isolated hold identity, limits, or camera guard.")
     matches = [p for p in list_ports.comports() if p.device == port
@@ -2197,9 +2251,13 @@ def _probe_bounded_servo_position(
     if peers:
         report.update(schema_version="sim2claw.reduced_arm_elbow_probe.v1",
                       proof_class="physical_reduced_load_elbow_diagnostic",
-                      expected_connected_ids=[1, 2, 3], passive_peer_samples=[],
+                      expected_connected_ids=sorted([servo_id, *peers]), passive_peer_samples=[],
                       passive_peers_before={}, passive_peers_after={},
                       upstream_witness=upstream_witness, upstream_witness_samples=[])
+    if len(peers) == 5:
+        report.update(schema_version="sim2claw.full_arm_elbow_probe.v1",
+                      proof_class="physical_full_arm_elbow_diagnostic")
+    report["admission_only"] = admission_only
     report["requested_offset_raw"] = goal_offset_raw
     report["unloaded_sweep"] = unloaded_sweep
     report["observation_seconds"] = observation_seconds
@@ -2305,7 +2363,8 @@ def _probe_bounded_servo_position(
                "current_raw": signed(word(data, 13), 15), "status": data[9], "moving": data[10]}
         report["passive_peer_samples"].append(row)
         limits, offset = peers[peer]
-        if (control[0] != 0 or word(control, 8) != 1000 or row["status"] or row["moving"]
+        ceiling = 500 if peer == 6 else 1000  # Stock SO-101 gripper ceiling is half.
+        if (control[0] != 0 or word(control, 8) != ceiling or row["status"] or row["moving"]
             or abs(row["current_raw"]) > 50 or not 10.5 <= row["voltage_volts"] <= 12.6
             or not limits[0] <= row["position_raw"] <= limits[1]
             or (peer in peer_anchors and abs(row["position_raw"] - peer_anchors[peer]) > 3)
@@ -2316,7 +2375,7 @@ def _probe_bounded_servo_position(
             if (configuration[:2] != [3, 9] or word(configuration, 3) != 777
                 or configuration[5] != peer or configuration[33] != 0
                 or (word(configuration, 9), word(configuration, 11)) != limits
-                or signed(word(configuration, 31), 11) != offset or word(configuration, 16) != 1000):
+                or signed(word(configuration, 31), 11) != offset or word(configuration, 16) != ceiling):
                 raise PhysicalGatewayError("Passive peer identity/calibration/mode mismatch.")
             row["persistent"] = configuration
         return row
@@ -2344,7 +2403,8 @@ def _probe_bounded_servo_position(
             raise PhysicalGatewayError("Upstream witness guard tripped.", details=row)
         return row
 
-    witness_order = sorted(peers, reverse=True)  # Nearest upstream neighbour first.
+    # Bus neighbours first (upstream before downstream), then outward.
+    witness_order = sorted(peers, key=lambda peer: (abs(peer - servo_id), peer))
 
     try:
         camera_guard()
@@ -2374,6 +2434,11 @@ def _probe_bounded_servo_position(
         original_limit = word(control, 8)
         if control[0] != 0 or original_limit != 1000 or word(persistent, 16) != 1000:
             raise PhysicalGatewayError("Isolated hold requires torque off and original limits 1000.")
+        present = signed(word(read_bytes(56, 15)), 15)
+        if not raw_limits[0] <= present <= raw_limits[1]:
+            # A goal equal to this position is not a stationary command for the servo.
+            raise PhysicalGatewayError("Present position is outside the stored position limits.", details={
+                "position_raw": present, "stored_limits": list(raw_limits)})
         first = feedback("stationary_check")
         sleep(0.05)
         second = feedback("stationary_check")
@@ -2385,6 +2450,9 @@ def _probe_bounded_servo_position(
             raise PhysicalGatewayError("Isolated probe offset would exceed calibration.")
         report["anchor_raw"] = anchor
         report["target_raw"] = target
+        if admission_only:
+            report["status"] = "admission_only_completed"
+            raise _AdmissionComplete
         stage = "setting"
         if output_limit != original_limit:
             write_value(48, output_limit)
@@ -2442,6 +2510,8 @@ def _probe_bounded_servo_position(
         report["observed_final_delta_raw"] = row["position_raw"] - anchor
         report["status"] = ("three_second_position_probe_completed" if observation_seconds == 3
                             else "one_second_position_probe_completed" if goal_offset_raw else "one_second_hold_completed")
+    except _AdmissionComplete:
+        pass
     except Exception as exc:
         report.update(error=str(exc), error_details=getattr(exc, "details", None), error_monotonic=clock())
     finally:
