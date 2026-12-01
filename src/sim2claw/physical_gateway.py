@@ -15,6 +15,7 @@ from typing import Any, Callable
 
 import numpy as np
 
+from .gravity_lag import GravityLagCompensator, GravityLagModel
 from .scene import ROBOT_JOINTS
 
 
@@ -32,6 +33,14 @@ WRIST_ROLL_TRACKING_ERROR_LIMIT_DEG = 8.0
 GRIPPER_TRACKING_ERROR_LIMIT = 12.0
 BODY_STALL_ERROR_DEG = 3.0
 GRIPPER_STALL_ERROR = 6.0
+# A command within this margin of its tracking-error limit is pinned there:
+# the joint is not following, whatever load a gravity-lag model predicts.
+STALL_PINNED_MARGIN_DEG = 0.5
+# The largest lag a gravity-lag model may excuse. It stays a further margin
+# below the pinned band so that a normal lag is never mistaken for a pin.
+GRAVITY_LAG_MAXIMUM_LEAD_DEG = (
+    BODY_TRACKING_ERROR_LIMIT_DEG - 2.0 * STALL_PINNED_MARGIN_DEG
+)
 MAX_CONTROL_INTERVAL_SECONDS = 0.1
 CURRENT_TELEMETRY_HZ = 5.0
 # The Feetech bus can occasionally miss a single group-read response while the
@@ -348,9 +357,32 @@ class SO101PhysicalGateway:
         torque_enable_order: tuple[str, ...] | None = None,
         verify_arm_goal_readback: bool = False,
         position_write_mode: str = "sync",
+        gravity_lag_model: GravityLagModel | None = None,
+        compensate_gravity_lag: bool = False,
     ):
         if identity.leader_port == identity.follower_port:
             raise PhysicalGatewayError("Leader and follower must use distinct buses.")
+        if compensate_gravity_lag and gravity_lag_model is None:
+            raise PhysicalGatewayError(
+                "Gravity compensation requires a gravity-lag model."
+            )
+        if (
+            gravity_lag_model is not None
+            and gravity_lag_model.maximum_lead_degrees > GRAVITY_LAG_MAXIMUM_LEAD_DEG
+        ):
+            raise PhysicalGatewayError(
+                "Gravity-lag lead cap must not exceed "
+                f"{GRAVITY_LAG_MAXIMUM_LEAD_DEG:.1f} degrees, clear of the "
+                "tracking-error limit."
+            )
+        # With a model, the lag a joint needs to carry its own weight is not
+        # counted as a stall. Compensation additionally leads precompiled
+        # targets that lift by that lag, so the joint arrives where it was
+        # asked to go. Leader targets and zero-displacement holds are never
+        # led: an operator closes that loop, and a hold is its anchor exactly.
+        self.gravity_lag_model = gravity_lag_model
+        self.compensate_gravity_lag = bool(compensate_gravity_lag)
+        self.gravity_lag_compensator: GravityLagCompensator | None = None
         self.identity = identity
         self.leader, self.follower = device_factory(identity)
         self.sleep = sleep
@@ -410,6 +442,39 @@ class SO101PhysicalGateway:
         self.connected = False
         self.zero_displacement_arm_target: np.ndarray | None = None
         self.live_anchored_setup_only = False
+
+    def _restart_gravity_compensation(self) -> None:
+        """Begin each armed session with no lead; it builds only as joints lift.
+
+        Travel is measured from the command the session starts at.
+        """
+        self.gravity_lag_compensator = (
+            self.gravity_lag_model.compensator(self.previous_command)
+            if self.compensate_gravity_lag and self.gravity_lag_model is not None
+            else None
+        )
+
+    @staticmethod
+    def _gravity_lag(evaluate: Callable[[], np.ndarray]) -> np.ndarray:
+        """Evaluate the model, turning its failure into a gateway fault."""
+        try:
+            return evaluate()
+        except Exception as error:
+            raise PhysicalGatewayError(
+                "Gravity-lag model could not evaluate this pose; the caller "
+                "must release torque."
+            ) from error
+
+    def _gravity_lag_settings(self) -> dict[str, Any]:
+        model = self.gravity_lag_model
+        return {
+            "gravity_lag_stall_allowance": model is not None,
+            "gravity_lag_compensation": self.compensate_gravity_lag,
+            "gravity_lag_model_id": None if model is None else model.model_id,
+            "gravity_lag_config_sha256": (
+                None if model is None else model.config_sha256
+            ),
+        }
 
     def _calibrated_position_limits(self) -> tuple[np.ndarray, np.ndarray]:
         calibration = getattr(self.follower, "calibration", None)
@@ -542,6 +607,7 @@ class SO101PhysicalGateway:
         self.previous_command = follower.copy()
         self.previous_elapsed_seconds = 0.0
         self.previous_time = self.clock()
+        self._restart_gravity_compensation()
         registration = paired_pose_registration_report(leader, follower)
 
         current = self._read_optional("Present_Current")
@@ -713,6 +779,7 @@ class SO101PhysicalGateway:
             "torque_enable_order": list(self.torque_enable_order),
             "arm_goal_readback": self.arm_goal_readback,
             "position_write_mode": self.position_write_mode,
+            **self._gravity_lag_settings(),
             **registration,
             **registration_state,
         }
@@ -813,6 +880,7 @@ class SO101PhysicalGateway:
         self.previous_command = settled_command_anchor.copy()
         self.previous_elapsed_seconds = 0.0
         self.previous_time = self.clock()
+        self._restart_gravity_compensation()
         self.stall_anchor_actual = settled.copy()
         self.stall_started_at[:] = np.nan
         self.stall_command_direction[:] = 0.0
@@ -826,6 +894,7 @@ class SO101PhysicalGateway:
         return {
             "schema_version": GATEWAY_SCHEMA,
             "control_mode": "live_anchored_setup_only",
+            **self._gravity_lag_settings(),
             "follower_port": self.identity.follower_port,
             "follower_calibration_sha256": (
                 self.identity.follower_calibration_sha256
@@ -1345,8 +1414,32 @@ class SO101PhysicalGateway:
                 upper_limits=self.upper_limits,
             )
         control_dt = max(0.0, elapsed_seconds - self.previous_elapsed_seconds)
+        # The goal is what the servo is asked for. A precompiled target is
+        # led by the gravity lag where a joint lifts and compensation is on.
+        # With no lead the goal is the requested array itself, byte for byte.
+        # The lead is worked out on a copy of the compensator and kept only
+        # once its command has been sent.
+        goal = requested
+        gravity_compensation: np.ndarray | None = None
+        gravity_compensation_limited = False
+        advanced_compensator: GravityLagCompensator | None = None
+        if self.gravity_lag_compensator is not None:
+            gravity_compensation = np.zeros(len(ROBOT_JOINTS), dtype=np.float64)
+            if exact_precompiled:
+                trial = self.gravity_lag_compensator.copy()
+                gravity_lead = self._gravity_lag(
+                    lambda: trial.step(
+                        requested, min(control_dt, MAX_CONTROL_INTERVAL_SECONDS)
+                    )
+                )
+                advanced_compensator = trial
+                if np.any(gravity_lead):
+                    led = requested + gravity_lead
+                    goal = np.clip(led, self.lower_limits, self.upper_limits)
+                    gravity_compensation_limited = not np.array_equal(goal, led)
+                    gravity_compensation = goal - requested
         command, rate_limits, tracking_limits = slew_limited_target(
-            requested,
+            goal,
             self.previous_command,
             self.previous_actual,
             control_dt,
@@ -1354,14 +1447,14 @@ class SO101PhysicalGateway:
             upper_limits=self.upper_limits,
             elbow_tracking_error_limit_degrees=elbow_tracking_limit,
         )
-        if exact_precompiled and not _same_float64_bytes(command, requested):
-            requested_command_delta = requested - self.previous_command
+        if exact_precompiled and not _same_float64_bytes(command, goal):
+            requested_command_delta = goal - self.previous_command
             requested_command_delta[4] = shortest_delta_degrees(
-                float(requested[4]), float(self.previous_command[4])
+                float(goal[4]), float(self.previous_command[4])
             )
-            requested_tracking_delta = requested - self.previous_actual
+            requested_tracking_delta = goal - self.previous_actual
             requested_tracking_delta[4] = shortest_delta_degrees(
-                float(requested[4]), float(self.previous_actual[4])
+                float(goal[4]), float(self.previous_actual[4])
             )
             exact_target_is_safe = (
                 np.all(
@@ -1371,23 +1464,25 @@ class SO101PhysicalGateway:
                 )
                 and np.all(np.abs(requested_tracking_delta) <= tracking_limits)
                 and np.array_equal(
-                    np.clip(requested, self.lower_limits, self.upper_limits),
-                    requested,
+                    np.clip(goal, self.lower_limits, self.upper_limits),
+                    goal,
                 )
             )
             if exact_target_is_safe:
                 # Reuse the preregistered bytes after independently confirming
                 # every rate, tracking, and calibrated-position constraint.
-                command = requested.copy()
+                command = goal.copy()
         if (zero_displacement_hold or exact_precompiled) and not _same_float64_bytes(
-            command, requested
+            command, goal
         ):
+            if zero_displacement_hold:
+                subject = "Zero-displacement hold"
+            elif goal is requested:
+                subject = "Precompiled exact target"
+            else:
+                subject = "Precompiled exact target with its gravity lead"
             raise PhysicalGatewayError(
-                (
-                    "Zero-displacement hold"
-                    if zero_displacement_hold
-                    else "Precompiled exact target"
-                )
+                subject
                 + " would require rate limiting, clamping, or correction; "
                 "the current sample was not sent."
             )
@@ -1395,20 +1490,22 @@ class SO101PhysicalGateway:
         sent = action_vector(self._send_follower_action(_position_dict(command)))
         command_call_completed_monotonic = self.clock()
         if (zero_displacement_hold or exact_precompiled) and not _same_float64_bytes(
-            sent, requested
+            sent, goal
         ):
             raise PhysicalGatewayError(
                 "Gateway did not report the exact "
                 + ("hold target" if zero_displacement_hold else "precompiled target")
                 + " as sent; torque will be released."
             )
+        if advanced_compensator is not None:
+            self.gravity_lag_compensator = advanced_compensator
         actual = self._motion_read("follower position", self.follower.get_observation)
         position_read_completed_monotonic = self.clock()
         _finite(sent, "follower command")
 
-        requested_sent_delta = requested - sent
+        requested_sent_delta = goal - sent
         requested_sent_delta[4] = shortest_delta_degrees(
-            float(requested[4]),
+            float(goal[4]),
             float(sent[4]),
         )
         rate_limited_joints = np.abs(requested_sent_delta) > 1e-6
@@ -1427,6 +1524,26 @@ class SO101PhysicalGateway:
             dtype=np.float64,
         )
         stall_candidates = np.abs(sent_actual_delta) > stall_thresholds
+        # A proportional-only servo carries its own weight by sitting behind
+        # its command, so that much lag is normal while lifting or holding.
+        # Only error beyond it counts toward a stall. The allowance never
+        # applies to a joint being pushed the way gravity already pulls it,
+        # nor to a command pinned at its tracking limit: there the joint has
+        # stopped following, and no modelled load explains that.
+        gravity_lifting_lead: np.ndarray | None = None
+        gravity_excess_error: np.ndarray | None = None
+        if self.gravity_lag_model is not None:
+            model = self.gravity_lag_model
+            gravity_lifting_lead = self._gravity_lag(
+                lambda: model.lifting_lead_degrees(actual)
+            )
+            gravity_excess_error = sent_actual_delta - gravity_lifting_lead
+            pinned = np.abs(sent_actual_delta) >= (
+                tracking_limits - STALL_PINNED_MARGIN_DEG
+            )
+            stall_candidates &= (
+                np.abs(gravity_excess_error) > stall_thresholds
+            ) | pinned
         # A position-controlled gripper is expected to retain an object at a
         # steady offset from its requested closed position. Treating that
         # contact deflection as a motion stall releases every joint and drops
@@ -1587,6 +1704,16 @@ class SO101PhysicalGateway:
             },
             "gripper_contact_hold": gripper_contact_hold,
             "gripper_contact_deflection": float(abs(sent_actual_delta[5])),
+            "gravity_lifting_lead_degrees": (
+                None if gravity_lifting_lead is None else gravity_lifting_lead.tolist()
+            ),
+            "gravity_excess_error_degrees": (
+                None if gravity_excess_error is None else gravity_excess_error.tolist()
+            ),
+            "gravity_compensation_degrees": (
+                None if gravity_compensation is None else gravity_compensation.tolist()
+            ),
+            "gravity_compensation_limited": gravity_compensation_limited,
             "zero_displacement_hold": zero_displacement_hold,
             "precompiled_exact_action": exact_precompiled,
             "zero_displacement_target_source": (
@@ -1854,12 +1981,14 @@ class SO101PhysicalGateway:
         self.previous_command = registered_follower.copy()
         self.previous_elapsed_seconds = 0.0
         self.previous_time = self.clock()
+        self._restart_gravity_compensation()
         self.stall_anchor_actual = registered_follower.copy()
         self.stall_started_at[:] = np.nan
         self.stall_command_direction[:] = 0.0
         return {
             **sync,
             "control_mode": "continuous_sync_countdown_relative_teleoperation",
+            **self._gravity_lag_settings(),
             "server_owned_prestart_sequence": True,
             "single_gateway_session": True,
             "countdown_seconds": float(countdown_seconds),

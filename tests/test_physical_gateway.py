@@ -5,6 +5,7 @@ from typing import Any
 
 import numpy as np
 
+from sim2claw.gravity_lag import GravityLagModel
 from sim2claw.physical_gateway import (
     BODY_EXCURSION_LIMIT_DEG,
     BUS_READ_RETRIES,
@@ -797,6 +798,501 @@ class PhysicalGatewayTest(unittest.TestCase):
             )
         self.assertEqual(raised.exception.details["limiting_joint"], "shoulder_lift")
         self.assertFalse(self.follower.bus.torque)
+
+
+ELBOW = ROBOT_JOINTS.index("elbow_flex")
+
+
+class GravityLoadedFollower(FakeFollower):
+    """A follower whose elbow carries a gravity load on a soft position loop.
+
+    Negative elbow motion is lifting. The elbow lifts only once the command
+    leads it by ``lag`` degrees and then settles that far behind it. It
+    lowers with the command, and holds anywhere in between.
+    """
+
+    lag = 3.6
+
+    def send_action(self, action: dict[str, float]) -> dict[str, float]:
+        requested = np.asarray(
+            [action[f"{joint}.pos"] for joint in ROBOT_JOINTS],
+            dtype=np.float64,
+        )
+        self.command_history.append(requested.copy())
+        if self.bus.torque:
+            moved = requested.copy()
+            elbow = float(self.values[ELBOW])
+            if requested[ELBOW] < elbow - self.lag:
+                moved[ELBOW] = requested[ELBOW] + self.lag
+            elif requested[ELBOW] <= elbow:
+                moved[ELBOW] = elbow
+            self.values = moved
+        return _action(requested)
+
+
+def _elbow_lag_model(
+    elbow_torque: float = -0.9, **overrides: Any
+) -> GravityLagModel:
+    """Elbow lifting lead of ``elbow_torque / 0.25`` degrees at every pose."""
+
+    torque = np.zeros(6, dtype=np.float64)
+    torque[ELBOW] = elbow_torque
+    return GravityLagModel(
+        holding_torque=lambda _pose: torque.copy(),
+        stiffness_newton_metres_per_degree=(0.0, 0.25, 0.25, 0.25, 0.0, 0.0),
+        **{
+            "maximum_lead_degrees": 5.0,
+            "lead_slew_degrees_per_second": 20.0,
+            "direction_deadband_degrees": 0.25,
+            **overrides,
+        },
+    )
+
+
+class GravityLagGatewayTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.leader = FakeLeader(np.zeros(6, dtype=np.float64))
+        self.follower: FakeFollower = GravityLoadedFollower(
+            np.zeros(6, dtype=np.float64)
+        )
+        self.identity = GatewayIdentity(
+            leader_port="leader",
+            follower_port="follower",
+            leader_calibration_sha256="a" * 64,
+            follower_calibration_sha256="b" * 64,
+        )
+
+    def factory(self, _identity: GatewayIdentity) -> tuple[Any, Any]:
+        return self.leader, self.follower
+
+    def gateway(self, **options: Any) -> SO101PhysicalGateway:
+        return SO101PhysicalGateway(
+            self.identity,
+            device_factory=self.factory,
+            sleep=lambda _seconds: None,
+            **options,
+        )
+
+    def test_steady_gravity_lag_trips_the_stall_guard_without_a_model(self) -> None:
+        gateway = self.gateway()
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        self.leader.values[ELBOW] = -5.0
+        with self.assertRaisesRegex(PhysicalGatewayError, "no measurable progress"):
+            for index in range(1, 140):
+                gateway.sample(index / 20)
+        self.assertAlmostEqual(float(self.follower.values[ELBOW]), -1.4)
+        gateway.close()
+
+    def test_steady_gravity_lag_is_not_a_stall_with_a_model(self) -> None:
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model())
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        self.leader.values[ELBOW] = -5.0
+        sample: dict[str, Any] = {}
+        for index in range(1, 140):
+            sample = gateway.sample(index / 20)
+
+        self.assertFalse(sample["stalled"])
+        self.assertEqual(sample["stalled_joints"], [])
+        self.assertAlmostEqual(sample["leader_follower_error_degrees"][ELBOW], -3.6)
+        self.assertAlmostEqual(sample["gravity_lifting_lead_degrees"][ELBOW], -3.6)
+        self.assertAlmostEqual(sample["gravity_excess_error_degrees"][ELBOW], 0.0)
+        self.assertTrue(self.follower.bus.torque)
+        gateway.close()
+
+    def test_blocked_lift_still_fails_closed_with_a_model(self) -> None:
+        self.follower = FakeFollower(np.zeros(6, dtype=np.float64))
+        self.follower.frozen_indices.add(ELBOW)
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model(-0.5))
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        # The command stops 6 degrees ahead of the blocked elbow. Gravity
+        # explains 2 of them; the other 4 are a real stall.
+        self.leader.values[ELBOW] = -20.0
+        with self.assertRaisesRegex(PhysicalGatewayError, "no measurable progress"):
+            for index in range(1, 140):
+                gateway.sample(index / 20)
+        gateway.close()
+        self.assertFalse(self.follower.bus.torque)
+
+    def test_blocked_lift_fails_closed_even_where_the_lag_is_large(self) -> None:
+        # Lead 3.6: the command pins 6 degrees ahead of the blocked elbow,
+        # only 2.4 beyond gravity. A pinned command is a stall regardless.
+        self.follower = FakeFollower(np.zeros(6, dtype=np.float64))
+        self.follower.frozen_indices.add(ELBOW)
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model())
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        self.leader.values[ELBOW] = -20.0
+        with self.assertRaisesRegex(PhysicalGatewayError, "no measurable progress"):
+            for index in range(1, 140):
+                gateway.sample(index / 20)
+        gateway.close()
+
+    def test_a_model_that_overstates_gravity_cannot_remove_the_stall_guard(
+        self,
+    ) -> None:
+        self.follower = FakeFollower(np.zeros(6, dtype=np.float64))
+        self.follower.frozen_indices.add(ELBOW)
+        # Torque far beyond anything real: the lead sits at its 5 degree cap.
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model(-50.0))
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        self.leader.values[ELBOW] = -20.0
+        with self.assertRaisesRegex(PhysicalGatewayError, "no measurable progress"):
+            for index in range(1, 140):
+                gateway.sample(index / 20)
+        gateway.close()
+
+    def test_a_lead_cap_too_close_to_the_tracking_limit_is_refused(self) -> None:
+        with self.assertRaisesRegex(PhysicalGatewayError, "lead cap"):
+            self.gateway(
+                gravity_lag_model=_elbow_lag_model(maximum_lead_degrees=5.25)
+            )
+
+    def test_pushing_with_gravity_gets_no_stall_allowance(self) -> None:
+        self.follower = FakeFollower(np.zeros(6, dtype=np.float64))
+        self.follower.frozen_indices.add(ELBOW)
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model())
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        self.leader.values[ELBOW] = 3.5
+        with self.assertRaisesRegex(PhysicalGatewayError, "no measurable progress"):
+            for index in range(1, 140):
+                gateway.sample(index / 20)
+        gateway.close()
+        self.assertFalse(self.follower.bus.torque)
+
+    def test_uncompensated_exact_lift_stops_short_by_the_lag(self) -> None:
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model())
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        for index in range(1, 101):
+            if index <= 80:
+                target[ELBOW] -= 0.1
+            gateway.sample(index / 40, exact_requested_degrees=target)
+
+        self.assertAlmostEqual(float(target[ELBOW]), -8.0)
+        self.assertAlmostEqual(float(self.follower.values[ELBOW]), -4.4)
+        gateway.close()
+
+    def test_compensated_exact_lift_arrives_on_target(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        sample: dict[str, Any] = {}
+        for index in range(1, 101):
+            if index <= 80:
+                target[ELBOW] -= 0.1
+            sample = gateway.sample(index / 40, exact_requested_degrees=target)
+
+        self.assertAlmostEqual(float(self.follower.values[ELBOW]), -8.0)
+        np.testing.assert_array_equal(sample["follower_requested_degrees"], target)
+        self.assertAlmostEqual(sample["follower_command_degrees"][ELBOW], -11.6)
+        self.assertAlmostEqual(sample["gravity_compensation_degrees"][ELBOW], -3.6)
+        self.assertTrue(sample["precompiled_exact_action"])
+        self.assertFalse(sample["rate_limited"])
+        gateway.close()
+
+    def test_compensated_lowering_follows_the_target_without_a_lead(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        sample: dict[str, Any] = {}
+        for index in range(1, 81):
+            target[ELBOW] += 0.1
+            sample = gateway.sample(index / 40, exact_requested_degrees=target)
+
+        self.assertAlmostEqual(float(self.follower.values[ELBOW]), 8.0)
+        self.assertAlmostEqual(sample["follower_command_degrees"][ELBOW], 8.0)
+        self.assertEqual(sample["gravity_compensation_degrees"][ELBOW], 0.0)
+        gateway.close()
+
+    def test_leader_targets_are_never_compensated(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        sample: dict[str, Any] = {}
+        for index in range(1, 121):
+            self.leader.values[ELBOW] = max(-8.0, -0.1 * index)
+            sample = gateway.sample(index / 40)
+
+        self.assertAlmostEqual(sample["follower_command_degrees"][ELBOW], -8.0)
+        self.assertAlmostEqual(float(self.follower.values[ELBOW]), -4.4)
+        np.testing.assert_array_equal(
+            sample["gravity_compensation_degrees"], np.zeros(6)
+        )
+        gateway.close()
+
+    def test_compensation_follows_the_model_when_the_arm_needs_less(self) -> None:
+        # The arm lifts with a 3.0 degree lag; the model says 3.6. The joint
+        # ends past its target by the 0.6 degree difference, and no further.
+        self.follower.lag = 3.0
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        for index in range(1, 101):
+            if index <= 80:
+                target[ELBOW] -= 0.1
+            gateway.sample(index / 40, exact_requested_degrees=target)
+
+        self.assertAlmostEqual(float(self.follower.values[ELBOW]), -8.6)
+        gateway.close()
+
+    def test_a_lead_cut_short_by_a_calibrated_limit_is_reported(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        gateway.lower_limits[ELBOW] = -5.0
+        target = gateway.zero_displacement_arm_target.copy()
+        sample: dict[str, Any] = {}
+        for index in range(1, 61):
+            if index <= 40:
+                target[ELBOW] -= 0.1
+            sample = gateway.sample(index / 40, exact_requested_degrees=target)
+
+        self.assertAlmostEqual(float(target[ELBOW]), -4.0)
+        self.assertAlmostEqual(sample["follower_command_degrees"][ELBOW], -5.0)
+        self.assertAlmostEqual(sample["gravity_compensation_degrees"][ELBOW], -1.0)
+        self.assertTrue(sample["gravity_compensation_limited"])
+        gateway.close()
+
+    def test_an_unclipped_lead_is_not_reported_as_limited(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        sample: dict[str, Any] = {}
+        for index in range(1, 41):
+            target[ELBOW] -= 0.1
+            sample = gateway.sample(index / 40, exact_requested_degrees=target)
+
+        self.assertFalse(sample["gravity_compensation_limited"])
+        gateway.close()
+
+    def test_a_lift_too_fast_for_its_lead_is_refused_and_says_why(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        # 1.25 degrees a sample is 50 deg/s; with the 20 deg/s lead on top the
+        # command would exceed the 60 deg/s limit.
+        with self.assertRaisesRegex(PhysicalGatewayError, "gravity lead"):
+            for index in range(1, 9):
+                target[ELBOW] -= 1.25
+                gateway.sample(index / 40, exact_requested_degrees=target)
+        gateway.close()
+
+    def test_a_rejected_sample_does_not_advance_the_compensation(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        for index in range(1, 6):
+            target[ELBOW] -= 0.1
+            gateway.sample(index / 40, exact_requested_degrees=target)
+        lead_before = gateway.gravity_lag_compensator.lead.copy()
+        turning_point_before = gateway.gravity_lag_compensator.turning_point.copy()
+        self.assertAlmostEqual(float(lead_before[ELBOW]), -1.5)
+
+        jump = target.copy()
+        jump[ELBOW] -= 5.0
+        with self.assertRaises(PhysicalGatewayError):
+            gateway.sample(6 / 40, exact_requested_degrees=jump)
+
+        np.testing.assert_array_equal(gateway.gravity_lag_compensator.lead, lead_before)
+        np.testing.assert_array_equal(
+            gateway.gravity_lag_compensator.turning_point, turning_point_before
+        )
+        gateway.close()
+
+    def test_zero_displacement_hold_never_carries_a_lead_from_earlier_motion(
+        self,
+    ) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        anchor = gateway.zero_displacement_arm_target.copy()
+        target = anchor.copy()
+        index = 0
+        for step in [0.1] * 10 + [-0.1] * 10 + [0.0] * 10:
+            index += 1
+            target[ELBOW] += step
+            gateway.sample(index / 40, exact_requested_degrees=target)
+        self.assertAlmostEqual(
+            float(self.follower.command_history[-1][ELBOW]), -3.6
+        )
+        sent_before = len(self.follower.command_history)
+
+        # The hold must be the anchor itself. It cannot be reached from the
+        # led command in one sample, so the gateway refuses to send anything.
+        with self.assertRaisesRegex(PhysicalGatewayError, "Zero-displacement hold"):
+            gateway.sample((index + 1) / 40, zero_displacement_hold=True)
+
+        self.assertEqual(len(self.follower.command_history), sent_before)
+        gateway.close()
+
+    def test_live_anchored_setup_arms_compensation(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+            configure_devices=False,
+        )
+        opened = gateway.open_live_anchored_setup()
+        target = gateway.zero_displacement_arm_target.copy()
+        sample: dict[str, Any] = {}
+        for index in range(1, 61):
+            if index <= 40:
+                target[ELBOW] -= 0.1
+            sample = gateway.sample(index / 40, exact_requested_degrees=target)
+
+        self.assertAlmostEqual(float(self.follower.values[ELBOW]), -4.0)
+        self.assertAlmostEqual(sample["gravity_compensation_degrees"][ELBOW], -3.6)
+        self.assertTrue(opened["gravity_lag_compensation"])
+        gateway.close()
+
+    def test_synchronized_arming_restarts_compensation(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        for index in range(1, 41):
+            target[ELBOW] -= 0.1
+            gateway.sample(index / 40, exact_requested_degrees=target)
+        self.assertAlmostEqual(
+            float(gateway.gravity_lag_compensator.lead[ELBOW]), -3.6
+        )
+        self.leader.values[:] = self.follower.values
+
+        gateway.synchronize_and_arm(countdown_seconds=0.0)
+
+        np.testing.assert_array_equal(
+            gateway.gravity_lag_compensator.lead, np.zeros(6)
+        )
+        np.testing.assert_array_equal(
+            gateway.gravity_lag_compensator.turning_point, self.follower.values
+        )
+        gateway.close()
+
+    def test_synchronized_arming_reports_the_gravity_lag_settings(self) -> None:
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model())
+        report = gateway.synchronize_and_arm(countdown_seconds=0.0)
+        gateway.close()
+
+        self.assertTrue(report["gravity_lag_stall_allowance"])
+        self.assertFalse(report["gravity_lag_compensation"])
+
+    def test_zero_displacement_hold_stays_exact_with_compensation_on(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        fresh_target = gateway.zero_displacement_arm_target.copy()
+
+        sample = gateway.sample(0.05, zero_displacement_hold=True)
+
+        np.testing.assert_array_equal(sample["follower_command_degrees"], fresh_target)
+        np.testing.assert_array_equal(
+            sample["gravity_compensation_degrees"], np.zeros(6)
+        )
+        gateway.close()
+
+    def test_compensation_restarts_from_zero_when_the_gateway_is_rearmed(self) -> None:
+        gateway = self.gateway(
+            gravity_lag_model=_elbow_lag_model(),
+            compensate_gravity_lag=True,
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        target = gateway.zero_displacement_arm_target.copy()
+        for index in range(1, 41):
+            target[ELBOW] -= 0.1
+            gateway.sample(index / 40, exact_requested_degrees=target)
+        gateway.close()
+        self.leader.values[:] = self.follower.values
+
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        sample = gateway.sample(0.05, zero_displacement_hold=True)
+
+        np.testing.assert_array_equal(
+            sample["gravity_compensation_degrees"], np.zeros(6)
+        )
+        gateway.close()
+
+    def test_a_failing_model_is_a_gateway_fault_not_a_silent_fallback(self) -> None:
+        broken = GravityLagModel(
+            holding_torque=lambda _pose: np.full(6, np.nan),
+            stiffness_newton_metres_per_degree=(0.0, 0.25, 0.25, 0.25, 0.0, 0.0),
+            maximum_lead_degrees=5.0,
+            lead_slew_degrees_per_second=20.0,
+            direction_deadband_degrees=0.25,
+        )
+        for options in ({}, {"compensate_gravity_lag": True}):
+            gateway = self.gateway(gravity_lag_model=broken, **options)
+            gateway.open(enable_motion=True, paired_pose_confirmed=True)
+            with self.assertRaisesRegex(PhysicalGatewayError, "Gravity-lag model"):
+                gateway.sample(0.05)
+            gateway.close()
+
+    def test_any_model_exception_is_a_gateway_fault(self) -> None:
+        def crash(_pose: np.ndarray) -> np.ndarray:
+            raise RuntimeError("model backend crashed")
+
+        gateway = self.gateway(
+            gravity_lag_model=GravityLagModel(
+                holding_torque=crash,
+                stiffness_newton_metres_per_degree=(0.0, 0.25, 0.25, 0.25, 0.0, 0.0),
+                maximum_lead_degrees=5.0,
+                lead_slew_degrees_per_second=20.0,
+                direction_deadband_degrees=0.25,
+            )
+        )
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        with self.assertRaisesRegex(PhysicalGatewayError, "Gravity-lag model"):
+            gateway.sample(0.05)
+        gateway.close()
+
+    def test_compensation_without_a_model_is_refused(self) -> None:
+        with self.assertRaisesRegex(PhysicalGatewayError, "gravity-lag model"):
+            self.gateway(compensate_gravity_lag=True)
+
+    def test_arming_report_records_the_gravity_lag_settings(self) -> None:
+        gateway = self.gateway(gravity_lag_model=_elbow_lag_model())
+        opened = gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        gateway.close()
+
+        self.assertTrue(opened["gravity_lag_stall_allowance"])
+        self.assertFalse(opened["gravity_lag_compensation"])
+        self.assertEqual(opened["gravity_lag_model_id"], "unidentified")
+
+    def test_samples_without_a_model_report_no_gravity_fields(self) -> None:
+        gateway = self.gateway()
+        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+        sample = gateway.sample(0.05)
+        gateway.close()
+
+        self.assertIsNone(sample["gravity_lifting_lead_degrees"])
+        self.assertIsNone(sample["gravity_excess_error_degrees"])
+        self.assertIsNone(sample["gravity_compensation_degrees"])
+        self.assertFalse(sample["gravity_compensation_limited"])
 
 
 if __name__ == "__main__":
