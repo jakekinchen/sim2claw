@@ -482,6 +482,7 @@ def _physical_excitation_gateway(
 
 def physical_excitation_follower_preflight(
     *,
+    verify_torque_witnesses: bool = False,
     dev_root: Path = Path("/dev"),
     calibration_root: Path | None = None,
     gateway_factory: Callable[[GatewayIdentity], SO101PhysicalGateway] = (
@@ -508,7 +509,7 @@ def physical_excitation_follower_preflight(
     gateway = gateway_factory(identity)
     try:
         opened = gateway.open(enable_motion=False)
-        return {
+        report = {
             "schema_version": opened["schema_version"],
             "passed": True,
             "control_source": EXCITATION_CONTROL_SOURCE,
@@ -529,8 +530,22 @@ def physical_excitation_follower_preflight(
                 "device_configuration_rewritten"
             ],
         }
-    finally:
+        if verify_torque_witnesses and gateway.initial_follower_torque_readback is None:
+            raise RecorderError("Missing initial follower torque readback.")
+    except BaseException:
         gateway.close()
+        raise
+    if verify_torque_witnesses:
+        final = gateway.close(verify_follower_torque_off=True)
+        if final is None:
+            raise RecorderError("Missing final follower torque readback.")
+        report["torque_enable_raw_by_joint"] = {
+            "initial_before_disable": gateway.initial_follower_torque_readback,
+            "final_after_disable_before_disconnect": final,
+        }
+    else:
+        gateway.close()
+    return report
 
 
 def physical_gateway_sync(

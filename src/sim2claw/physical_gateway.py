@@ -387,6 +387,7 @@ class SO101PhysicalGateway:
         self.sleep = sleep
         self.clock = clock
         self.configure_devices = configure_devices
+        self.initial_follower_torque_readback: dict[str, int] | None = None
         self.require_initial_follower_torque_off = (
             require_initial_follower_torque_off
         )
@@ -540,21 +541,29 @@ class SO101PhysicalGateway:
             )
         return dict(action)
 
+    def _read_complete_follower_torque_off(self, stage: str) -> dict[str, int]:
+        # This is actual, unnormalized bus readback, not self.torque_enabled.
+        raw = self.follower.bus.sync_read(
+            "Torque_Enable", normalize=False, num_retry=BUS_READ_RETRIES,
+        )
+        if not isinstance(raw, dict) or set(raw) != set(ROBOT_JOINTS):
+            raise PhysicalGatewayError(
+                f"Incomplete six-joint follower torque readback {stage}."
+            )
+        if any(raw[joint] != 0 for joint in ROBOT_JOINTS):
+            raise PhysicalGatewayError(f"Follower torque must already be off {stage}.")
+        return {joint: int(raw[joint]) for joint in ROBOT_JOINTS}
+
     def _connect_torque_off(self) -> None:
         try:
             self.leader.bus.connect()
             self.leader.bus.disable_torque(num_retry=BUS_READ_RETRIES)
             self.follower.bus.connect()
+            self.initial_follower_torque_readback = None
             if self.require_initial_follower_torque_off:
-                torque = self.follower.bus.sync_read(
-                    "Torque_Enable",
-                    normalize=False,
-                    num_retry=BUS_READ_RETRIES,
+                self.initial_follower_torque_readback = self._read_complete_follower_torque_off(
+                    "before excitation preflight"
                 )
-                if any(int(value) != 0 for value in torque.values()):
-                    raise PhysicalGatewayError(
-                        "Follower torque must already be off before excitation preflight."
-                    )
             self.follower.bus.disable_torque(num_retry=BUS_READ_RETRIES)
             self.goal_write_may_have_armed = False
             self.connected = True
@@ -2010,8 +2019,11 @@ class SO101PhysicalGateway:
             **registration,
         }
 
-    def close(self) -> None:
+    def close(self, *, verify_follower_torque_off: bool = False) -> dict[str, int] | None:
+        """Disable and disconnect; optionally require actual six-joint stop readback."""
         errors: list[Exception] = []
+        final_readback: dict[str, int] | None = None
+        witness_interrupt: KeyboardInterrupt | SystemExit | None = None
         for device in (self.follower, self.leader):
             bus = getattr(device, "bus", None)
             if bus is None:
@@ -2030,6 +2042,19 @@ class SO101PhysicalGateway:
                             bus.disable_torque(motors=joint, num_retry=BUS_READ_RETRIES)
                         except Exception as motor_error:
                             errors.append(motor_error)
+            if verify_follower_torque_off and device is self.follower and bus.is_connected:
+                try:
+                    final_readback = self._read_complete_follower_torque_off(
+                        "after disable, before disconnect"
+                    )
+                except (KeyboardInterrupt, SystemExit) as interrupt:
+                    # A user interrupt while awaiting the extra read must not
+                    # skip disconnect/cleanup of either device.
+                    witness_interrupt = interrupt
+                except Exception as error:
+                    # Still disconnect both arms and report failure; never
+                    # convert a missing or partial read into a successful stop.
+                    errors.append(error)
             try:
                 if bus.is_connected:
                     bus.disconnect(False)
@@ -2046,11 +2071,20 @@ class SO101PhysicalGateway:
         self.connected = False
         self.zero_displacement_arm_target = None
         self.live_anchored_setup_only = False
+        if witness_interrupt is not None:
+            if errors:
+                raise witness_interrupt from PhysicalGatewayError(
+                    "Gateway shutdown reported: " + "; ".join(map(str, errors))
+                )
+            raise witness_interrupt
+        if verify_follower_torque_off and final_readback is None and not errors:
+            errors.append(PhysicalGatewayError("Missing final follower torque readback."))
         if errors:
             raise PhysicalGatewayError(
                 "Gateway shutdown reported: "
                 + "; ".join(str(error) for error in errors)
             )
+        return final_readback
 
 
 def inspect_physical_gateway(

@@ -266,6 +266,75 @@ def test_follower_only_gateway_preflight_fails_closed(
     assert bus.torque is False
 
 
+@pytest.mark.parametrize("fault", [
+    None, "initial_nonzero", "initial_incomplete", "final_nonzero",
+    "final_incomplete", "final_timeout", "final_interrupt",
+])
+def test_nonenergizing_preflight_records_complete_stop_witnesses_or_fails(
+    fault: str | None, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    inventory = {
+        "devices": {"follower": {"connected": True, "port": "/dev/fake"}},
+        "calibrations": {"follower": {"present": True, "sha256": "2" * 64}},
+        "runtime": {"lerobot_version": "0.6.0"},
+    }
+    monkeypatch.setattr(recording, "recorder_preflight", lambda **_: inventory)
+    events = []
+
+    class Bus(_FollowerBus):
+        def disable_torque(self, **kwargs):
+            events.append("disable")
+            return super().disable_torque(**kwargs)
+
+        def sync_read(self, register, **kwargs):
+            values = super().sync_read(register, **kwargs)
+            if register == "Torque_Enable" and kwargs.get("normalize") is False:
+                when = "initial" if not events else "final"
+                events.append(when + "_read")
+                if fault == when + "_nonzero":
+                    values[ROBOT_JOINTS[2]] = 1
+                elif fault == when + "_incomplete":
+                    del values[ROBOT_JOINTS[2]]
+                elif fault == when + "_timeout":
+                    raise TimeoutError("bus read timeout")
+                elif fault == when + "_interrupt":
+                    raise KeyboardInterrupt("interrupted stop read")
+            return values
+
+        def disconnect(self, *args):
+            events.append("disconnect")
+            super().disconnect(*args)
+
+    bus = Bus()
+    follower = _Follower(bus)
+    leader = _EchoSource(follower)
+
+    def factory(identity):
+        return SO101PhysicalGateway(
+            identity, device_factory=lambda _: (leader, follower),
+            configure_devices=False, require_initial_follower_torque_off=True,
+        )
+
+    if fault:
+        expected = KeyboardInterrupt if fault == "final_interrupt" else PhysicalGatewayError
+        with pytest.raises(expected, match="torque|timeout|interrupted"):
+            physical_excitation_follower_preflight(
+                verify_torque_witnesses=True, gateway_factory=factory,
+            )
+    else:
+        proof = physical_excitation_follower_preflight(
+            verify_torque_witnesses=True, gateway_factory=factory,
+        )
+        assert proof["torque_enable_raw_by_joint"] == {
+            "initial_before_disable": dict.fromkeys(ROBOT_JOINTS, 0),
+            "final_after_disable_before_disconnect": dict.fromkeys(ROBOT_JOINTS, 0),
+        }
+        assert proof["physical_follower_torque_enabled"] is False
+        assert events == ["initial_read", "disable", "disable", "final_read", "disconnect"]
+    assert events[0] == "initial_read" and events[-1] == "disconnect"
+    assert not bus.is_connected and not leader.bus.is_connected
+
+
 def test_compile_is_deterministic_bounded_exciting_and_read_only(
     tmp_path: Path,
 ) -> None:
