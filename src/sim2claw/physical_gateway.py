@@ -36,7 +36,7 @@ GRIPPER_STALL_ERROR = 6.0
 # A command within this margin of its tracking-error limit is pinned there:
 # the joint is not following, whatever load a gravity-lag model predicts.
 STALL_PINNED_MARGIN_DEG = 0.5
-# The largest lag a gravity-lag model may excuse. It stays a further margin
+# Bound the optional predictor and experimental command lead. It stays a further margin
 # below the pinned band so that a normal lag is never mistaken for a pin.
 GRAVITY_LAG_MAXIMUM_LEAD_DEG = (
     BODY_TRACKING_ERROR_LIMIT_DEG - 2.0 * STALL_PINNED_MARGIN_DEG
@@ -375,11 +375,10 @@ class SO101PhysicalGateway:
                 f"{GRAVITY_LAG_MAXIMUM_LEAD_DEG:.1f} degrees, clear of the "
                 "tracking-error limit."
             )
-        # With a model, the lag a joint needs to carry its own weight is not
-        # counted as a stall. Compensation additionally leads precompiled
-        # targets that lift by that lag, so the joint arrives where it was
-        # asked to go. Leader targets and zero-displacement holds are never
-        # led: an operator closes that loop, and a hold is its anchor exactly.
+        # An injected model reports a counterfactual only; the watchdog
+        # always evaluates measured tracking error. The separate, default-off
+        # compensation experiment applies only to precompiled targets, never
+        # leader targets or zero-displacement holds.
         self.gravity_lag_model = gravity_lag_model
         self.compensate_gravity_lag = bool(compensate_gravity_lag)
         self.gravity_lag_compensator: GravityLagCompensator | None = None
@@ -468,7 +467,8 @@ class SO101PhysicalGateway:
     def _gravity_lag_settings(self) -> dict[str, Any]:
         model = self.gravity_lag_model
         return {
-            "gravity_lag_stall_allowance": model is not None,
+            "gravity_lag_stall_allowance": False,
+            "gravity_lag_stall_shadow": model is not None,
             "gravity_lag_compensation": self.compensate_gravity_lag,
             "gravity_lag_model_id": None if model is None else model.model_id,
             "gravity_lag_config_sha256": (
@@ -1524,14 +1524,12 @@ class SO101PhysicalGateway:
             dtype=np.float64,
         )
         stall_candidates = np.abs(sent_actual_delta) > stall_thresholds
-        # A proportional-only servo carries its own weight by sitting behind
-        # its command, so that much lag is normal while lifting or holding.
-        # Only error beyond it counts toward a stall. The allowance never
-        # applies to a joint being pushed the way gravity already pulls it,
-        # nor to a command pinned at its tracking limit: there the joint has
-        # stopped following, and no modelled load explains that.
+        # A fitting residual cannot distinguish a sagging joint from one
+        # obstructed inside its predicted lag. Keep that interpretation as
+        # counterfactual telemetry only. It must not affect the watchdog.
         gravity_lifting_lead: np.ndarray | None = None
         gravity_excess_error: np.ndarray | None = None
+        gravity_shadow_excluded: list[str] | None = None
         if self.gravity_lag_model is not None:
             model = self.gravity_lag_model
             gravity_lifting_lead = self._gravity_lag(
@@ -1541,9 +1539,17 @@ class SO101PhysicalGateway:
             pinned = np.abs(sent_actual_delta) >= (
                 tracking_limits - STALL_PINNED_MARGIN_DEG
             )
-            stall_candidates &= (
-                np.abs(gravity_excess_error) > stall_thresholds
-            ) | pinned
+            # Instantaneous body-joint candidates the proposed model would
+            # suppress, NOT the result of a second time-windowed watchdog.
+            shadow_excluded = (
+                stall_candidates & (np.abs(gravity_excess_error) <= stall_thresholds)
+                & ~pinned
+            )
+            gravity_shadow_excluded = [
+                joint for joint, excluded in zip(
+                    ROBOT_JOINTS[:5], shadow_excluded[:5], strict=True,
+                ) if excluded
+            ]
         # A position-controlled gripper is expected to retain an object at a
         # steady offset from its requested closed position. Treating that
         # contact deflection as a motion stall releases every joint and drops
@@ -1594,7 +1600,7 @@ class SO101PhysicalGateway:
         if np.any(stall_durations >= STALL_TIMEOUT_SECONDS):
             raise PhysicalGatewayError(
                 "Follower made no measurable progress toward a commanded joint for "
-                f"{STALL_TIMEOUT_SECONDS:.1f} seconds; torque released."
+                f"{STALL_TIMEOUT_SECONDS:.1f} seconds; the caller must release torque."
             )
 
         now = self.clock()
@@ -1704,6 +1710,7 @@ class SO101PhysicalGateway:
             },
             "gripper_contact_hold": gripper_contact_hold,
             "gripper_contact_deflection": float(abs(sent_actual_delta[5])),
+            "gravity_shadow_excluded_stall_candidate_joints": gravity_shadow_excluded,
             "gravity_lifting_lead_degrees": (
                 None if gravity_lifting_lead is None else gravity_lifting_lead.tolist()
             ),

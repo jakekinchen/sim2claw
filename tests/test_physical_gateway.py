@@ -5,7 +5,7 @@ from typing import Any
 
 import numpy as np
 
-from sim2claw.gravity_lag import GravityLagModel
+from sim2claw.gravity_lag import GravityLagModel, default_gravity_lag_model
 from sim2claw.physical_gateway import (
     BODY_EXCURSION_LIMIT_DEG,
     BUS_READ_RETRIES,
@@ -883,21 +883,75 @@ class GravityLagGatewayTest(unittest.TestCase):
         self.assertAlmostEqual(float(self.follower.values[ELBOW]), -1.4)
         gateway.close()
 
-    def test_steady_gravity_lag_is_not_a_stall_with_a_model(self) -> None:
+    def test_model_explains_benign_fixture_but_cannot_override_watchdog(self) -> None:
         gateway = self.gateway(gravity_lag_model=_elbow_lag_model())
-        gateway.open(enable_motion=True, paired_pose_confirmed=True)
-        self.leader.values[ELBOW] = -5.0
-        sample: dict[str, Any] = {}
-        for index in range(1, 140):
-            sample = gateway.sample(index / 20)
+        try:
+            gateway.open(enable_motion=True, paired_pose_confirmed=True)
+            self.leader.values[ELBOW] = -5.0
+            for index in range(1, 40):
+                sample = gateway.sample(index / 20)
+            self.assertAlmostEqual(sample["gravity_excess_error_degrees"][ELBOW], 0.0)
+            self.assertEqual(sample["gravity_shadow_excluded_stall_candidate_joints"],
+                             ["elbow_flex"])
+            self.assertTrue(sample["stalled"])
+            with self.assertRaisesRegex(PhysicalGatewayError, "no measurable progress"):
+                for index in range(40, 141):
+                    gateway.sample(index / 20)
+        finally:
+            gateway.close()
 
-        self.assertFalse(sample["stalled"])
-        self.assertEqual(sample["stalled_joints"], [])
-        self.assertAlmostEqual(sample["leader_follower_error_degrees"][ELBOW], -3.6)
-        self.assertAlmostEqual(sample["gravity_lifting_lead_degrees"][ELBOW], -3.6)
-        self.assertAlmostEqual(sample["gravity_excess_error_degrees"][ELBOW], 0.0)
-        self.assertTrue(self.follower.bus.torque)
-        gateway.close()
+    def test_blocked_body_joint_fault_timing_matches_without_and_with_shadow(self) -> None:
+        # Cover a real blind spot in the proposed allowance: a model-sized
+        # error can be a jam too. Also include larger, pinned and downhill
+        # commands to ensure neither the sign nor the limit hides regressions.
+        for delta, expected_excluded in ((-3.5, True), (-4.0, True),
+                                         (-5.0, True), (-6.0, False), (3.5, False)):
+            with self.subTest(delta=delta):
+                first_fault = []
+                for model in (None, _elbow_lag_model()):
+                    self.leader = FakeLeader(np.zeros(6))
+                    self.follower = FakeFollower(np.zeros(6))
+                    self.follower.frozen_indices.add(ELBOW)
+                    gateway = self.gateway(gravity_lag_model=model)
+                    shadow_excluded = None
+                    try:
+                        gateway.open(enable_motion=True, paired_pose_confirmed=True)
+                        self.leader.values[ELBOW] = delta
+                        with self.assertRaisesRegex(PhysicalGatewayError, "no measurable progress"):
+                            for tick in range(1, 141):
+                                sample = gateway.sample(tick / 20)
+                                shadow_excluded = sample["gravity_shadow_excluded_stall_candidate_joints"]
+                        first_fault.append(tick)
+                        if model:
+                            self.assertEqual("elbow_flex" in shadow_excluded, expected_excluded)
+                        else:
+                            self.assertIsNone(shadow_excluded)
+                    finally:
+                        gateway.close()
+                    self.assertFalse(self.follower.bus.torque)
+                self.assertEqual(first_fault[0], first_fault[1])
+
+    def test_frozen_elbow_at_observed_calibration_pose_remains_protected(self) -> None:
+        # First lifting hold in the v1 calibration. Only the initial pose and
+        # estimated gravity are from the calibration; the jam is synthetic.
+        pose = np.array([5.802, -85.011, 97.099, -19.209, -97.396, 1.069])
+        model = default_gravity_lag_model()
+        self.assertAlmostEqual(model.lifting_lead_degrees(pose)[ELBOW], -3.7, places=1)
+        self.leader = FakeLeader(pose.copy())
+        self.follower = FakeFollower(pose.copy())
+        self.follower.frozen_indices.add(ELBOW)
+        gateway = self.gateway(gravity_lag_model=model)
+        try:
+            gateway.open(enable_motion=True, paired_pose_confirmed=True)
+            self.leader.values[ELBOW] -= 4.0
+            with self.assertRaisesRegex(PhysicalGatewayError, "caller must release torque"):
+                for tick in range(1, 141):
+                    sample = gateway.sample(tick / 20)
+            self.assertEqual(tick, 102)
+            self.assertIn("elbow_flex", sample["gravity_shadow_excluded_stall_candidate_joints"])
+        finally:
+            gateway.close()
+        self.assertFalse(self.follower.bus.torque)
 
     def test_blocked_lift_still_fails_closed_with_a_model(self) -> None:
         self.follower = FakeFollower(np.zeros(6, dtype=np.float64))
@@ -1197,7 +1251,8 @@ class GravityLagGatewayTest(unittest.TestCase):
         report = gateway.synchronize_and_arm(countdown_seconds=0.0)
         gateway.close()
 
-        self.assertTrue(report["gravity_lag_stall_allowance"])
+        self.assertFalse(report["gravity_lag_stall_allowance"])
+        self.assertTrue(report["gravity_lag_stall_shadow"])
         self.assertFalse(report["gravity_lag_compensation"])
 
     def test_zero_displacement_hold_stays_exact_with_compensation_on(self) -> None:
@@ -1279,7 +1334,8 @@ class GravityLagGatewayTest(unittest.TestCase):
         opened = gateway.open(enable_motion=True, paired_pose_confirmed=True)
         gateway.close()
 
-        self.assertTrue(opened["gravity_lag_stall_allowance"])
+        self.assertFalse(opened["gravity_lag_stall_allowance"])
+        self.assertTrue(opened["gravity_lag_stall_shadow"])
         self.assertFalse(opened["gravity_lag_compensation"])
         self.assertEqual(opened["gravity_lag_model_id"], "unidentified")
 
@@ -1289,6 +1345,7 @@ class GravityLagGatewayTest(unittest.TestCase):
         sample = gateway.sample(0.05)
         gateway.close()
 
+        self.assertIsNone(sample["gravity_shadow_excluded_stall_candidate_joints"])
         self.assertIsNone(sample["gravity_lifting_lead_degrees"])
         self.assertIsNone(sample["gravity_excess_error_degrees"])
         self.assertIsNone(sample["gravity_compensation_degrees"])

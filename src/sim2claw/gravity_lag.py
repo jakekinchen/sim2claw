@@ -10,8 +10,8 @@ Recorded holds on the shoulder lift, elbow and wrist flex all fit one
 stiffness of about 0.22 N*m per degree. A joint that last moved with gravity
 needs no lead: the gear train carries the load.
 
-This module predicts that lead from the arm model. The gateway uses it so a
-normal lag is not mistaken for a stall, and can add it to commands that lift.
+This module predicts that lead from the arm model, not whether a joint is
+obstructed. Diagnostic predictions never override the measured stall guard.
 It reads no hardware and grants no motion authority.
 """
 

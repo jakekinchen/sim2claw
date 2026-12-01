@@ -10,7 +10,6 @@ from unittest.mock import patch
 
 import numpy as np
 
-from sim2claw.gravity_lag import default_gravity_lag_model
 from sim2claw.overhead_video import OverheadVideoError
 from sim2claw.physical_gateway import GatewayIdentity, PhysicalGatewayError
 from sim2claw.physical_sim_replay import replay_physical_recording
@@ -902,14 +901,14 @@ class TeleopRecordingTest(unittest.TestCase):
         for call in gateway.call_args_list:
             self.assertIs(call.kwargs["configure_devices"], False)
 
-    def test_physical_recording_backends_allow_for_gravity_lag(self) -> None:
+    def test_recording_backends_do_not_install_unqualified_gravity_model(self) -> None:
         preflight = self.manager.preflight()
         with patch("sim2claw.teleop_recording.SO101PhysicalGateway") as gateway:
             PhysicalFollowerBackend({}, preflight)
             ZeroDisplacementHoldBackend({}, preflight)
         self.assertEqual(gateway.call_count, 2)
         for call in gateway.call_args_list:
-            self.assertIs(call.kwargs["gravity_lag_model"], default_gravity_lag_model())
+            self.assertIsNone(call.kwargs.get("gravity_lag_model"))
             # Recording keeps sending the operator's targets as they are.
             self.assertNotIn("compensate_gravity_lag", call.kwargs)
 
@@ -1020,12 +1019,12 @@ class ExcitationGatewayFactoryTest(unittest.TestCase):
         "precompiled-actions", "/dev/null-not-a-port", "a" * 64, "b" * 64
     )
 
-    def test_excitation_gateway_allows_for_gravity_lag_but_sends_targets_unchanged(
+    def test_excitation_gateway_does_not_install_unqualified_gravity_model(
         self,
     ) -> None:
         gateway = _physical_excitation_gateway(self.identity)
 
-        self.assertIs(gateway.gravity_lag_model, default_gravity_lag_model())
+        self.assertIsNone(gateway.gravity_lag_model)
         self.assertFalse(gateway.compensate_gravity_lag)
         self.assertFalse(gateway.connected)
 

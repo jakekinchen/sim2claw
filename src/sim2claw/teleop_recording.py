@@ -33,7 +33,6 @@ from .overhead_video import (
     OverheadVideoRecorder,
     WristVideoRecorder,
 )
-from .gravity_lag import default_gravity_lag_model
 from .paths import REPO_ROOT
 from .physical_gateway import (
     BODY_COMMAND_RATE_LIMIT_DEG_S,
@@ -478,7 +477,6 @@ def _physical_excitation_gateway(
         device_factory=_physical_excitation_devices,
         configure_devices=False,
         require_initial_follower_torque_off=True,
-        gravity_lag_model=default_gravity_lag_model(),
     )
 
 
@@ -812,7 +810,6 @@ class PhysicalFollowerBackend:
         self.gateway = SO101PhysicalGateway(
             _gateway_identity(preflight),
             configure_devices=False,
-            gravity_lag_model=default_gravity_lag_model(),
         )
 
     def open(self) -> dict[str, Any]:
@@ -843,7 +840,6 @@ class ZeroDisplacementHoldBackend:
         self.gateway = SO101PhysicalGateway(
             _gateway_identity(preflight),
             configure_devices=False,
-            gravity_lag_model=default_gravity_lag_model(),
         )
 
     def open(self) -> dict[str, Any]:
