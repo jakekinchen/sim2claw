@@ -1,0 +1,22 @@
+# SO-101 bench replay v1
+
+This interface is for offline Sim2Claw and NEAR exchange. The baseline is origin/main a14ed59e. The retained bench session is December 1, 2026. No command destination is part of this interface.
+
+| Field | Meaning |
+| --- | --- |
+| joint_order | shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper |
+| action | Exact logged follower_command_degrees, first five in degrees, gripper in percent of calibrated travel |
+| observation | follower_actual_position_degrees in the same order and units |
+| command_s, read_s | Same-host monotonic call completion and position-read completion in seconds, relative to the first command completion of the run |
+| board_xyz_m | Right-handed, origin on playing surface at outer corner of a1, +x toward h1, +y toward a8, +z above board |
+| camera_uv_px | Image origin upper left, +u right, +v down. C922 and Innomaker 312 at 1280 × 720. Pi at 864 × 1536 after clockwise rotation and resizing. |
+| model joints | MuJoCo radians, with an explicit encoder-to-model map and inverse. Keep the sixth channel distinct from angular telemetry. |
+
+Read time is a host proxy. Servo acknowledgment, exposure and device-synchronized time are unknown. Hold commands piecewise-constant. Initialize each rollout once from its first observed position with zero velocity. Do not feed later measured positions back. FK evaluated on observations is scored separately from the command-driven dynamic rollout.
+
+## Frozen partitions and evaluation
+
+- Use the December survey's 14 named training poses for geometric fitting. Retain its four reserved poses (held_a, held_b, repeat, unloaded_probe_middle). Fit only to annotated board corners and training pad pixels. Evaluate native wrist corner and C922 pad reprojection by pose. Report visibility failures.
+- Use physical-01, physical-04 and the three jaw correspondence/bracket runs for actuator development. Allow the earlier July timing prior and the earlier gravity analysis as literature within the project. Exclude the whole physical-02 trace from new actuator fitting. The previous gravity analysis used physical-02, so exclude that run from the primary held-out dynamic result.
+- Primary held-out dynamic tests are the five individual b1-vision pan/lift/elbow/wrist/approach runs plus b1-vision-depth-test. Compare stock MuJoCo, the historical timing candidate and the frozen new model. Report body RMS degrees, per-axis RMS in native units, run breakdown and image-space C922/Pi hold-minus-baseline pad movement. Camera evidence is associated by retained host observation windows. The board-relative crown cancels for this displacement metric.
+- Geometry and actuator candidates freeze before evaluating holdouts. Pixel, angle and metric evidence stay separate. Missing observations have no score. The regression compares deterministic results to the frozen model's output and retains negative results.
