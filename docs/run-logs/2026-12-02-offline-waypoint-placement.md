@@ -32,3 +32,26 @@ dataset=/Users/kelly/Developer/sim2claw/datasets/chess_pick_place_groot_v1
 uv run --locked python scripts/diagnose_offline_waypoint_placement.py --training-dataset "$dataset"
 uv run --locked python scripts/diagnose_offline_waypoint_placement.py --training-dataset "$dataset" --translate-goal
 ```
+
+## Frozen evaluation
+
+Candidate code was committed at `d679b7a6f006dedef28005e469d8d3ab668b29a3` before running the four-reset gate once. The comparison reuses the previous interpolated reference receipt, SHA-256 `88c83f884852a36a1f35bcc336010eed5995047b272d0177af665424e7a39d1a`. Each method used the same donor and the original full consequence evaluator. The evaluation read zero held-out demonstration rows.
+
+| Held-out reset and requested goal | Reference XY error | Translated XY error | Translated full verdict |
+| --- | ---: | ---: | --- |
+| 9301, rook a8 → c6 | 50.60 mm | 47.02 mm | Failed XY, uprightness, final height and speed |
+| 9302, rook a8 → c6 | 48.92 mm | 69.98 mm | Failed XY, uprightness and final height |
+| 9311, king e8 → e6 | 46.01 mm | 4.81 mm | Passed all gates |
+| 9312, king e8 → e6 | 56.01 mm | 5.54 mm | Passed all gates |
+
+Full placement rose from 0/4 to 2/4 with 4/4 lifts for both methods. Mean final XY error fell from 50.39 to 31.84 mm overall, while the rook-only mean rose from 49.76 to 58.50 mm. Both translated rook trials ended tipped. Four previously benchmarked resets covering two goals support only this historical simulation comparison.
+
+**Priority dataset gap.** Add nominal rook demonstrations across several destinations and independently varied starting poses. Pair each trajectory with a calibrated observation of the piece relative to the jaws before pickup, after lift, and through release. Include failed and tipped placements in the diagnostic set. Reserve new destinations and offsets before developing the next method. This would distinguish a poor initial grasp from transport or release slip using signals a controller could actually receive.
+
+The exact evaluation command was
+
+```sh
+uv run --locked sim2claw offline-waypoint-reference --training-dataset "$dataset" --translate-goal
+```
+
+The local evaluation JSON is `runs/waypoint-placement/heldout-d679b7a.json`, SHA-256 `260bd82d2099eae12f57099f78571720b188263df598e9ee925bddbccc530eff`. The nominal baseline and translated reports have SHA-256 `2cae08f5a43eb1905f8f63901c021723d72e34f08550784ee923d3296684e2b0` and `fe6636f0a2428cb71f99c0f111e9f4f3bc1ce585d3f7060040b78a966e097f4b`. All 15 focused tests passed (offline waypoints, native spiking kernel and multisource dataset). The work used only the local CPU and the historical simulation scene.
