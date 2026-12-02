@@ -593,7 +593,8 @@ def moveit_step(model: FunctionalModel, run_dir: Path, options: E2EOptions) -> d
     """Compile one spec with the MoveIt rung first, against a live MoveIt stack."""
 
     from .backends import AgentProgramBackend, ClassicalBackend, LearnedPolicyBackend, RLBackend
-    from .compiler import LEDGER_NAME, CapabilityCompiler, make_executor
+    from .compiler import CapabilityCompiler, make_executor
+    from .ledger import ledger_path_for
     from .gateway import CapabilityGatewayService, GatewayPolicy
     from .ros.launchers import LaunchError, MoveItStack
 
@@ -610,7 +611,7 @@ def moveit_step(model: FunctionalModel, run_dir: Path, options: E2EOptions) -> d
         # live MoveIt bridge, and nothing certified here is published there.
         registry = CapabilityRegistry(base / "registry")
         result["registry"] = str(registry.root)
-        result["ledger"] = str(registry.root / LEDGER_NAME)
+        result["ledger"] = str(ledger_path_for(registry.root))
         ladder = [
             ClassicalBackend("moveit", moveit_url=stack.url),
             ClassicalBackend("mujoco"),

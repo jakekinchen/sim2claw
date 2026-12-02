@@ -12,7 +12,7 @@ from sim2claw.capability import cli
 from sim2claw.capability.registry import REGISTRY_ENV, CapabilityRegistry
 from sim2claw.capability.spec import CapabilitySpec
 
-from test_capability_foundation import _chain, _spec
+from test_capability_foundation import _certified, _spec
 
 REPO = Path(__file__).resolve().parents[1]
 TOOLS = sorted((REPO / ".kinex" / "tools").glob("capability_*.js"))
@@ -22,7 +22,7 @@ KINEX_LAUNCHER = Path.home() / ".local" / "share" / "kinex" / "install" / "node_
 
 def _publish(registry):
     spec = _spec()
-    return registry.publish(spec, *_chain(spec))
+    return registry.publish(spec, *_certified(registry, spec))  # recorded in the registry's ledger
 
 
 def run(capsys, *argv):
