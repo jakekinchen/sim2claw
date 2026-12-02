@@ -6,7 +6,7 @@ import json
 import sys
 from typing import Any, TextIO
 
-from .service import CapabilityGatewayService, InvalidArgumentsError, UnknownToolError
+from .service import CapabilityGatewayService, InvalidArgumentsError, UnknownToolError, UnsupportedSchemaError
 
 SUPPORTED_VERSIONS = ("2025-06-18", "2025-03-26")
 SERVER_NAME = "sim2claw-capabilities"
@@ -67,6 +67,8 @@ def _dispatch(service: CapabilityGatewayService, method: str, params: Any, clien
             raise _RpcError(INVALID_PARAMS, "tools/call needs a string 'name'")
         try:
             result = service.call(client_id, name, params.get("arguments") or {})
+        except UnsupportedSchemaError as exc:
+            raise _RpcError(INVALID_PARAMS, str(exc)) from None
         except UnknownToolError:
             raise _RpcError(INVALID_PARAMS, f"unknown tool: {name}") from None
         except InvalidArgumentsError as exc:

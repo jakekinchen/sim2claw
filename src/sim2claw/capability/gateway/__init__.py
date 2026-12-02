@@ -13,6 +13,8 @@ from .service import (
     CapabilityGatewayService,
     InvalidArgumentsError,
     UnknownToolError,
+    UnsupportedSchemaError,
+    check_schema_supported,
     validate_arguments,
 )
 
@@ -23,5 +25,7 @@ __all__ = [
     "GatewayPolicy",
     "InvalidArgumentsError",
     "UnknownToolError",
+    "UnsupportedSchemaError",
+    "check_schema_supported",
     "validate_arguments",
 ]

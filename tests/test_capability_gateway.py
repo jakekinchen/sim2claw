@@ -9,6 +9,7 @@ import urllib.request
 import pytest
 
 from sim2claw.capability.gateway import (
+    UnsupportedSchemaError,
     CapabilityGatewayService,
     GatewayPolicy,
     InvalidArgumentsError,
@@ -233,6 +234,8 @@ def _http(server, method, path, body=None, client=None):
     url = f"http://127.0.0.1:{server.server_address[1]}{path}"
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, method=method)
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
     if client:
         request.add_header("X-Sim2claw-Client", client)
     try:
@@ -270,3 +273,106 @@ def test_rest_refuses_non_loopback(env):
     for host in ("0.0.0.0", "192.168.1.5", "example.com"):
         with pytest.raises(ValueError):
             make_server(service, host=host)
+
+
+def _raw_http(server, method, path, headers, body=b""):
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_address[1], timeout=10)
+    try:
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        for key, value in headers.items():
+            conn.putheader(key, value)
+        conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        response = conn.getresponse()
+        return response.status, json.loads(response.read())
+    finally:
+        conn.close()
+
+
+def test_rest_rejects_browser_and_rebinding_requests(env):
+    service, executor = _service(env)
+    server = make_server(service)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        port = server.server_address[1]
+        good = {"Host": f"127.0.0.1:{port}", "Content-Type": "application/json"}
+        path = "/v1/tools/panel_lamp_a_turn_on_v1"
+        assert _raw_http(server, "POST", path, good, b"{}")[0] == 200
+        assert _raw_http(server, "POST", path, {**good, "Host": f"localhost:{port}"}, b"{}")[0] == 200
+        assert _raw_http(server, "POST", path, {**good, "Content-Type": "application/json; charset=utf-8"}, b"{}")[0] == 200
+        # CORS "simple" content types are refused
+        assert _raw_http(server, "POST", path, {**good, "Content-Type": "text/plain"}, b"{}")[0] == 415
+        assert _raw_http(server, "POST", path, {"Host": good["Host"]}, b"{}")[0] == 415
+        # DNS rebinding: wrong Host name or port
+        assert _raw_http(server, "POST", path, {**good, "Host": f"evil.example:{port}"}, b"{}")[0] == 403
+        assert _raw_http(server, "POST", path, {**good, "Host": "127.0.0.1:1"}, b"{}")[0] == 403
+        assert _raw_http(server, "GET", "/v1/tools", {"Host": "evil.example"})[0] == 403
+        # any browser Origin
+        assert _raw_http(server, "POST", path, {**good, "Origin": "http://evil.example"}, b"{}")[0] == 403
+        assert _raw_http(server, "GET", "/v1/tools", {"Host": good["Host"], "Origin": "null"})[0] == 403
+        assert len(executor.calls) == 3
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+UNSUPPORTED_SCHEMAS = [
+    {"type": "object", "properties": {"a": {"type": "string", "pattern": "^x"}}},
+    {"type": "object", "properties": {"a": {"oneOf": [{"type": "string"}]}}},
+    {"type": "object", "properties": {"a": {"$ref": "#/defs/a"}}},
+    {"type": "object", "properties": {"a": {"type": "array", "minItems": 1}}},
+    {"type": "object", "properties": {"a": {"type": "number", "exclusiveMinimum": 0}}},
+    {"type": "object", "properties": {"a": {"const": 1}}},
+    {"type": "object", "properties": {"a": {"type": "datetime"}}},
+]
+
+
+@pytest.mark.parametrize("schema", UNSUPPORTED_SCHEMAS)
+def test_unsupported_schema_fails_closed(tmp_path, schema):
+    registry = CapabilityRegistry(tmp_path / "registry")
+    _publish(registry, _spec(input_schema=schema))
+    _publish(registry, _spec(capability_id="panel.lamp_a.turn_on", title="A",
+                             goal={"kind": "observable_equals", "channel": "lamp_a", "value": True}))
+    env_ = (registry, tmp_path)
+    service, executor = _service(env_)
+    assert [t["name"] for t in service.list_tools("local")] == ["panel_lamp_a_turn_on_v1"]
+    with pytest.raises(UnsupportedSchemaError, match="unsupported"):
+        service.call_tool("local", "panel_lamp_b_turn_on_v1", {})
+    assert executor.calls == []
+    statuses = [r["status"] for r in _audit(env_)]
+    assert "tool_skipped" in statuses and "unsupported_schema" in statuses
+    replies = _rpc(service, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "panel_lamp_b_turn_on_v1"}})
+    assert replies[0]["error"]["code"] == -32602 and "unsupported" in replies[0]["error"]["message"]
+
+
+def test_validate_arguments_rejects_unknown_type():
+    from sim2claw.capability.gateway import validate_arguments
+
+    with pytest.raises(InvalidArgumentsError):
+        validate_arguments(1, {"type": "datetime"})
+
+
+def test_receipt_write_failure_is_audited_with_arguments(env, monkeypatch):
+    service, executor = _service(env)
+
+    def boom(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr("sim2claw.capability.gateway.service.write_json_atomic", boom)
+    out = service.call_tool("local", "panel_lamp_b_turn_on_v1", {"count": 4, "tier": "simulation"})
+    assert out.success and out.receipt_path is None and "receipt write failed" in out.message
+    rows = _audit(env)
+    assert len(rows) == 1
+    assert rows[0]["status"] == "ok" and rows[0]["arguments"] == {"count": 4}
+    assert "disk full" in rows[0]["receipt_error"] and rows[0]["receipt_path"] is None
+    assert len(executor.calls) == 1
+
+
+def test_receipt_and_audit_record_arguments(env):
+    service, _ = _service(env)
+    out = service.call_tool("local", "panel_lamp_b_turn_on_v1", {"count": 2, "tier": "simulation"})
+    assert json.loads(open(out.receipt_path).read())["arguments"] == {"count": 2}
+    assert _audit(env)[0]["arguments"] == {"count": 2}

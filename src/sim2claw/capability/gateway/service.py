@@ -32,6 +32,13 @@ class InvalidArgumentsError(ValueError):
     pass
 
 
+class UnsupportedSchemaError(UnknownToolError):
+    """The capability's input schema uses features this gateway cannot enforce."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
 @dataclass(frozen=True)
 class CallResult:
     """``kind``: ``ok`` (executor succeeded), ``failed`` (executor ran and failed or
@@ -42,6 +49,51 @@ class CallResult:
 
 
 # -- argument validation (JSON Schema subset) ------------------------------
+
+
+SUPPORTED_KEYWORDS = frozenset(
+    {
+        "type", "enum", "required", "properties", "additionalProperties", "items",
+        "minimum", "maximum", "minLength", "maxLength",
+        # annotations (never enforced, never affect validation)
+        "title", "description", "default", "examples", "$comment",
+    }
+)
+SUPPORTED_TYPES = frozenset({"string", "boolean", "integer", "number", "object", "array", "null"})
+
+
+def check_schema_supported(schema: Any, path: str = "schema") -> None:
+    """Raise :class:`UnsupportedSchemaError` if ``schema`` uses anything outside
+    the subset :func:`validate_arguments` enforces (fail closed)."""
+
+    if not isinstance(schema, Mapping):
+        raise UnsupportedSchemaError(f"{path} must be an object schema")
+    for key in schema:
+        if key not in SUPPORTED_KEYWORDS:
+            raise UnsupportedSchemaError(f"{path} uses unsupported schema keyword {key!r}")
+    expected = schema.get("type")
+    if expected is not None:
+        types = expected if isinstance(expected, list) else [expected]
+        for t in types:
+            if t not in SUPPORTED_TYPES:
+                raise UnsupportedSchemaError(f"{path} uses unsupported type {t!r}")
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(r, str) for r in required):
+        raise UnsupportedSchemaError(f"{path}.required must be a list of strings")
+    if "enum" in schema and not isinstance(schema["enum"], list):
+        raise UnsupportedSchemaError(f"{path}.enum must be a list")
+    properties = schema.get("properties", {})
+    if not isinstance(properties, Mapping):
+        raise UnsupportedSchemaError(f"{path}.properties must be an object")
+    for name, sub in properties.items():
+        check_schema_supported(sub, f"{path}.properties.{name}")
+    additional = schema.get("additionalProperties", True)
+    if isinstance(additional, Mapping):
+        check_schema_supported(additional, f"{path}.additionalProperties")
+    elif not isinstance(additional, bool):
+        raise UnsupportedSchemaError(f"{path}.additionalProperties must be a boolean or schema")
+    if "items" in schema:
+        check_schema_supported(schema["items"], f"{path}.items")
 
 
 def _type_ok(value: Any, expected: str) -> bool:
@@ -59,7 +111,7 @@ def _type_ok(value: Any, expected: str) -> bool:
         return isinstance(value, list)
     if expected == "null":
         return value is None
-    return True
+    return False  # unknown types never validate (check_schema_supported rejects them earlier)
 
 
 def validate_arguments(value: Any, schema: Mapping[str, Any], path: str = "arguments") -> None:
@@ -131,6 +183,14 @@ class CapabilityGatewayService:
         for entry in self.registry.active_entries():
             if not self.policy.can_see(client_id, entry.spec.capability_id):
                 continue
+            try:
+                check_schema_supported(entry.spec.input_schema, "input_schema")
+            except UnsupportedSchemaError as exc:
+                self._audit(
+                    client_id, entry.publication.tool_name, entry.spec.capability_id, None,
+                    "tool_skipped", str(exc), entry.publication.version,
+                )
+                continue
             tools.append(self._tool_descriptor(entry))
         return tools
 
@@ -196,11 +256,18 @@ class CapabilityGatewayService:
             self._audit(client_id, tool_name, None, None, "unknown_tool", "unknown tool")
             raise
         spec, pub = entry.spec, entry.publication
-        # Hide capabilities the client cannot see exactly like unknown ones.
+        # A capability the client may not see is refused with a policy reason
+        # (not reported as unknown); list_tools simply omits it.
         if not self.policy.can_see(client_id, spec.capability_id):
             decision = self.policy.decide(client_id, spec.capability_id, "simulation")
             self._audit(client_id, tool_name, spec.capability_id, "simulation", "refused", decision.reason, pub.version)
             return CallResult(self._outcome(entry, "simulation", False, decision.reason), "refused")
+        try:
+            check_schema_supported(spec.input_schema, "input_schema")
+        except UnsupportedSchemaError as exc:
+            message = f"{tool_name} is unavailable: {exc}"
+            self._audit(client_id, tool_name, spec.capability_id, None, "unsupported_schema", message, pub.version)
+            raise UnsupportedSchemaError(message) from None
         try:
             if not isinstance(arguments, Mapping):
                 raise InvalidArgumentsError("arguments must be an object")
@@ -213,11 +280,11 @@ class CapabilityGatewayService:
             raise
 
         if tier == "physical":
-            self._audit(client_id, tool_name, spec.capability_id, tier, "refused", PHYSICAL_REFUSAL, pub.version)
+            self._audit(client_id, tool_name, spec.capability_id, tier, "refused", PHYSICAL_REFUSAL, pub.version, arguments=call_args)
             return CallResult(self._outcome(entry, tier, False, PHYSICAL_REFUSAL), "refused")
         decision = self.policy.decide(client_id, spec.capability_id, tier)
         if not decision.allowed:
-            self._audit(client_id, tool_name, spec.capability_id, tier, "refused", decision.reason, pub.version)
+            self._audit(client_id, tool_name, spec.capability_id, tier, "refused", decision.reason, pub.version, arguments=call_args)
             return CallResult(self._outcome(entry, tier, False, decision.reason), "refused")
 
         try:
@@ -236,10 +303,21 @@ class CapabilityGatewayService:
             )
         except Exception as exc:  # executor faults must not crash the server
             outcome = self._outcome(entry, tier, False, f"executor error: {type(exc).__name__}: {exc}")
-        receipt = self._write_receipt(client_id, tool_name, entry, outcome)
-        outcome = InvocationOutcome(**{**outcome.to_json(), "receipt_path": str(receipt)})
+        receipt_error = None
+        receipt = None
+        try:
+            receipt = self._write_receipt(client_id, tool_name, entry, outcome, call_args)
+            outcome = InvocationOutcome(**{**outcome.to_json(), "receipt_path": str(receipt)})
+        except Exception as exc:
+            receipt_error = f"{type(exc).__name__}: {exc}"
+            outcome = InvocationOutcome(
+                **{**outcome.to_json(), "message": f"{outcome.message} (receipt write failed)"}
+            )
         status = "ok" if outcome.success else "failed"
-        self._audit(client_id, tool_name, spec.capability_id, tier, status, outcome.message, pub.version, str(receipt))
+        self._audit(
+            client_id, tool_name, spec.capability_id, tier, status, outcome.message, pub.version,
+            None if receipt is None else str(receipt), arguments=call_args, receipt_error=receipt_error,
+        )
         return CallResult(outcome, status)
 
     # -- helpers -----------------------------------------------------------
@@ -254,7 +332,10 @@ class CapabilityGatewayService:
             message=message,
         )
 
-    def _write_receipt(self, client_id: str, tool_name: str, entry: RegistryEntry, outcome: InvocationOutcome) -> Path:
+    def _write_receipt(
+        self, client_id: str, tool_name: str, entry: RegistryEntry, outcome: InvocationOutcome,
+        arguments: Mapping[str, Any] | None = None,
+    ) -> Path:
         self.receipts_root.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
         path = self.receipts_root / f"{stamp}-{tool_name}-{secrets.token_hex(4)}.json"
@@ -264,6 +345,7 @@ class CapabilityGatewayService:
                 "schema": "sim2claw.capability_invocation_receipt.v1",
                 "client_id": client_id,
                 "tool_name": tool_name,
+                "arguments": dict(arguments or {}),
                 "outcome": outcome.to_json(),
                 "publication": entry.publication.to_json(),
                 "spec_sha256": entry.spec.sha256,
@@ -284,6 +366,9 @@ class CapabilityGatewayService:
         message: str,
         version: str | None = None,
         receipt_path: str | None = None,
+        *,
+        arguments: Mapping[str, Any] | None = None,
+        receipt_error: str | None = None,
     ) -> None:
         record = {
             "at": datetime.now(UTC).isoformat(),
@@ -296,6 +381,10 @@ class CapabilityGatewayService:
             "message": message,
             "receipt_path": receipt_path,
         }
+        if arguments is not None:
+            record["arguments"] = dict(arguments)
+        if receipt_error is not None:
+            record["receipt_error"] = receipt_error
         line = json.dumps(record, sort_keys=True)
         with self._audit_lock:
             self.audit_log.parent.mkdir(parents=True, exist_ok=True)
