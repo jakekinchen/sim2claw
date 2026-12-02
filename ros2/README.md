@@ -1,11 +1,14 @@
-# ROS 2 + MoveIt 2 planning runtime
+# ROS 2 runtime: MoveIt 2 planning and the simulation node
 
 MoveIt 2 is sim2claw's second classical planning backend. It sits behind the
 same `MotionPlanner` protocol as the MuJoCo-native planner
 (`sim2claw.capability.planning.moveit_planner.MoveItPlanner`) and is
-**planning only**: nothing here executes a trajectory, loads a controller or
-opens a camera, serial port or servo. MuJoCo stays in the uv application
-environment; this directory holds a separate pixi environment for ROS.
+**planning only**: nothing here executes a trajectory on hardware, loads a
+controller or opens a camera, serial port or servo. MoveIt runs in the pixi
+`default` environment, without MuJoCo. The
+[simulation node](#simulation-node-the-capability-lab-as-kinex-devices) runs
+the MuJoCo capability lab in a second pixi environment, `sim`, and executes
+trajectories in simulation only.
 
 ## Runtime
 
@@ -26,6 +29,10 @@ brew install pixi            # once
 cd ros2
 ~/.local/bin/agent-storage run --kind build --gib 6 -- pixi install
 ```
+
+The simulation node (below) uses a second environment, `sim` (features `sim`
+and `interfaces`, about 2.3 GB on disk, mostly shared with the pixi cache):
+`pixi install -e sim`. The `default` environment's lock is unchanged by it.
 
 ## Run
 
@@ -132,12 +139,95 @@ seeded IK and passes MoveIt the orientations those solutions actually have,
 because MoveIt's Cartesian interpolator otherwise rejects the orientation
 drift a five-joint arm cannot avoid.
 
+## Simulation node: the capability lab as Kinex devices
+
+`sim2claw_sim_node.py` makes the MuJoCo capability lab
+(`sim2claw.capability.lab`, left arm through `SimArmDevice`) reachable as ROS 2
+devices, so Kinex and any ROS tool can drive it. **Simulation only**: it opens
+no serial port, servo or camera, and refuses to start when an argument or
+environment variable names a hardware port (`/dev/tty.*`, `/dev/cu.*`,
+`/dev/ttyUSB*`, `/dev/video*`, `COM3`, `--port`, `FOLLOWER_PORT`, ...).
+
+```bash
+ros2/launch_sim.sh            # or --no-world
+```
+
+The launcher
+
+1. builds Kinex's `custom_interfaces` (world `Now`/`Wait` services) with colcon
+   when they are missing or stale (`build_kinex_interfaces.sh`: copies the
+   sources out of the installed Kinex package, builds them in the `sim`
+   environment into `ros2/generated/kinex_interfaces/`, about 10 s); without
+   Kinex installed it runs without the `sim_world` device;
+2. activates the pixi `sim` environment, puts `../src` on `PYTHONPATH` (no
+   install) and starts the node in its own process group on a private,
+   loopback-only graph (`ROS_DOMAIN_ID`, default 61;
+   `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`);
+3. on exit (Ctrl-C, SIGTERM, or the node exiting) stops the node's process
+   group (SIGTERM, then SIGKILL after 10 s, only while the node is still its
+   child) and removes the Fast DDS shared-memory files in
+   `/tmp/boost_interprocess` that appeared during the run and that no live
+   process still maps or locks (unlike `fastdds shm clean`, it never touches
+   other runs' files).
+
+The node steps physics at the model timestep (5 ms) paced by the wall clock
+(real-time factor 1.00 measured), publishes simulation time on `/clock`
+(reliable, transient local) and serves:
+
+| Endpoint | Type | Notes |
+| --- | --- | --- |
+| `/kinex/so101_left/joint_state` | `sensor_msgs/JointState` | 5 arm joints, prefixed names, 50 Hz, transient local |
+| `/kinex/so101_left/joint_target` | `trajectory_msgs/JointTrajectory` | timed from receipt, replaces the active one |
+| `/kinex/so101_left/stop` | `std_srvs/Trigger` | end the trajectory, hold the measured posture |
+| `/kinex/so101_left_gripper/joint_state` | `sensor_msgs/JointState` | `left_gripper`, 50 Hz |
+| `/kinex/so101_left_gripper/target` | `std_msgs/Float64` | jaw position (rad), persists |
+| `/kinex/so101_left_gripper/stop` | `std_srvs/Trigger` | keep the grip target (Kinex gripper semantics) |
+| `/kinex/interface_panel/lamps` | `std_msgs/String` | JSON `{"lamp_a": bool, "lamp_b": bool, "lamp_c": bool}`, 20 Hz |
+| `/kinex/panel_camera/image` | `sensor_msgs/Image` | rgb8 320x240 of `panel_cam`, 5 Hz, frame `panel_camera/base` |
+| `/kinex/sim_world/now`, `/wait`, `/stop` | Kinex `custom_interfaces` Now/Wait, Trigger | world time; waits are real time |
+
+The endpoints are the constants in `sim2claw.capability.ros.sim_endpoints`;
+the command semantics are `sim2claw.capability.ros.sim_runtime.LabRuntime`
+(the node's ROS-free core): trajectories are checked with `SimArmDevice`'s own
+validation (unknown or repeated joints, out-of-range targets) and rejected
+with a logged warning, and every step applies `SimArmDevice`'s contact rule,
+so a new disallowed contact (or tracking error above 0.35 rad) aborts the
+trajectory and holds the measured posture, exactly as `SimArmDevice.execute`
+would (tested step for step). The camera renders on its own thread (about
+35-50 ms per frame), so it never delays physics. The node holds about 1.2 GB
+(the lab model and its renderer) and uses about 30 % of one core.
+
+The matching Kinex device profiles are in `.kinex/devices/` (see the README
+there). Kinex's own ROS runtime is linux-64 only and the node discovers peers
+on loopback only, so Kinex has to run on the same host as the node; this
+workspace has no linux-64 platform yet.
+
+### Runtime additions
+
+- `sim` feature: `mujoco == 3.10.0` from PyPI (the uv application's version;
+  wheels `mujoco-3.10.0-cp312-cp312-macosx_11_0_arm64`, with `absl-py`,
+  `etils`, `glfw`, `pyopengl` from PyPI) and `pillow` from conda-forge (the lab
+  imports `sim2claw.capture`). NumPy differs: 2.5.5 (conda-forge, used by
+  rclpy) here, 2.2.6 in the uv environment.
+- `interfaces` feature: `c-compiler`, `cxx-compiler` (clang 21), `ninja`,
+  `colcon-common-extensions` from conda-forge, to build Kinex's
+  `custom_interfaces`. The built libraries link against the `sim`
+  environment, so they are rebuilt when `pixi.lock` changes.
+
 ## Tests
 
 ```bash
 uv run --locked pytest -q tests/test_capability_ros_description.py tests/test_capability_moveit_bridge.py  # no ROS
 SIM2CLAW_RUN_MOVEIT=1 uv run --locked pytest -q -s tests/test_capability_moveit_integration.py
+uv run --locked pytest -q tests/test_capability_kinex_profiles.py tests/test_capability_ros_sim_node.py
+SIM2CLAW_RUN_ROS_SIM=1 uv run --locked pytest -q -s tests/test_capability_ros_sim_node.py
 ```
+
+The sim-node integration test launches `launch_sim.sh` on a random private ROS
+domain, drives it from an rclpy client in the `sim` environment (joint state,
+an in-range trajectory, a rejected one, `stop` mid-motion, the gripper, lamps,
+one image, `/clock`, `now`/`wait`/`stop`), stops it and checks that no node
+process and no unheld Fast DDS file of the run is left.
 
 The integration test launches the stack for the lab workcell on a free
 loopback port and a random private ROS domain, plans in the lab (including a

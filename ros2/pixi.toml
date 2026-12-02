@@ -1,8 +1,9 @@
-# ROS 2 + MoveIt 2 planning runtime for sim2claw (RoboStack, native osx-arm64).
+# ROS 2 runtime for sim2claw (RoboStack, native osx-arm64).
 #
-# Planning only: no RViz, no setup assistant, no ros2_control hardware and no
-# serial/servo packages. MuJoCo stays in the uv application environment; this
-# environment only runs robot_state_publisher, move_group and the HTTP bridge.
+# default: MoveIt 2 planning only -- robot_state_publisher, move_group and the
+# HTTP bridge. sim (features sim + interfaces): the MuJoCo simulation node.
+# No RViz, no setup assistant, no ros2_control hardware and no serial/servo
+# packages in either environment.
 [workspace]
 name = "sim2claw-ros2"
 channels = ["https://prefix.dev/robostack-lyrical", "conda-forge"]
@@ -16,3 +17,23 @@ ros-lyrical-moveit-msgs = "*"
 ros-lyrical-moveit-ros-move-group = "*"
 ros-lyrical-moveit-planners-ompl = "*"
 ros-lyrical-moveit-kinematics = "*"
+
+# --- Simulation node (ros2/sim2claw_sim_node.py) -----------------------------
+# The sim node imports the MuJoCo capability lab from ../src (PYTHONPATH set by
+# launch_sim.sh, not installed). Same MuJoCo as the uv application.
+[feature.sim.dependencies]
+pillow = "*"
+
+[feature.sim.pypi-dependencies]
+mujoco = "==3.10.0"
+
+# Build tools for Kinex's custom_interfaces (world now/wait services), built
+# with colcon from the installed Kinex package by build_kinex_interfaces.sh.
+[feature.interfaces.dependencies]
+c-compiler = "*"
+cxx-compiler = "*"
+ninja = "*"
+colcon-common-extensions = "*"
+
+[environments]
+sim = ["sim", "interfaces"]

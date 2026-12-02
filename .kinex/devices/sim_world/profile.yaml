@@ -1,0 +1,44 @@
+# Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
+# Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
+# The URDF it names is generated next to it (git-ignored) by the same command.
+name: "sim_world"
+type: "world"
+description: "The sim2claw MuJoCo capability lab's world: simulation time paced to the wall clock (time passes by itself), published on /clock by the simulation node. Frame base is the MuJoCo world frame. The world executes no goals."
+source: "introspected"
+calibrated_at: null
+method: "introspection"
+loaded: false
+runtime:
+  domain_id: 61
+  nodes: []
+  observation: "now"
+operations:
+  now:
+    description: "World time, time_s (seconds of simulation time). No budget: used_s and max_s are NaN."
+    transport: "service"
+    direction: "input"
+    endpoint: "/kinex/sim_world/now"
+    type: "custom_interfaces/srv/Now"
+  wait:
+    description: "Wait seconds of world time; the reply gives time_s, the world time reached. The world executes no goals, so ended is empty and infinite seconds waits until stop. One wait at a time: a second is rejected."
+    transport: "service"
+    direction: "input"
+    endpoint: "/kinex/sim_world/wait"
+    type: "custom_interfaces/srv/Wait"
+    timeout_s: 120.0
+  stop:
+    description: "Cancel the pending wait; it replies success false."
+    transport: "service"
+    direction: "input"
+    endpoint: "/kinex/sim_world/stop"
+    type: "std_srvs/srv/Trigger"
+bounds: null
+surfaces: [{"name": "tabletop", "pose": {"translation_m": [-0.100144106, 0.565925049, 0.783883941], "rotation_xyzw": [0.0, 0.0, -0.176986605, 0.98421326]}, "extent": {"shape": "rectangle", "size_m": [1.3513037, 0.79171795]}}]
+frames:
+  base:
+    parent: null
+    translation_m: null
+    rotation_xyzw: null
+meta:
+  created_at: "2026-12-01T00:00:00.000Z"
+  updated_at: "2026-12-01T00:00:00.000Z"
