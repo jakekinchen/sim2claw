@@ -31,6 +31,11 @@ sim2claw-ops = "sim2claw.ops.cli:main"
 [tool.hatch.build.targets.wheel]
 packages = ["src/sim2claw", "evals"]
 
+[tool.hatch.build.targets.wheel.force-include]
+"third_party/mujoco_menagerie/robotstudio_so101/assets" = "sim2claw/demo_assets/robotstudio_so101/assets"
+"third_party/mujoco_menagerie/robotstudio_so101/LICENSE" = "sim2claw/demo_assets/robotstudio_so101/LICENSE"
+"third_party/mujoco_menagerie/robotstudio_so101/SOURCE.md" = "sim2claw/demo_assets/robotstudio_so101/SOURCE.md"
+
 [dependency-groups]
 dev = ["pytest>=8"]
 inspect = [

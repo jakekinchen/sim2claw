@@ -1,0 +1,105 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f4f5f1">
+    <title>Sample replays · sim2claw</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/branding/logo-mark.svg">
+    <link rel="stylesheet" href="/demo.css">
+    <script type="module" src="/demo.js"></script>
+  </head>
+  <body>
+    <header class="masthead">
+      <div class="masthead-inner">
+        <a class="wordmark" href="/demo.html">
+          <img src="/assets/branding/logo-mark.svg" alt="" width="32" height="32">
+          <span>sim2claw</span>
+        </a>
+        <a class="project-link" href="https://github.com/jakekinchen/sim2claw">Project and setup guide <span aria-hidden="true">↗</span></a>
+      </div>
+    </header>
+
+    <main>
+      <header class="intro">
+        <h1>Replay a robot grasp</h1>
+        <p>Watch an SO-101 arm try to move a chess pawn in MuJoCo. Jump to the grasp, then check where the pawn and its neighbors ended up.</p>
+      </header>
+
+      <div class="workspace">
+        <section class="replay" aria-labelledby="replay-title">
+          <header class="replay-header">
+            <div>
+              <span class="proof-label">Simulation replay</span>
+              <h2 id="replay-title">Pawn moves</h2>
+            </div>
+            <label class="sample-picker">
+              <span>Sample</span>
+              <select id="sample" disabled>
+                <option>Loading samples</option>
+              </select>
+            </label>
+          </header>
+
+          <div class="stage" id="stage" data-state="loading">
+            <img class="poster" src="/assets/workcell/studio-overview.png" alt="MuJoCo workcell with two robot arms and a chessboard" width="1280" height="720">
+            <canvas id="replay-canvas" aria-label="Interactive 3D workcell replay"></canvas>
+            <span class="stage-status" id="stage-status" role="status">Loading sample replay…</span>
+            <button class="reset-view" id="reset-view" type="button" disabled>Reset view</button>
+            <noscript><p class="noscript-note">Enable JavaScript to load the samples and play the 3D replay.</p></noscript>
+          </div>
+
+          <div class="transport">
+            <div class="playback">
+              <button class="play-button" id="play" type="button" disabled>
+                <span class="play-icon" aria-hidden="true"></span><span id="play-label">Play</span>
+              </button>
+              <input id="timeline" type="range" min="0" max="1000" value="0" aria-label="Replay position" disabled>
+              <span class="timecode" id="timecode">0:00 / 0:00</span>
+            </div>
+            <div class="phase-controls">
+              <span id="phase-label">Jump to</span>
+              <div class="phase-buttons" id="phase-buttons" role="group" aria-labelledby="phase-label"></div>
+            </div>
+          </div>
+        </section>
+
+        <aside class="evidence" aria-labelledby="result-title">
+          <h2 id="result-title">Simulation result</h2>
+          <p class="empty-result" id="empty-result">The selected sample’s result will appear here.</p>
+          <div id="results" hidden>
+            <p class="verdict" id="verdict"></p>
+            <p class="observation" id="observation"></p>
+            <p class="criteria">The evaluator checks lift, placement, release, and disturbance to other pieces.</p>
+            <dl class="metrics">
+              <div>
+                <dt>Peak pawn lift</dt>
+                <dd id="peak-lift"></dd>
+              </div>
+              <div>
+                <dt>Distance from target at the end</dt>
+                <dd id="target-distance"></dd>
+              </div>
+              <div>
+                <dt>Farthest another piece moved</dt>
+                <dd id="other-displacement"></dd>
+              </div>
+            </dl>
+            <p class="evidence-note">The replay uses commands from a recorded episode. The motion and measurements shown come from MuJoCo.</p>
+            <details class="provenance">
+              <summary>Replay data and provenance</summary>
+              <dl>
+                <div><dt>Source episode</dt><dd id="source-episode"></dd></div>
+                <div><dt>Proof class</dt><dd>Recorded actions replayed in a fixed simulation</dd></div>
+              </dl>
+              <ul>
+                <li><a id="trace-link" target="_blank" rel="noopener">Body-state trace (JSON)</a></li>
+                <li><a href="/publication/pawn_bg_ranked_grasp_v1/gallery_manifest.json" target="_blank" rel="noopener">Gallery manifest (JSON)</a></li>
+              </ul>
+            </details>
+          </div>
+        </aside>
+      </div>
+    </main>
+  </body>
+</html>

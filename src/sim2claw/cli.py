@@ -6,6 +6,7 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from .demo import add_arguments as add_demo_arguments, run_demo
 from .paths import DEFAULT_OUTPUT_ROOT, REPO_ROOT, STUDIO_ASSET_ROOT
 
 
@@ -31,6 +32,9 @@ def _parameter_assignments(values: Sequence[str] | None) -> dict[str, float]:
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="sim2claw")
     subparsers = parser.add_subparsers(dest="command", required=True)
+
+    demo = subparsers.add_parser("demo", help="explore a bundled simulation replay in your browser")
+    add_demo_arguments(demo)
 
     operations = subparsers.add_parser("ops", help="inspect source-linked operations history, lessons and structure")
     operations.add_argument("arguments", nargs=argparse.REMAINDER)
@@ -1226,13 +1230,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         return operations_main(values[1:])
 
+    args = build_parser().parse_args(values)
+    if args.command == "demo":
+        return run_demo(args)
+
     from .alignment import compare_alignment
     from .capture import fetch_capture
     from .doctor import doctor_json, format_doctor, run_doctor
     from .render import render_scene
     from .scene import scene_summary
 
-    args = build_parser().parse_args(values)
     if args.command == "doctor":
         report = run_doctor(args.target, args.render_probe)
         print(doctor_json(report) if args.as_json else format_doctor(report))

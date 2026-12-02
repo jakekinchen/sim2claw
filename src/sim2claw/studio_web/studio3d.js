@@ -5,10 +5,11 @@ import {
   disposeSceneLayer,
 } from "./scene_adapter.js";
 
-class ThreeReplayViewer {
-  constructor({ canvas, status }) {
+export class ThreeReplayViewer {
+  constructor({ canvas, status, cameraView }) {
     this.canvas = canvas;
     this.status = status;
+    this.cameraView = cameraView;
     this.renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
@@ -287,7 +288,7 @@ class ThreeReplayViewer {
 
   resetCamera() {
     if (!this.manifest) return;
-    const suggested = this.manifest.suggested_camera;
+    const suggested = this.cameraView ?? this.manifest.suggested_camera;
     const center = new THREE.Vector3().fromArray(
       suggested?.target || this.manifest.model.center,
     );
