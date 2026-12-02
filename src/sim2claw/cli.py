@@ -1133,6 +1133,12 @@ def build_parser() -> argparse.ArgumentParser:
         default=STUDIO_ASSET_ROOT,
     )
 
+    waypoint_reference = subparsers.add_parser(
+        "offline-waypoint-reference",
+        help="replay pinned training trajectories on the held-out simulation goals",
+    )
+    waypoint_reference.add_argument("--training-dataset", required=True, type=Path)
+
     groot_export = subparsers.add_parser(
         "groot-export",
         help="export evaluator-accepted dynamic chess demonstrations for GR00T N1.7",
@@ -2961,6 +2967,16 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sort_keys=True,
             )
         )
+        return 0
+    if args.command == "offline-waypoint-reference":
+        from .offline_waypoints import waypoint_reference_report
+
+        try:
+            report = waypoint_reference_report(args.training_dataset)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"status": "fail", "error": str(exc)}, sort_keys=True))
+            return 1
+        print(json.dumps(report, indent=2, sort_keys=True))
         return 0
     if args.command == "groot-export":
         from .groot_chess import export_groot_dataset

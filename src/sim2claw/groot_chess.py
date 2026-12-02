@@ -30,6 +30,7 @@ from .grasp import (
     _pinch_point,
     _solve_reach,
 )
+from .groot_execution import ACTION_EXECUTION_ADAPTERS, physics_targets_from_waypoints
 from .paths import DEFAULT_GROOT_CHESS_TASK_CONFIG, DEFAULT_GROOT_ZOH_DATASET_CONFIG
 from .scene import ROBOT_JOINTS, board_square_center, registered_board_center
 from .state_trace import EpisodeStateTraceRecorder
@@ -762,9 +763,12 @@ def replay_groot_sampled_actions(
     split: str,
     episode_index: int,
     actions: np.ndarray,
+    adapter: str = "sample_hold",
 ) -> dict[str, Any]:
-    """Replay sampled commands using the learned-policy zero-order hold."""
+    """Replay a precomputed plan using a simulation waypoint execution adapter."""
 
+    if adapter not in ACTION_EXECUTION_ADAPTERS:
+        raise ValueError(f"unsupported action execution adapter: {adapter}")
     if split not in {"training", "held_out"}:
         raise ValueError("split must be training or held_out")
     actions = np.asarray(actions, dtype=np.float64)
@@ -788,9 +792,20 @@ def replay_groot_sampled_actions(
         for name, body_id in _piece_bodies(env.model).items()
     }
     stride = int(contract["episode"]["sample_every_physics_steps"])
-    for action in actions:
-        for _ in range(stride):
-            env.step(action)
+    for step, action in enumerate(actions):
+        if adapter == "sample_hold":
+            targets = (action,) * stride
+        else:
+            following = actions[step + 1] if step + 1 < len(actions) else None
+            targets, _ = physics_targets_from_waypoints(
+                contract,
+                sample_step=step,
+                current=action,
+                next_waypoint=following,
+                adapter=adapter,
+            )
+        for target_action in targets:
+            env.step(target_action)
             maximum_height = max(maximum_height, float(env.piece_position()[2]))
     target = np.asarray(
         board_square_center(
