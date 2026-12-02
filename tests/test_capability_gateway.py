@@ -131,6 +131,110 @@ def test_physical_tier_refused_without_executor(env):
     assert _audit(env)[0]["status"] == "refused"
 
 
+def test_a_publication_that_does_not_allow_simulation_is_refused(env):
+    """A publication whose allowed tiers exclude simulation (a pre-fix
+    physical-tier publication) is never executed nor offered; the refusal is
+    the gateway's physical refusal."""
+
+    registry, _ = env
+    service, executor = _service(env)
+    path = registry.root / "panel.lamp_a.turn_on" / "1.0.0" / "publication.json"
+    payload = json.loads(path.read_text())
+    payload["allowed_tiers"] = ["physical"]
+    path.write_text(json.dumps(payload))
+    assert registry.load("panel.lamp_a.turn_on", "1.0.0").publication.allowed_tiers == ("physical",)
+    for arguments in ({}, {"tier": "simulation"}, {"tier": "physical"}):
+        result = service.call("local", "panel_lamp_a_turn_on_v1", arguments)
+        assert result.kind == "refused" and result.outcome.message == PHYSICAL_REFUSAL
+        assert result.outcome.receipt_path is None
+    assert executor.calls == []
+    assert [t["name"] for t in service.list_tools("local")] == ["panel_lamp_b_turn_on_v1"]
+    rows = _audit(env)
+    assert [r["status"] for r in rows] == ["refused"] * 3 + ["tool_skipped"]
+    assert rows[-1]["message"] == PHYSICAL_REFUSAL
+
+
+def test_a_physical_tier_spec_published_before_the_registry_refused_it_is_refused(env):
+    """Even with a publication claiming simulation, a hash-verified spec that
+    requires the physical tier never reaches the executor."""
+
+    from dataclasses import replace
+
+    from sim2claw.capability.identity import write_json_atomic
+    from sim2claw.capability.spec import Publication
+    from sim2claw.capability.types import AuthorityTier
+
+    from test_capability_foundation import _chain
+
+    registry, _ = env
+    spec = _spec(capability_id="panel.legacy.physical", required_tier=AuthorityTier.PHYSICAL)
+    evaluator, certificate, program = _chain(spec)
+    publication = Publication(spec.capability_id, "1.0.0", spec.sha256, certificate.sha256, program.sha256)
+    directory = registry.root / spec.capability_id / "1.0.0"
+    directory.mkdir(parents=True)
+    for name, record in (("spec", spec), ("evaluator", evaluator), ("certificate", certificate),
+                         ("program", program), ("publication", publication)):
+        write_json_atomic(directory / f"{name}.json", record.to_json())
+    assert registry.load(spec.capability_id, "1.0.0").publication.allowed_tiers == ("simulation",)
+    service, executor = _service(env)
+    result = service.call("local", "panel_legacy_physical_v1", {})
+    assert result.kind == "refused" and result.outcome.message == PHYSICAL_REFUSAL
+    assert executor.calls == []
+    assert "panel_legacy_physical_v1" not in [t["name"] for t in service.list_tools("local")]
+    assert replace(spec, required_tier=AuthorityTier.SIMULATION).sha256 != spec.sha256
+
+
+def test_a_tool_whose_latest_version_fails_verification_fails_closed(env):
+    """No fallback to an older version: the tool is refused and audited."""
+
+    from sim2claw.capability.gateway import ToolUnavailableError
+
+    registry, _ = env
+    service, executor = _service(env)
+    _publish(registry, _spec(input_schema=SCHEMA))  # 1.1.0
+    path = registry.root / "panel.lamp_b.turn_on" / "1.1.0" / "program.json"
+    program = json.loads(path.read_text())
+    program["body"]["steps"] = []
+    path.write_text(json.dumps(program))
+    with pytest.raises(ToolUnavailableError, match="1.1.0 failed verification"):
+        service.call_tool("local", "panel_lamp_b_turn_on_v1", {"count": 1})
+    assert executor.calls == []
+    row = _audit(env)[-1]
+    assert row["status"] == "tool_unavailable" and "1.1.0" in row["message"]
+    replies = _rpc(service, {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                             "params": {"name": "panel_lamp_b_turn_on_v1", "arguments": {"count": 1}}})
+    assert replies[0]["error"]["code"] == -32602 and "failed verification" in replies[0]["error"]["message"]
+    server = make_server(service)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        status, body = _http(server, "POST", "/v1/tools/panel_lamp_b_turn_on_v1", {"count": 1})
+        assert status == 404 and "failed verification" in body["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert executor.calls == []
+    # The other tool is unaffected.
+    assert service.call_tool("local", "panel_lamp_a_turn_on_v1", {}).success
+
+
+def test_capabilities_sharing_a_tool_name_are_refused(env, tmp_path):
+    """A registry written before the collision rule (two ids, one tool name)
+    resolves neither."""
+
+    import shutil
+
+    from sim2claw.capability.gateway import ToolUnavailableError
+
+    registry, _ = env
+    other = CapabilityRegistry(tmp_path / "other")
+    _publish(other, _spec(capability_id="panel.lamp_b_turn_on", input_schema=SCHEMA))
+    shutil.copytree(other.root / "panel.lamp_b_turn_on", registry.root / "panel.lamp_b_turn_on")
+    service, executor = _service(env)
+    with pytest.raises(ToolUnavailableError, match="share its tool name"):
+        service.call_tool("local", "panel_lamp_b_turn_on_v1", {"count": 1})
+    assert executor.calls == [] and _audit(env)[-1]["status"] == "tool_unavailable"
+
+
 def test_policy_refusal_and_rate_limit(env):
     now = [0.0]
     policy = GatewayPolicy(
@@ -254,11 +358,9 @@ def test_rest_round_trip(env):
     try:
         status, body = _http(server, "GET", "/v1/tools")
         assert status == 200 and len(body["tools"]) == 2
-        status, body = _http(server, "GET", "/v1/tools", client="narrow")
-        assert [t["name"] for t in body["tools"]] == ["panel_lamp_a_turn_on_v1"]
+        assert _http(server, "GET", "/v1/tools", client="local")[0] == 200
         status, body = _http(server, "POST", "/v1/tools/panel_lamp_b_turn_on_v1", {"count": 3})
         assert status == 200 and body["success"] is True
-        assert _http(server, "POST", "/v1/tools/panel_lamp_b_turn_on_v1", {"count": 3}, client="narrow")[0] == 403
         assert _http(server, "POST", "/v1/tools/panel_lamp_a_turn_on_v1", {"tier": "physical"})[0] == 403
         assert _http(server, "POST", "/v1/tools/missing_v1", {})[0] == 404
         assert _http(server, "POST", "/v1/tools/panel_lamp_b_turn_on_v1", {"count": "x"})[0] == 400
@@ -266,6 +368,39 @@ def test_rest_round_trip(env):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_rest_client_identity_is_fixed_by_the_server(env):
+    """The header cannot pick another client's permissions: a server acts for
+    the one client it was made for, and a header naming any other is refused."""
+
+    policy = GatewayPolicy.from_json({"clients": {"local": {"allow": ["*"]}, "narrow": {"allow": ["panel.lamp_a.*"]}}})
+    service, executor = _service(env, policy)
+    wide, narrow = make_server(service), make_server(service, client_id="narrow")
+    for server in (wide, narrow):
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        # A narrow caller cannot claim "local" on the narrow server, nor
+        # "narrow" on the local one (no silent downgrade or upgrade).
+        status, body = _http(narrow, "GET", "/v1/tools", client="local")
+        assert status == 403 and "'narrow' only" in body["error"]
+        assert _http(narrow, "POST", "/v1/tools/panel_lamp_b_turn_on_v1", {"count": 3}, client="local")[0] == 403
+        assert _http(wide, "GET", "/v1/tools", client="narrow")[0] == 403
+        assert executor.calls == []
+        # Without a header (or with its own name) the server's client applies.
+        status, body = _http(narrow, "GET", "/v1/tools")
+        assert [t["name"] for t in body["tools"]] == ["panel_lamp_a_turn_on_v1"]
+        assert _http(narrow, "GET", "/v1/tools", client="narrow")[0] == 200
+        assert _http(narrow, "POST", "/v1/tools/panel_lamp_b_turn_on_v1", {"count": 3})[0] == 403  # policy
+        assert _http(narrow, "POST", "/v1/tools/panel_lamp_a_turn_on_v1", {})[0] == 200
+        assert [call[0] for call in executor.calls] == ["panel.lamp_a.turn_on"]
+        assert {row["client_id"] for row in _audit(env)} == {"narrow"}
+    finally:
+        for server in (wide, narrow):
+            server.shutdown()
+            server.server_close()
+    with pytest.raises(ValueError):
+        make_server(service, client_id="")
 
 
 def test_rest_refuses_non_loopback(env):

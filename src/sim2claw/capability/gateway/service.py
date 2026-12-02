@@ -13,13 +13,8 @@ from typing import Any, Mapping
 
 from ..identity import write_json_atomic
 from ..registry import CapabilityRegistry, RegistryEntry, RegistryError
-from ..spec import PROOF_CLASS_SIMULATION, InvocationOutcome, ProgramExecutor
+from ..spec import PHYSICAL_REFUSAL, PROOF_CLASS_SIMULATION, InvocationOutcome, ProgramExecutor
 from .policy import GatewayPolicy
-
-PHYSICAL_REFUSAL = (
-    "physical execution requires the reviewed sim2claw physical gateway procedures; "
-    "this gateway runs simulation only"
-)
 TIER_SCHEMA = {"type": "string", "enum": ["simulation", "physical"], "default": "simulation"}
 _TOOL_NAME = re.compile(r"^(?P<base>.+)_v(?P<major>\d+)$")
 
@@ -34,6 +29,15 @@ class InvalidArgumentsError(ValueError):
 
 class UnsupportedSchemaError(UnknownToolError):
     """The capability's input schema uses features this gateway cannot enforce."""
+
+    def __str__(self) -> str:
+        return str(self.args[0])
+
+
+class ToolUnavailableError(UnknownToolError):
+    """The tool's registry entries cannot be trusted (a version in its major
+    fails hash-chain verification, or two capability ids share the tool
+    name): the gateway refuses it instead of serving another version."""
 
     def __str__(self) -> str:
         return str(self.args[0])
@@ -183,6 +187,16 @@ class CapabilityGatewayService:
         for entry in self.registry.active_entries():
             if not self.policy.can_see(client_id, entry.spec.capability_id):
                 continue
+            if (
+                "simulation" not in entry.publication.allowed_tiers
+                or entry.spec.required_tier.value != "simulation"
+            ):
+                # Never callable here (see call); not offered either.
+                self._audit(
+                    client_id, entry.publication.tool_name, entry.spec.capability_id, None,
+                    "tool_skipped", PHYSICAL_REFUSAL, entry.publication.version,
+                )
+                continue
             try:
                 check_schema_supported(entry.spec.input_schema, "input_schema")
             except UnsupportedSchemaError as exc:
@@ -226,21 +240,33 @@ class CapabilityGatewayService:
     # -- calling -----------------------------------------------------------
 
     def resolve_tool(self, tool_name: str) -> RegistryEntry:
-        """Latest active version within the major encoded in ``tool_name``."""
+        """Latest active version within the major encoded in ``tool_name``.
+
+        Fails closed: raises :class:`ToolUnavailableError` when a version
+        newer than the latest active one in that major (or that one itself)
+        fails verification, instead of falling back to an older version, and
+        when more than one capability id maps to ``tool_name``.
+        """
 
         match = _TOOL_NAME.match(tool_name)
         if match:
             base, major = match.group("base"), match.group("major")
-            for capability_id in self.registry.capability_ids():
-                if capability_id.replace(".", "_") != base:
-                    continue
+            owners = [c for c in self.registry.capability_ids() if c.replace(".", "_") == base]
+            if len(owners) > 1:
+                raise ToolUnavailableError(
+                    f"{tool_name} is unavailable: capabilities {owners} share its tool name"
+                )
+            for capability_id in owners:
                 for version in reversed(self.registry.versions(capability_id)):
                     if version.split(".")[0] != major:
                         continue
                     try:
                         entry = self.registry.load(capability_id, version)
-                    except RegistryError:
-                        continue
+                    except RegistryError as exc:
+                        raise ToolUnavailableError(
+                            f"{tool_name} is unavailable: {capability_id} {version} failed "
+                            f"verification ({exc})"
+                        ) from None
                     if entry.publication.status == "active":
                         return entry
         raise UnknownToolError(tool_name)
@@ -252,6 +278,9 @@ class CapabilityGatewayService:
         arguments = {} if arguments is None else arguments
         try:
             entry = self.resolve_tool(tool_name)
+        except ToolUnavailableError as exc:
+            self._audit(client_id, tool_name, None, None, "tool_unavailable", str(exc))
+            raise
         except UnknownToolError:
             self._audit(client_id, tool_name, None, None, "unknown_tool", "unknown tool")
             raise
@@ -279,7 +308,11 @@ class CapabilityGatewayService:
             self._audit(client_id, tool_name, spec.capability_id, None, "invalid_arguments", str(exc), pub.version)
             raise
 
-        if tier == "physical":
+        # A physical request, a publication that does not allow this tier (the
+        # only other tier is physical), or a spec (hash-verified, unlike the
+        # publication's mutable fields) that requires another tier is refused
+        # before the executor.
+        if tier == "physical" or tier not in pub.allowed_tiers or spec.required_tier.value != tier:
             self._audit(client_id, tool_name, spec.capability_id, tier, "refused", PHYSICAL_REFUSAL, pub.version, arguments=call_args)
             return CallResult(self._outcome(entry, tier, False, PHYSICAL_REFUSAL), "refused")
         decision = self.policy.decide(client_id, spec.capability_id, tier)

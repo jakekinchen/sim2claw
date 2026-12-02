@@ -102,6 +102,38 @@ def test_invoke_refuses_a_physical_request(tmp_path, capsys):
     assert "physical gateway" in outcome["message"]
 
 
+def test_compile_refuses_a_physical_tier_spec(tmp_path, capsys):
+    from dataclasses import replace
+
+    from sim2claw.capability.spec import PHYSICAL_REFUSAL, FunctionalModel
+    from sim2claw.capability.types import AuthorityTier
+
+    spec_path, model_path = tmp_path / "spec.json", tmp_path / "model.json"
+    spec_path.write_text(json.dumps(replace(_spec(), required_tier=AuthorityTier.PHYSICAL).to_json()))
+    model_path.write_text(json.dumps(FunctionalModel("m", "capability_lab_v1", ("lamp_b",), ()).to_json()))
+    code, out, _ = run(
+        capsys, "compile", "--spec", str(spec_path), "--model", str(model_path),
+        "--registry", str(tmp_path / "reg"), "--reports-root", str(tmp_path / "reports"),
+    )
+    payload = json.loads(out)
+    assert code == 3 and payload["error"] == PHYSICAL_REFUSAL and payload["published"] is False
+    assert not (tmp_path / "reg").exists() and not (tmp_path / "reports").exists()
+
+
+def test_invoke_refuses_a_tool_that_fails_verification(tmp_path, capsys):
+    registry = CapabilityRegistry(tmp_path / "reg")
+    publication = _publish(registry)
+    path = tmp_path / "reg" / publication.capability_id / "1.0.0" / "program.json"
+    payload = json.loads(path.read_text())
+    payload["body"]["steps"] = []
+    path.write_text(json.dumps(payload))
+    code, out, _ = run(
+        capsys, "invoke", publication.tool_name, "--registry", str(tmp_path / "reg"),
+        "--state-dir", str(tmp_path / "state"),
+    )
+    assert code == 3 and "failed verification" in json.loads(out)["error"]
+
+
 def test_argument_parsing():
     parser = cli.build_parser()
     args = parser.parse_args(
@@ -114,6 +146,8 @@ def test_argument_parsing():
     args = parser.parse_args(["invoke", "x_v1", "--args", '{"a": 1}', "--client", "kinex"])
     assert (args.tool_name, args.args, args.client) == ("x_v1", '{"a": 1}', "kinex")
     assert parser.parse_args(["serve-rest", "--port", "9"]).port == 9
+    assert parser.parse_args(["serve-rest"]).client == "local"
+    assert parser.parse_args(["serve-rest", "--client", "kinex"]).client == "kinex"
     assert parser.parse_args(["serve-mcp", "--client", "c", "--policy", "p.json"]).client == "c"
     assert parser.parse_args(["discover", "--out", "m.json", "--workers", "2"]).workers == 2
     with pytest.raises(SystemExit):
@@ -181,6 +215,14 @@ console.log(JSON.stringify({
   }),
   invoke_ok: parse('capability_invoke.js', { tool_name: 'panel_lamp_b_turn_on_v1', arguments: {} }),
   invoke_bad: parse('capability_invoke.js', { tool_name: 'Panel; rm -rf' }),
+  compile_keys: Object.keys(tools['capability_compile.js'].parameters.shape).sort(),
+  compile_bar_dropped: (() => {
+    const r = tools['capability_compile.js'].parameters.safeParse({
+      capability_id: 'panel.lamp_a.pulse', title: 't', description: 'd', goal_kind: 'observable_pulse',
+      channel: 'lamp_a', development: 0, heldout: 1, threshold: 0.2,
+    })
+    return r.success && !['development', 'heldout', 'threshold'].some(k => k in r.data)
+  })(),
 }))
 """
 
@@ -198,6 +240,14 @@ def test_kinex_tools_load_and_validate(tmp_path):
     assert all(kind == ["string", "function"] for kind in result["shape"].values())
     assert result["list_empty"] and result["discover_ok"] and result["compile_ok"] and result["invoke_ok"]
     assert not (result["discover_bad"] or result["compile_bad_kind"] or result["compile_bad_id"] or result["invoke_bad"])
+    # The agent being certified cannot choose its certification bar.
+    assert result["compile_keys"] == ["capability_id", "channel", "description", "goal_kind", "model", "title", "value"]
+    assert result["compile_bar_dropped"]
+
+
+def test_kinex_compile_tool_never_passes_a_certification_bar():
+    source = (REPO / ".kinex" / "tools" / "capability_compile.js").read_text()
+    assert not any(flag in source for flag in ("--development", "--heldout", "--threshold"))
 
 
 @pytest.mark.skipif(node is None or not KINEX_ZOD.is_dir(), reason="Kinex is not installed")

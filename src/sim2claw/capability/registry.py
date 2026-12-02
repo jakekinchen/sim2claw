@@ -17,6 +17,19 @@ The registry's certification ledger (``<root>/certification-ledger.jsonl``,
 :meth:`CapabilityRegistry.publish` accepts a certificate only when that ledger
 records it as a ``result`` on held-out seeds no earlier certification of the
 capability consumed.
+
+:meth:`CapabilityRegistry.publish` also refuses
+
+* a spec that requires the physical tier (simulation certificates never back
+  a physical publication);
+* a capability whose MCP tool name (dots become underscores) would collide
+  with another capability's already in the registry;
+* a new version within a major whose certification bar is weaker than the
+  latest active version's in that major: fewer held-out trials or a lower
+  ``min_success_lower_bound`` (see :meth:`CapabilityRegistry.bar_problem`),
+  so a recompile at a lower bar can never replace what the tool name serves.
+  The same bar re-certifies (a minor bump), a higher bar publishes, and a
+  changed spec starts a new major.
 """
 
 from __future__ import annotations
@@ -30,6 +43,7 @@ from ..paths import REPO_ROOT
 from .identity import write_json_atomic
 from .ledger import LedgerCorrupt, ledger_path_for, publication_problem, read_rows
 from .spec import (
+    PHYSICAL_REFUSAL,
     CapabilityProgram,
     CapabilitySpec,
     Certificate,
@@ -38,6 +52,7 @@ from .spec import (
     validate_capability_id,
     validate_semver,
 )
+from .types import AuthorityTier
 
 REGISTRY_ENV = "SIM2CLAW_CAPABILITY_REGISTRY"
 DEFAULT_REGISTRY_ROOT = REPO_ROOT / "outputs" / "capability-registry"
@@ -131,10 +146,16 @@ class CapabilityRegistry:
 
         Without ``version``, the next minor version is used when the spec is
         unchanged from the latest version, and the next major otherwise. The
-        certificate must be recorded in this registry's ledger (see the
-        module doc).
+        certificate must be recorded in this registry's ledger, and the
+        physical tier, tool-name collisions and a weaker bar within a major
+        are refused (see the module doc).
         """
 
+        if spec.required_tier is not AuthorityTier.SIMULATION:
+            raise RegistryError(PHYSICAL_REFUSAL)
+        collision = self.tool_name_collision(spec.capability_id)
+        if collision:
+            raise RegistryError(collision)
         verify_chain(spec, evaluator, certificate, program)
         if not certificate.passed:
             raise RegistryError(
@@ -161,6 +182,11 @@ class CapabilityRegistry:
         directory = self.root / spec.capability_id / version
         if directory.exists():
             raise RegistryError(f"{spec.capability_id} {version} already exists")
+        weaker = self.bar_problem(
+            spec, len(certificate.trials), certificate.min_success_lower_bound, version=version
+        )
+        if weaker:
+            raise RegistryError(weaker)
         publication = Publication(
             capability_id=spec.capability_id,
             version=version,
@@ -176,6 +202,62 @@ class CapabilityRegistry:
         write_json_atomic(directory / "program.json", program.to_json())
         write_json_atomic(directory / "publication.json", publication.to_json())
         return publication
+
+    def tool_name_collision(self, capability_id: str) -> str | None:
+        """Why ``capability_id`` may not be published here because another
+        capability already has its MCP tool name (``a.b_c`` and ``a_b.c``
+        are both ``a_b_c_v<major>``), or None."""
+
+        base = validate_capability_id(capability_id).replace(".", "_")
+        others = [c for c in self.capability_ids() if c != capability_id and c.replace(".", "_") == base]
+        if not others:
+            return None
+        return (
+            f"{capability_id} would share its tool name {base}_v<major> with {others}; "
+            "choose a capability id that differs after dots become underscores"
+        )
+
+    def bar_problem(
+        self,
+        spec: CapabilitySpec,
+        heldout_trials: int,
+        min_success_lower_bound: float,
+        *,
+        version: str | None = None,
+    ) -> str | None:
+        """Why a certificate with this bar (held-out trial count, minimum
+        Wilson lower bound) may not be published as ``version`` (default: the
+        version :meth:`publish` would choose) of ``spec``, or None.
+
+        It may not when the latest active version in the same major was
+        certified on more held-out trials or with a higher minimum lower
+        bound. A version in that major that fails verification is refused
+        too (fail closed); revoked versions do not count.
+        """
+
+        target = self._next_version(spec) if version is None else version
+        major = validate_semver(target)[0]
+        for existing in reversed(self.versions(spec.capability_id)):
+            if validate_semver(existing)[0] != major:
+                continue
+            entry = self.load(spec.capability_id, existing)  # RegistryError: fail closed
+            if entry.publication.status != "active":
+                continue
+            trials = len(entry.certificate.trials)
+            bound = entry.certificate.min_success_lower_bound
+            weaker = []
+            if int(heldout_trials) < trials:
+                weaker.append(f"{int(heldout_trials)} held-out trials < {trials}")
+            if float(min_success_lower_bound) < bound:
+                weaker.append(f"minimum Wilson lower bound {float(min_success_lower_bound):.3f} < {bound:.3f}")
+            if not weaker:
+                return None
+            return (
+                f"{spec.capability_id} {target} would replace active {existing} with a weaker "
+                f"certification bar ({'; '.join(weaker)}); certify on at least {trials} held-out "
+                f"trials with a minimum Wilson lower bound of at least {bound:.3f}"
+            )
+        return None
 
     def revoke(self, capability_id: str, version: str) -> Publication:
         entry = self.load(capability_id, version)

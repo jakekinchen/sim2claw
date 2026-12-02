@@ -18,8 +18,10 @@ killed while the launcher is still alive and unreaped, so the group id cannot
 have been reused. Anything of the run left after that is found by identity
 -- a process running this run's generated configuration or node script that
 started no earlier than the launch (``ps`` start times have one-second
-resolution) -- never by a bare pid, and killed. Callers get the numbers
-(ready time, stop time, what was killed, what is left) as JSON-ready dicts.
+resolution) -- never by a bare pid, and killed. Each MoveIt stack generates
+its configuration into a directory of its own (``launch_moveit.sh --out``),
+so those config paths name one run only. Callers get the numbers (ready
+time, stop time, what was killed, what is left) as JSON-ready dicts.
 
 Authority: simulation and planning only. Nothing here opens a camera, serial
 port or servo; the sim node itself refuses hardware arguments.
@@ -31,6 +33,7 @@ import json
 import os
 import random
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -281,8 +284,16 @@ class _Launcher:
 
 
 class MoveItStack(_Launcher):
-    """``ros2/launch_moveit.sh --workcell <w> --arm <a> --port <p>`` on a free
-    loopback port, ready when :meth:`MoveItPlanner.available` is true."""
+    """``ros2/launch_moveit.sh --workcell <w> --arm <a> --port <p> --out <dir>``
+    on a free loopback port, ready when :meth:`MoveItPlanner.available` is
+    true.
+
+    ``out_dir`` receives this run's generated MoveIt configuration and the
+    ``move_group`` pid file; by default a directory of its own beside
+    ``log_path`` (``moveit-config-<workcell>-<arm>-<random>``). The config
+    paths on the processes' command lines are how teardown recognises this
+    run's processes, so two stacks must never share an ``out_dir``.
+    """
 
     name = "launch_moveit.sh"
 
@@ -295,13 +306,17 @@ class MoveItStack(_Launcher):
         port: int | None = None,
         domain: int | None = None,
         ready_timeout_s: float = 180.0,
+        out_dir: Path | None = None,
     ) -> None:
         super().__init__(log_path, domain=domain)
         self.workcell = workcell
         self.arm = arm
         self.port = free_port() if port is None else int(port)
         self.ready_timeout_s = float(ready_timeout_s)
-        self.out_dir = ROS2_DIR / "generated" / f"{workcell}-{arm}"
+        if out_dir is None:
+            out_dir = self.log_path.parent / f"moveit-config-{workcell}-{arm}-{secrets.token_hex(4)}"
+        # Absolute and normalized, as the launcher puts it on the command lines.
+        self.out_dir = Path(os.path.abspath(out_dir))
         self.pid_file = self.out_dir / "move_group.pid"
         self.move_group_pid: int | None = None
 
@@ -329,7 +344,7 @@ class MoveItStack(_Launcher):
         self.pid_file.unlink(missing_ok=True)  # never trust a pid file from an earlier run
         self._spawn([
             str(ROS2_DIR / "launch_moveit.sh"), "--workcell", self.workcell,
-            "--arm", self.arm, "--port", str(self.port),
+            "--arm", self.arm, "--port", str(self.port), "--out", str(self.out_dir),
         ])
         client = MoveItPlanner(self.url, arm=self.arm, tool_site=f"{self.arm}_press_tip", timeout_s=15.0)
         while not client.available():
@@ -349,6 +364,7 @@ class MoveItStack(_Launcher):
             "tool_site": health.get("tool_site"),
             "urdf_sha256": health.get("urdf_sha256"),
             "move_group_pid": self.move_group_pid,
+            "config_dir": str(self.out_dir),
         }
 
     def stop(self) -> dict[str, Any]:

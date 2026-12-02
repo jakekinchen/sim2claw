@@ -600,7 +600,9 @@ def moveit_step(model: FunctionalModel, run_dir: Path, options: E2EOptions) -> d
 
     spec = _spec_by_id(options.moveit_spec)
     base = run_dir / "moveit"
-    stack = MoveItStack(base / "launch_moveit.log", workcell="lab", arm="left")
+    # Its own generated config directory: the config paths on the processes'
+    # command lines are what teardown recognises this run's processes by.
+    stack = MoveItStack(base / "launch_moveit.log", workcell="lab", arm="left", out_dir=base / "moveit-config")
     result: dict[str, Any] = {"spec": spec.capability_id, "workcell": "lab", "arm": "left", "status": "error"}
     try:
         _progress(f"MoveIt: launching ros2/launch_moveit.sh --workcell lab on port {stack.port}, domain {stack.domain}")

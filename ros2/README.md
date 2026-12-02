@@ -58,8 +58,8 @@ from the MuJoCo planner's.
 The script
 
 1. generates the robot description and MoveIt configuration from the selected
-   MuJoCo workcell into `ros2/generated/<workcell>-<arm>/` (git-ignored) with
-   `uv run --locked python -m sim2claw.capability.ros.description`;
+   MuJoCo workcell into `--out DIR` (default `ros2/generated/<workcell>-<arm>/`,
+   git-ignored) with `uv run --locked python -m sim2claw.capability.ros.description`;
 2. activates the pixi environment and starts `robot_state_publisher`,
    `move_group` (planning only, in its own session so a terminal Ctrl-C does
    not reach it) and `sim2claw_moveit_bridge.py` on a private,
@@ -70,10 +70,14 @@ The script
 Never leave the stack running: stop it with Ctrl-C (or SIGTERM to the
 script). `move_group` is stopped with SIGKILL because MoveIt 2.15.2 on this
 platform segfaults in its node teardown after a clean shutdown. While it runs
-its pid is in `ros2/generated/<workcell>-<arm>/move_group.pid` (written
+its pid is in `<out>/move_group.pid` (written
 atomically, removed at start and on cleanup); pids are reused, so confirm the
 process still runs that directory's `move_group.yaml` and started after the
-launch before signalling it. The launcher itself only signals processes that
+launch before signalling it. That check only identifies a run if no other
+stack uses the same directory: programs and tests that may run beside another
+stack (`MoveItStack`, the e2e driver, the integration test) always pass an
+`--out` directory of their own, and only a human launch uses the shared
+default. The launcher itself only signals processes that
 are still its children. The script
 then runs `fastdds shm clean` to drop the shared-memory segments a killed
 Fast DDS participant leaves in `/tmp/boost_interprocess`.
@@ -244,7 +248,8 @@ camera-thread failure is logged and stops the node; the always-on tests cover
 another process holds open or maps, through a symlinked directory, survives).
 
 The integration test launches the stack for the lab workcell on a free
-loopback port and a random private ROS domain, plans in the lab (including a
+loopback port, a random private ROS domain and a config directory of its own
+(`--out` under pytest's temporary directory), plans in the lab (including a
 downward approach above a panel element), checks every plan with the MuJoCo
 planner's `CollisionChecker` and `ArmKinematics`, and stops every process
 afterwards. Plans are simulation-class evidence only.

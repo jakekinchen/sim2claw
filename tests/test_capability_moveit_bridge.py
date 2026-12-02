@@ -190,3 +190,90 @@ def test_backend_errors_map_to_their_status(bridge):
 def test_handler_has_a_socket_timeout():
     handler = bridge_http.make_handler(FakeBackend())
     assert handler.timeout == bridge_http.HANDLER_TIMEOUT_S <= 30
+
+
+class LabBackend(FakeBackend):
+    """A bridge for the capability lab's tool site (no ROS): records scenes."""
+
+    def __init__(self, health: dict) -> None:
+        super().__init__()
+        self._health = health
+        self.fail_scene = False
+
+    def health(self):
+        return dict(self._health)
+
+    def scene(self, payload):
+        if self.fail_scene:
+            raise bridge_http.BridgeError(503, "move_group service /apply_planning_scene is not available")
+        return super().scene(payload)
+
+
+def test_planner_resyncs_the_live_scene_only_when_it_moved():
+    """The MotionPlanner scene hook keeps MoveIt's world in step with the
+    simulation (a slid switch) without a bridge round trip per plan, and a
+    scene it could not refresh is never planned against."""
+
+    import numpy as np
+
+    from sim2claw.capability.lab import CapabilityLab
+    from sim2claw.capability.planning.moveit_planner import SCENE_RESYNC_TOLERANCE, MoveItPlanner
+    from sim2claw.capability.ros.description import tool_site_name, urdf_sha256
+
+    lab = CapabilityLab()
+    model = lab.model
+    backend = LabBackend(
+        {"ok": True, "arm": "left", "move_group_ready": True, "workcell": "lab",
+         "tool_site": tool_site_name(model, "left"), "urdf_sha256": urdf_sha256(model, "left")}
+    )
+    server = bridge_http.make_server(backend, 0)
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        planner = MoveItPlanner(f"http://127.0.0.1:{server.server_address[1]}", arm="left")
+        q = [0.0] * 5
+        # No synced model yet: the hook cannot refresh, so plans fail instead of
+        # running against whatever scene the bridge holds.
+        planner.set_scene_qpos(lab.data.qpos)
+        refused = planner.plan_to_joint("left", q, q)
+        assert not refused.success and "sync_scene" in refused.message
+        assert [name for name, _ in backend.calls] == []
+
+        planner.sync_scene(model, lab.data)
+        scenes = lambda: [p for name, p in backend.calls if name == "scene"]  # noqa: E731
+        assert len(scenes()) == 1
+        qpos = np.array(lab.data.qpos, dtype=float)
+        planner.set_scene_qpos(qpos)  # unchanged
+        arm = [model.jnt_qposadr[model.joint(f"left_{j}").id] for j in
+               ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")]
+        qpos[arm] += 0.3  # the planned arm is not part of the scene
+        switch = model.jnt_qposadr[model.joint("panel_element_4_joint").id]
+        qpos[switch] += SCENE_RESYNC_TOLERANCE / 2  # below the tolerance
+        planner.set_scene_qpos(qpos)
+        assert len(scenes()) == 1
+
+        qpos[switch] += 0.008  # the switch slid
+        planner.set_scene_qpos(qpos)
+        assert len(scenes()) == 2
+
+        def switch_pose(payload):
+            (obj,) = [o for o in payload["objects"] if o["id"] == "panel_element_4"]
+            return np.array(obj["primitives"][0]["position"])
+
+        assert np.linalg.norm(switch_pose(scenes()[1]) - switch_pose(scenes()[0])) == pytest.approx(
+            0.008 + SCENE_RESYNC_TOLERANCE / 2, abs=1e-6
+        )
+        ok = planner.plan_to_joint("left", q, q)  # the fake echoes; it reached the bridge
+        assert "planning scene" not in ok.message
+
+        backend.fail_scene = True
+        qpos[switch] -= 0.008
+        planner.set_scene_qpos(qpos)
+        stale = planner.plan_to_joint("left", q, q)
+        assert not stale.success and stale.message.startswith("planning scene not refreshed")
+        backend.fail_scene = False
+        planner.set_scene_qpos(qpos)  # retried even though nothing moved since
+        assert len(scenes()) == 3
+        assert "planning scene" not in planner.plan_to_joint("left", q, q).message
+    finally:
+        server.shutdown()
+        server.server_close()

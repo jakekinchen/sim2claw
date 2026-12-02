@@ -2,12 +2,14 @@
 # Start the planning-only MoveIt 2 stack for one sim2claw arm:
 # robot_state_publisher + move_group + the loopback HTTP bridge.
 #
-# Usage: ros2/launch_moveit.sh [--workcell lab|canonical] [--arm left|right] [--port 8765]
+# Usage: ros2/launch_moveit.sh [--workcell lab|canonical] [--arm left|right] [--port 8765] [--out DIR]
 #
 # 1. Generates the URDF/SRDF/MoveIt config from the MuJoCo workcell (default:
-#    the capability lab, tool site <arm>_press_tip) into
-#    ros2/generated/<workcell>-<arm>/ (uv environment; MuJoCo never enters the
+#    the capability lab, tool site <arm>_press_tip) into DIR (default
+#    ros2/generated/<workcell>-<arm>/; uv environment, MuJoCo never enters the
 #    pixi env). Plan with the same workcell model you give MoveItPlanner.
+#    Programs that may run beside another stack pass their own --out, so the
+#    config paths on the processes' command lines identify this run.
 # 2. Activates the pixi ROS 2 environment and starts the three processes on a
 #    private, loopback-only ROS graph (ROS_DOMAIN_ID, default 61).
 # 3. Runs until one process exits or the script receives SIGINT/SIGTERM, then
@@ -19,12 +21,14 @@ REPO="$(cd "$HERE/.." && pwd)"
 WORKCELL="lab"
 ARM="left"
 PORT="8765"
+OUT=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --workcell) WORKCELL="$2"; shift 2 ;;
     --arm) ARM="$2"; shift 2 ;;
     --port) PORT="$2"; shift 2 ;;
-    -h|--help) sed -n '2,14p' "$0"; exit 0 ;;
+    --out) OUT="$2"; shift 2 ;;
+    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -37,7 +41,9 @@ if [ ! -d "$HERE/.pixi/envs/default" ]; then
   exit 3
 fi
 
-OUT="$HERE/generated/$WORKCELL-$ARM"
+[ -n "$OUT" ] || OUT="$HERE/generated/$WORKCELL-$ARM"
+mkdir -p "$OUT"
+OUT="$(cd "$OUT" && pwd)"  # absolute: the generator runs from the repository root
 PID_FILE="$OUT/move_group.pid"
 # A pid file left by a launcher that could not clean up names a process that
 # is gone or, worse, a reused pid: drop it before anything can read it.

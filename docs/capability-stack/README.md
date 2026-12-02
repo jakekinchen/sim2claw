@@ -34,7 +34,14 @@ one:
    success predicate and the threshold. A rung is published only if its
    Wilson lower bound on held-out success reaches the threshold (default
    0.8 on 20 seeds, which only 20/20 passes). Held-out seeds are single-use
-   per capability and registry; results are reported as counts only.
+   per capability and registry. Compile reports, tool descriptions and the
+   CLI and Kinex outputs give held-out results as counts and failure
+   categories only; the registry's `certificate.json` keeps the per-seed
+   held-out trials (the evidence behind the certificate, on seeds that are
+   never used again for that capability). Within a major version the
+   certification bar (held-out trial count, minimum lower bound) can only be
+   matched or raised: the registry refuses a weaker one, and the Kinex
+   compile tool does not expose it.
 3. **Capability gateway** (`gateway/`). Certified capabilities are
    published to a hash-chained registry (spec -> evaluator -> certificate ->
    program -> publication, immutable versions) and served as MCP tools over
@@ -52,6 +59,12 @@ The foundation:
   simulation node serves the lab as Kinex devices.
 - **MoveIt 2.15.2 + OMPL** is a second classical planner behind the same
   `MotionPlanner` protocol, planning only, through a loopback HTTP bridge.
+  The action primitives need nothing beyond that protocol (their contact
+  checks use checkers they own), and MoveIt's planning scene follows the
+  live simulation through the protocol's optional `set_scene_qpos` hook.
+  Verified live for a press program (`panel.lamp_a.pulse`, default settings)
+  and a slide program (`panel.lamp_c.turn_on`, reduced settings); see "What
+  is verified".
 - **Kinex 1.1.4** is the agent-facing runtime: device profiles for the sim
   node, and tools plus a skill that drive the stack through its CLI.
 
@@ -169,15 +182,23 @@ The registry is `outputs/capability-registry` unless `--registry` or
 `$SIM2CLAW_CAPABILITY_REGISTRY` says otherwise; compile reports go to
 `runs/capability-compile/`, gateway receipts and the audit log to
 `runs/capability-gateway/`. Exit codes: 0 ok, 1 the work failed (not
-certified, invocation failed), 2 caller error, 3 refused by policy.
+certified, invocation failed), 2 caller error (including a certification bar
+weaker than the published one in the same major), 3 refused (by policy, a
+physical-tier spec or request, or a tool whose registry entries fail
+verification).
 
 **Serve.** `uv run --locked sim2claw capability serve-mcp [--client ID]
 [--policy POLICY.json]` speaks MCP (protocol 2025-06-18 or 2025-03-26) over
 stdio; stdout carries only JSON-RPC. To use it from an MCP client, register a
 stdio server with command `uv` and arguments
 `["--directory", "<repo>", "run", "--locked", "sim2claw", "capability", "serve-mcp"]`.
-`serve-rest --port N` serves `GET /v1/tools` and `POST /v1/tools/<name>` on
-127.0.0.1 only, with the client in the `X-Sim2claw-Client` header. The
+`serve-rest [--client ID] --port N` serves `GET /v1/tools` and
+`POST /v1/tools/<name>` on 127.0.0.1 only, for the one gateway client `ID`
+(default `local`). The client is fixed by the server, not chosen per request:
+an `X-Sim2claw-Client` header is optional and must name that same client (any
+other is refused with 403). The REST server cannot tell local callers apart,
+so anything that can reach its loopback port acts as that client: run one
+server per client and keep the port to it. The
 default policy allows client `local` every capability at the simulation tier;
 a policy file is `{"clients": {"<id>": {"allow": ["panel.*"], "tiers":
 ["simulation"], "max_calls_per_minute": 30}}}`. Each tool's description
@@ -185,10 +206,15 @@ states its version, backend, held-out successes, Wilson lower bound and
 proof class.
 
 **MoveIt.** `ros2/launch_moveit.sh --workcell lab --port 8765` (Ctrl-C to
-stop) makes the `classical[moveit]` rung available to every compile, since
-the default ladder probes `http://127.0.0.1:8765`; it is second on the
-ladder, so it runs only when the MuJoCo rung does not certify. Details,
-bridge endpoints and the integration test: `ros2/README.md`.
+stop) makes the `classical[moveit]` rung available to compiles, since the
+default ladder probes `http://127.0.0.1:8765`; it is second on the ladder,
+so it runs only when the MuJoCo rung does not certify. Press and slide
+programs both run on it (live evidence below: one press spec at default
+settings, one slide spec at reduced settings; the other specs have not been
+certified through MoveIt). Programs and tests that launch a stack beside
+others pass `--out DIR` so its generated config, and so the identity of its
+processes, is theirs alone. Details, bridge endpoints and the integration
+test: `ros2/README.md`.
 
 **ROS sim node and Kinex devices.** `ros2/launch_sim.sh` serves the lab arm,
 gripper, panel lamps, panel camera and world clock under `/kinex/<device>/`
@@ -201,7 +227,11 @@ are checked against Kinex's own schema and the node is driven with rclpy.
 **Kinex tools.** With Kinex 1.1.4 started in this repository, the tools in
 `.kinex/tools/` (`capability_discover`, `capability_compile`,
 `capability_list`, `capability_invoke`) and the skill
-`.kinex/skills/capability-compiler/SKILL.md` run the CLI above; none of them
+`.kinex/skills/capability-compiler/SKILL.md` run the CLI above. The compile
+tool always uses the CLI's default certification bar (5 development and 20
+held-out seeds, Wilson lower bound at least 0.8): the agent being certified
+cannot choose it, while `--development/--heldout/--threshold` stay on the
+CLI for humans. None of them
 can request the physical tier. See `.kinex/CAPABILITIES.md`. The tool modules
 are loaded and executed with Kinex's own Zod in `tests/test_capability_cli.py`;
 no live Kinex agent session has driven them yet.
@@ -224,13 +254,21 @@ about 220 unrelated failures.
 
 ## Authority and proof-class boundaries
 
-- **Simulation tier only.** Nothing in `sim2claw.capability`, `ros2/` or
-  `.kinex/` opens a physical camera, serial port or servo or commands
-  physical motion (the "panel camera" is a MuJoCo render), and nothing
-  imports `sim2claw.physical_gateway`. The gateway
+- **Simulation tier only.** Nothing in `sim2claw.capability`, `ros2/`,
+  the capability tools `.kinex/tools/capability_*.js`, `.kinex/lib/` or
+  `.kinex/devices/` opens a physical camera, serial port or servo or
+  commands physical motion (the "panel camera" is a MuJoCo render), and
+  nothing there imports `sim2claw.physical_gateway`. This covers only those
+  files: other Kinex tools a checkout keeps in `.kinex/tools/` (for example
+  an untracked camera-capture tool) are outside this stack and may well open
+  hardware. The gateway
   refuses every `tier: "physical"` request with "physical execution requires
   the reviewed sim2claw physical gateway procedures; this gateway runs
-  simulation only", runs nothing, writes no receipt and logs the refusal.
+  simulation only", runs nothing, writes no receipt and logs the refusal; it
+  refuses with the same message a publication whose allowed tiers exclude
+  simulation, and omits it from the tool list. The compiler and the registry
+  refuse a spec whose `required_tier` is not `simulation` with that message,
+  so a simulation certificate never backs a physical-tier publication.
   The sim node refuses to start when an argument or environment variable
   names a hardware port. MoveIt runs with execution disabled and no
   controllers. The Kinex profiles name no port, and the Kinex invoke tool
@@ -249,8 +287,19 @@ about 220 unrelated failures.
   predicate, threshold and the hashes of the evaluation code) is frozen
   before any trial. A held-out seed consumed for a capability is never used
   again for it in that registry; development and gateway runs refuse
-  held-out seeds; held-out outcomes appear only as counts and failure
-  categories. Training code (none yet) never promotes itself.
+  held-out seeds; compile reports, tool descriptions and the CLI and Kinex
+  outputs give held-out outcomes only as counts and failure categories. The
+  registry's `certificate.json` does keep the per-seed held-out trials, as
+  the certificate's evidence; those seeds are single-use, so reading them
+  cannot steer a later certification of the capability. Within a major the
+  bar cannot be lowered: the registry refuses a version certified on fewer
+  held-out trials or with a lower minimum Wilson lower bound than the latest
+  active one (the compiler checks before any trial), and the Kinex compile
+  tool has no bar parameters. The gateway fails closed: if a version of a
+  tool's major fails hash-chain verification it refuses the tool (and
+  audits it) instead of serving an older version, and the registry refuses
+  a capability id whose tool name would collide with another's (`a.b_c` and
+  `a_b.c`). Training code (none yet) never promotes itself.
 - **Agent programs are a trust boundary, not a sandbox.** They run with an
   allow-listed AST and builtins, an actuation and wait budget, in a child
   process under a wall-clock limit and a memory watchdog. Run only reviewed
@@ -331,6 +380,25 @@ The stack stopped in 1.70 s with no process of the run left. MoveIt
 plans are not deterministic (OMPL exposes no seed), so this certificate is
 evidence for the program, not for a repeatable trajectory.
 
+**MoveIt rung, slide program** (after the final review's fix wave; the run
+above predates it and covers a press only). `uv run --locked python
+scripts/capability_e2e.py --moveit --moveit-spec panel.lamp_c.turn_on
+--development 2 --heldout 6 --threshold 0.5`, run directory
+`runs/capfix-moveit-slide-20261202T081458Z/` (git-ignored): the stack was ready in 2.04 s with its
+generated config in the run's own `moveit/moveit-config/`;
+`panel.lamp_c.turn_on` (a slide of `element_4`) compiled with
+`classical[moveit]` first: development 2/2 in 2.75 s, held-out 6/6 on seeds
+11000-11005 of its own registry in 6.43 s, Wilson lower bound 0.610
+(threshold 0.5), published 1.0.0; one gateway invocation turned lamp C on in
+1.05 s; the stack stopped in 1.01 s with no process of the run left. These
+are reduced settings: a slide through MoveIt has not been certified at the
+default 20 held-out seeds. Before the fix the same compile failed every
+trial: first because the primitives called a MuJoCo-planner-only method,
+then because a Cartesian move through MoveIt holds the tool axis only to
+0.15 rad and the following tool line corrected that in its first
+millimetre (a joint jump); a tool line now re-aligns such an axis in place
+first.
+
 **ROS sim node.** `launch_sim.sh` started the node in 0.43 s (Kinex
 interfaces already built; building them the first time took about 13 s in a
 pilot run) and an rclpy client in the pixi `sim` environment read the
@@ -382,3 +450,11 @@ Known limitations that stay open:
   the same seed values, as the main and MoveIt registries of the e2e run do.
 - Arm self-contact is checked in the action primitives, not yet in the
   planner or the simulated device.
+- A publication's `status` and `allowed_tiers` are not covered by the hash
+  chain (`status` must change on revocation). The gateway therefore also
+  checks the hash-verified spec's `required_tier`, so an edited
+  `allowed_tiers` can only make a tool less callable, but an edited `status`
+  can hide or re-activate a version. Reopen when the registry gets a signed
+  or append-only revocation log.
+- The e2e driver's `checks` require the MoveIt rung to have run, not to have
+  published; read `moveit.status` for the outcome.
