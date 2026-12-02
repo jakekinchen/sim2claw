@@ -6,6 +6,8 @@ from dataclasses import replace
 import numpy as np
 import pytest
 
+from sim2claw.capability.identity import sha256_of
+from sim2claw.capability.ledger import append_row, read_rows
 from sim2claw.capability.registry import CapabilityRegistry, RegistryError
 from sim2claw.capability.spec import (
     ActionPrimitive,
@@ -36,8 +38,9 @@ def _spec(**overrides) -> CapabilitySpec:
     return replace(base, **overrides)
 
 
-def _chain(spec: CapabilitySpec, successes: int = 20, trials: int = 20):
+def _chain(spec: CapabilitySpec, successes: int = 20, trials: int = 20, heldout_start: int = 10100):
     dev, held = heldout_and_development_seeds(100, 5, trials)
+    held = tuple(range(heldout_start, heldout_start + trials))
     evaluator = EvaluatorManifest(
         evaluator_id="panel_lamp_eval_v1",
         capability_id=spec.capability_id,
@@ -61,6 +64,43 @@ def _chain(spec: CapabilitySpec, successes: int = 20, trials: int = 20):
         trials=results,
         min_success_lower_bound=evaluator.min_success_lower_bound,
     )
+    return evaluator, certificate, program
+
+
+def _record(registry: CapabilityRegistry, evaluator, certificate, program) -> None:
+    """Write the intent and result rows certify() writes, in the registry's ledger."""
+
+    registry.root.mkdir(parents=True, exist_ok=True)
+    base = {
+        "capability_id": evaluator.capability_id,
+        "spec_sha256": evaluator.spec_sha256,
+        "evaluation_key": sha256_of({"evaluator": evaluator.sha256, "program": program.sha256}),
+        "evaluator_sha256": evaluator.sha256,
+        "program_sha256": program.sha256,
+        "backend_id": program.backend_id,
+        "heldout_seeds": list(evaluator.heldout_seeds),
+    }
+    append_row(registry.ledger_path, {**base, "kind": "intent", "started_at": certificate.issued_at})
+    append_row(
+        registry.ledger_path,
+        {**base, "kind": "result", "certificate_sha256": certificate.sha256, "successes": certificate.successes,
+         "trials": len(certificate.trials), "issued_at": certificate.issued_at},
+    )
+
+
+def _certified(registry: CapabilityRegistry, spec: CapabilitySpec, successes: int = 20, trials: int = 20):
+    """A chain whose certification the registry's ledger records, on held-out
+    seeds never consumed for the capability."""
+
+    used = {
+        int(seed) for row in read_rows(registry.ledger_path)
+        if row.get("capability_id") == spec.capability_id for seed in row.get("heldout_seeds") or ()
+    }
+    start = 10100
+    while used & set(range(start, start + trials)):
+        start += 10_000
+    evaluator, certificate, program = _chain(spec, successes, trials, heldout_start=start)
+    _record(registry, evaluator, certificate, program)
     return evaluator, certificate, program
 
 
@@ -119,19 +159,32 @@ def test_evaluator_rejects_overlapping_seeds():
         EvaluatorManifest("e", spec.capability_id, spec.sha256, {}, (1, 2), (2, 3), {}, 0.8)
 
 
+def test_evaluator_rejects_repeated_seeds():
+    spec = _spec()
+    evaluator, _, _ = _chain(spec)
+    with pytest.raises(ValueError, match="held-out seeds must be unique"):
+        replace(evaluator, heldout_seeds=(101000,) * 6)
+    with pytest.raises(ValueError, match="development seeds must be unique"):
+        replace(evaluator, development_seeds=(100, 100, 101))
+    with pytest.raises(ValueError, match="unique"):
+        EvaluatorManifest.from_json({**evaluator.to_json(), "heldout_seeds": [10100, 10101, 10100]})
+
+
 def test_registry_publish_resolve_revoke(tmp_path):
     registry = CapabilityRegistry(tmp_path)
     spec = _spec()
-    evaluator, certificate, program = _chain(spec)
+    evaluator, certificate, program = _certified(registry, spec)
     publication = registry.publish(spec, evaluator, certificate, program)
     assert publication.version == "1.0.0"
     assert publication.tool_name == "panel_lamp_b_turn_on_v1"
     entry = registry.resolve(spec.capability_id)
     assert entry.certificate.passed and entry.program == program
-    # Same spec, new certificate -> minor bump; changed spec -> major bump.
-    assert registry.publish(spec, evaluator, certificate, program).version == "1.1.0"
+    # Same spec, new certificate (on fresh held-out seeds) -> minor bump; changed spec -> major bump.
+    ev1b, cert1b, prog1b = _certified(registry, spec)
+    assert ev1b.heldout_seeds[0] == 20100
+    assert registry.publish(spec, ev1b, cert1b, prog1b).version == "1.1.0"
     spec2 = _spec(description="Make lamp B read on, verified twice.")
-    ev2, cert2, prog2 = _chain(spec2)
+    ev2, cert2, prog2 = _certified(registry, spec2)
     assert registry.publish(spec2, ev2, cert2, prog2).version == "2.0.0"
     registry.revoke(spec.capability_id, "2.0.0")
     assert registry.resolve(spec.capability_id).publication.version == "1.1.0"
@@ -153,12 +206,41 @@ def test_registry_refuses_failed_or_broken_chains(tmp_path):
     dev_trial = replace(certificate, trials=(TrialResult(seed=evaluator.development_seeds[0], success=True, duration_s=1.0),) * 30)
     with pytest.raises(RegistryError, match="held-out"):
         registry.publish(spec, evaluator, dev_trial, program)
+    # One held-out seed counted many times does not make a certificate.
+    repeated = replace(
+        certificate,
+        trials=(TrialResult(seed=evaluator.heldout_seeds[0], success=True, duration_s=1.0),) * len(evaluator.heldout_seeds),
+    )
+    with pytest.raises(RegistryError, match="exactly once"):
+        registry.publish(spec, evaluator, repeated, program)
+
+
+def test_registry_publishes_only_certifications_its_own_ledger_records(tmp_path):
+    registry = CapabilityRegistry(tmp_path / "registry")
+    spec = _spec()
+    evaluator, certificate, program = _chain(spec)
+    with pytest.raises(RegistryError, match="not recorded"):  # no ledger row at all
+        registry.publish(spec, evaluator, certificate, program)
+    _record(CapabilityRegistry(tmp_path / "elsewhere"), evaluator, certificate, program)
+    with pytest.raises(RegistryError, match="not recorded"):  # recorded in another ledger only
+        registry.publish(spec, evaluator, certificate, program)
+    # A first certification consumes 10100..10119 here; a second one on the same
+    # seeds (rows appended afterwards) cannot be published, though recorded.
+    first = _certified(registry, spec, successes=10)
+    assert first[0].heldout_seeds[0] == 10100
+    second = _chain(replace(spec), heldout_start=10100)
+    second = (replace(second[0], evaluator_id="renamed_eval"), *second[1:])
+    second_cert = replace(second[1], evaluator_sha256=second[0].sha256)
+    _record(registry, second[0], second_cert, second[2])
+    with pytest.raises(RegistryError, match="consumed by an earlier certification"):
+        registry.publish(spec, second[0], second_cert, second[2])
+    assert registry.versions(spec.capability_id) == []
 
 
 def test_registry_detects_tampering_on_load(tmp_path):
     registry = CapabilityRegistry(tmp_path)
     spec = _spec()
-    evaluator, certificate, program = _chain(spec)
+    evaluator, certificate, program = _certified(registry, spec)
     registry.publish(spec, evaluator, certificate, program)
     path = tmp_path / spec.capability_id / "1.0.0" / "program.json"
     payload = json.loads(path.read_text())

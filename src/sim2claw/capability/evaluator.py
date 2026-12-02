@@ -41,13 +41,19 @@ it (Linux; macOS refuses lowering ``RLIMIT_AS`` below what a MuJoCo process
 already maps), ``RLIMIT_AS`` is set too. A trial that times out, exceeds
 memory or loses its worker is a *failed* trial with a failure category, and
 the pool is killed and recreated; every trial of one run executes the same
-program, so a crash fails all trials in flight. A worker can never outlive
-its job: each job arms ``ITIMER_REAL`` with the default ``SIGALRM`` action
-(the kernel terminates the process, even inside C code holding the GIL) at
-the job's timeout plus :data:`WORKER_DEADLINE_GRACE_S`, and a watcher thread
-exits the worker as soon as its parent process is gone (for example a stdio
-gateway stopped with ``SIGTERM``). :func:`run_trial` runs in this process
-without those limits.
+program, so a crash fails all trials in flight. Workers exit when their
+parent process dies (a watcher thread notices within
+:data:`PARENT_POLL_S`, for example when a stdio gateway is stopped with
+``SIGTERM``), or, if the job holds the GIL in C code so that thread cannot
+run, at the job's deadline: each job arms ``ITIMER_REAL`` with the default
+``SIGALRM`` action, so the kernel terminates the worker at its timeout plus
+:data:`WORKER_DEADLINE_GRACE_S` (10 s). :func:`run_trial` runs in this
+process without those limits.
+
+Ledger. The certification ledger is the registry's
+(:func:`~sim2claw.capability.ledger.ledger_path_for`); rows are read and
+appended through :mod:`sim2claw.capability.ledger`, which the registry also
+reads when it publishes.
 
 Judging. A trial builds a fresh :class:`CapabilityLab`, resets it with the
 seed and the manifest's perturbations, runs the program once through its
@@ -87,12 +93,14 @@ from . import backends as backends_module
 from . import constraints as constraints_module
 from . import functional as functional_module
 from . import lab as lab_module
+from . import ledger as ledger_module
 from . import primitives as primitives_module
 from . import sim_device as sim_device_module
 from . import spec as spec_module
 from .backends import GOAL_KINDS, RunResult, backend_for_program, uses_shared_planner
 from .identity import module_identity, sha256_of, utc_now_iso
 from .lab import PERTURBATION_KEYS, CapabilityLab
+from .ledger import LedgerCorrupt, append_row, read_rows
 from .planning import ArmKinematics
 from .planning import kinematics as kinematics_module
 from .planning import moveit_planner as moveit_planner_module
@@ -147,7 +155,7 @@ def evaluator_code_identity() -> dict[str, str]:
     """SHA-256 of every module whose behaviour decides a trial's outcome or
     a certificate: the records (spec), the lab, simulated device, primitives,
     constraint stages, planners, the functional action builders, the
-    backends, this evaluator and the compiler."""
+    backends, the ledger reader, this evaluator and the compiler."""
 
     from . import compiler as compiler_module  # imports this module; resolved at call time
 
@@ -162,6 +170,7 @@ def evaluator_code_identity() -> dict[str, str]:
         moveit_planner_module,
         functional_module,
         backends_module,
+        ledger_module,
         sys.modules[__name__],
         compiler_module,
     )
@@ -727,21 +736,10 @@ def _locked(ledger_path: Path, timeout_s: float, *, refusing: bool = True) -> It
 def read_ledger(ledger_path: Path) -> list[dict[str, Any]]:
     """Ledger rows; an unreadable row raises :class:`CertificationRefused`."""
 
-    path = Path(ledger_path)
-    if not path.exists():
-        return []
-    rows = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), start=1):
-        if not line.strip():
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError as exc:
-            raise CertificationRefused(f"certification ledger {path} line {number} is not JSON: {exc}") from None
-        if not isinstance(row, dict):
-            raise CertificationRefused(f"certification ledger {path} line {number} is not an object")
-        rows.append(row)
-    return rows
+    try:
+        return read_rows(Path(ledger_path))
+    except LedgerCorrupt as exc:
+        raise CertificationRefused(str(exc)) from None
 
 
 def consumed_heldout(ledger_path: Path, capability_id: str) -> list[tuple[frozenset[int], str]]:
@@ -760,8 +758,11 @@ def recorded_heldout_seeds(ledger_path: Path, capability_id: str) -> set[int]:
 
 
 def check_heldout_space(manifest: EvaluatorManifest) -> None:
-    """Refuse held-out seeds below :data:`HELDOUT_SEED_FLOOR` (development space)."""
+    """Refuse repeated held-out seeds and held-out seeds below
+    :data:`HELDOUT_SEED_FLOOR` (development space)."""
 
+    if len(set(manifest.heldout_seeds)) != len(tuple(manifest.heldout_seeds)):
+        raise CertificationRefused("held-out seeds must be unique: a repeated seed would count one trial twice")
     low = sorted(int(s) for s in manifest.heldout_seeds if int(s) < HELDOUT_SEED_FLOOR)
     if low:
         raise CertificationRefused(
@@ -809,10 +810,7 @@ def describe_consumption(rows: Sequence[Mapping[str, Any]], manifest: EvaluatorM
 
 
 def _append(ledger_path: Path, row: Mapping[str, Any]) -> None:
-    with ledger_path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(dict(row), sort_keys=True) + "\n")
-        handle.flush()
-        os.fsync(handle.fileno())
+    append_row(ledger_path, row)
 
 
 def check_code_identity(manifest: EvaluatorManifest) -> None:

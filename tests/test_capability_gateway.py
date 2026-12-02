@@ -21,7 +21,7 @@ from sim2claw.capability.gateway.service import PHYSICAL_REFUSAL
 from sim2claw.capability.registry import CapabilityRegistry
 from sim2claw.capability.spec import CapabilitySpec
 
-from test_capability_foundation import _chain, _spec
+from test_capability_foundation import _certified, _spec
 
 SCHEMA = {
     "type": "object",
@@ -44,7 +44,7 @@ class FakeExecutor:
 
 
 def _publish(registry: CapabilityRegistry, spec: CapabilitySpec, version=None):
-    evaluator, certificate, program = _chain(spec)
+    evaluator, certificate, program = _certified(registry, spec)
     return registry.publish(spec, evaluator, certificate, program, version=version)
 
 
