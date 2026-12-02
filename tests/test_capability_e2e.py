@@ -292,9 +292,12 @@ def test_reduced_driver_with_moveit_and_the_ros_sim_node(tmp_path):
     moveit, ros_sim = summary["moveit"], summary["ros_sim"]
     assert moveit["moveit_rung"]["available"] and "development" in moveit["moveit_rung"]
     assert moveit["teardown"]["stopped"] and moveit["teardown"]["processes_left"] == []
-    # The MoveIt program never meets held-out seeds another program consumed.
-    main_blocks = set(_by_id(summary)[moveit["spec"]]["heldout_blocks"]["blocks"][:1])
-    assert not main_blocks & set(moveit["compile"]["heldout_blocks"]["blocks"])
+    # Its own registry and ledger: the main registry holds no MoveIt program.
+    assert Path(moveit["registry"]) == out / "moveit" / "registry"
+    assert Path(moveit["ledger"]).parent == out / "moveit" / "registry"
+    assert all(row["backend_id"] == "classical" for row in summary["published"])
+    main = json.loads((out / "registry" / moveit["spec"] / "1.0.0" / "program.json").read_text())
+    assert main["body"]["planner"] == "mujoco_rrtconnect_v1"
     assert ros_sim["status"] == "ok" and ros_sim["node_stepping"]
     assert ros_sim["teardown"]["processes_left"] == [] and ros_sim["teardown"]["launcher_reported_stopped"]
     assert all(summary["checks"].values()), summary["checks"]

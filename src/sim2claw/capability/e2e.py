@@ -22,9 +22,11 @@ every number to ``summary.json``:
 5. **Collect** the invocation receipts and the gateway audit log.
 6. Optional ``moveit``: launch the MoveIt 2 stack
    (:class:`~sim2claw.capability.ros.launchers.MoveItStack`), compile one
-   spec in a separate registry with ``ClassicalBackend("moveit")`` first on
-   the ladder, invoke it once if it published, and stop the stack with the
-   identity-checked teardown.
+   spec into a registry of its own (``<run>/moveit/registry``, with its own
+   certification ledger) with ``ClassicalBackend("moveit")`` first on the
+   ladder, invoke it once through the gateway if it published, and stop the
+   stack with the identity-checked teardown. The main registry never holds
+   a program that needs a live MoveIt bridge.
 7. Optional ``ros_sim``: launch the ROS 2 simulation node
    (:class:`~sim2claw.capability.ros.launchers.SimNode`), read one arm joint
    state and one lamps message through rclpy in the pixi ``sim`` environment,
@@ -69,7 +71,7 @@ DEFERRED = (
     "MJX (GPU-batched MuJoCo) trials",
     "learned-policy rung (LeRobot / SmolVLA checkpoints)",
     "reinforcement-learning rung",
-    "Intrinsic Flowstate integration",
+    "Intrinsic platform integration (no Intrinsic SDK or service is used)",
     "physical tier (the gateway refuses every physical request)",
     "Kinex loaded against the ROS 2 sim node on a Linux host",
 )
@@ -603,12 +605,12 @@ def moveit_step(model: FunctionalModel, run_dir: Path, options: E2EOptions) -> d
         _progress(f"MoveIt: launching ros2/launch_moveit.sh --workcell lab on port {stack.port}, domain {stack.domain}")
         result["stack"] = stack.start()
         _progress(f"MoveIt: ready in {result['stack']['ready_s']} s; compiling {spec.capability_id} with classical[moveit] first")
+        # A registry of its own (with its own certification ledger, which is
+        # bound to the registry): the main registry's tools never depend on a
+        # live MoveIt bridge, and nothing certified here is published there.
         registry = CapabilityRegistry(base / "registry")
-        # One certification ledger for the whole run: held-out seeds the main
-        # compile consumed for this capability are never reused here, so the
-        # MoveIt program is certified on blocks no other program has seen.
-        ledger = run_dir / "registry" / LEDGER_NAME
-        result["ledger"] = str(ledger)
+        result["registry"] = str(registry.root)
+        result["ledger"] = str(registry.root / LEDGER_NAME)
         ladder = [
             ClassicalBackend("moveit", moveit_url=stack.url),
             ClassicalBackend("mujoco"),
@@ -621,7 +623,6 @@ def moveit_step(model: FunctionalModel, run_dir: Path, options: E2EOptions) -> d
             backends=ladder,
             workers=options.workers,
             reports_root=base / "compile-reports",
-            ledger_path=ledger,
             evaluator_options=options.evaluator_options(),
         )
         compiled = compile_summary(compiler.compile(spec, model))
@@ -631,7 +632,7 @@ def moveit_step(model: FunctionalModel, run_dir: Path, options: E2EOptions) -> d
         result["status"] = "published" if rung.get("published") else "not_published"
         if rung.get("published"):
             service = CapabilityGatewayService(
-                registry, make_executor(registry=registry, ledger_path=ledger), GatewayPolicy.local_default(),
+                registry, make_executor(registry=registry), GatewayPolicy.local_default(),
                 receipts_root=base / "gateway" / "receipts", audit_log=base / "gateway" / "audit.jsonl",
             )
             started = time.perf_counter()
