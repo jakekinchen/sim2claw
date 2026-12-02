@@ -1138,6 +1138,10 @@ def build_parser() -> argparse.ArgumentParser:
         help="replay pinned training trajectories on the held-out simulation goals",
     )
     waypoint_reference.add_argument("--training-dataset", required=True, type=Path)
+    waypoint_reference.add_argument(
+        "--translate-goal", action="store_true",
+        help="translate post-lift waypoint targets to the requested square",
+    )
 
     spiking_control = subparsers.add_parser(
         "offline-spiking-control",
@@ -2984,7 +2988,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .offline_waypoints import waypoint_reference_report
 
         try:
-            report = waypoint_reference_report(args.training_dataset)
+            report = waypoint_reference_report(args.training_dataset, translate_goal=args.translate_goal)
         except (OSError, ValueError) as exc:
             print(json.dumps({"status": "fail", "error": str(exc)}, sort_keys=True))
             return 1

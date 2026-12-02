@@ -10,11 +10,15 @@ import mujoco
 import numpy as np
 import pyarrow.parquet as pq
 
+from .chess_task import ChessRookLiftEnv, _goal_vector
+from .grasp import _pinch_point, _solve_reach
 from .groot_chess import (
+    _episode_shim,
     groot_task_contract_sha256,
     load_groot_task_contract,
     replay_groot_sampled_actions,
 )
+from .groot_execution import sample_phase
 from .groot_multisource_dataset import (
     _episode_path,
     _verify_source_dataset,
@@ -126,13 +130,74 @@ def load_training_trajectories(root: Path) -> list[SimTrajectory]:
     return result
 
 
-def waypoint_reference_report(training_root: Path) -> dict[str, Any]:
+class UnreachablePlacement(ValueError):
+    """A translated phase endpoint exceeds the expert's reach residual limit."""
+
+
+def translate_placement_waypoints(
+    task: dict[str, Any], donor: SimTrajectory, goal_world_m: tuple[float, float, float]
+) -> np.ndarray:
+    """Translate the donor's post-lift pinch targets in the historical world frame."""
+    delta = np.asarray(goal_world_m) - np.asarray(donor.goal_world_m)
+    if delta.shape != (3,) or not np.isfinite(delta).all():
+        raise ValueError("placement goal must contain three finite world coordinates")
+    source = donor.joint_target_rad
+    actions = source.copy()
+    if not np.any(delta):
+        return actions
+    # Only the donor's static arm model is needed for forward and inverse kinematics.
+    case = next(c for c in task["training_cases"] if c["case_id"] == donor.case_id)
+    arm = ChessRookLiftEnv(
+        _episode_shim(task, case), seed=donor.seed, piece_offset_xy_m=(0.0, 0.0)
+    )
+    scratch = mujoco.MjData(arm.model)
+    scratch.qpos[:] = arm.data.qpos
+    phases = np.array([sample_phase(task, i) for i in range(len(source))])
+    previous_shift = np.zeros(source.shape[1] - 1)
+    for phase in ("transit", "lower", "release", "retreat", "settle"):
+        indices = np.flatnonzero(phases == phase)
+        start, end = int(indices[0]), int(indices[-1])
+        before, endpoint = source[start - 1], source[end]
+        scratch.qpos[arm.qpos_addresses] = endpoint
+        mujoco.mj_forward(arm.model, scratch)
+        pinch = _pinch_point(arm.model, scratch, arm.arm, arm.pinch_local)
+        pose, residual = _solve_reach(
+            arm.model, scratch, arm.arm, pinch + delta, arm.pinch_local
+        )
+        if residual > 0.003:
+            raise UnreachablePlacement(
+                f"{phase} translation exceeds the 3 mm reach tolerance: {residual:.6f} m"
+            )
+        end_shift = _goal_vector(pose, float(endpoint[-1]))[:-1] - endpoint[:-1]
+        # The recorded expert ramps between joint targets then dwells. Use its
+        # recorded progress to interpolate the correction on exactly those rows.
+        motion = endpoint.astype(np.float64) - before
+        distance_squared = float(motion @ motion)
+        if distance_squared > 0:
+            progress = np.clip(
+                (source[indices] - before) @ motion / distance_squared, 0, 1
+            )
+            shifts = previous_shift + progress[:, None] * (end_shift - previous_shift)
+        else:
+            shifts = end_shift
+        actions[indices, :-1] += shifts
+        previous_shift = end_shift
+    return actions
+
+
+def waypoint_reference_report(
+    training_root: Path, *, translate_goal: bool = False
+) -> dict[str, Any]:
     """Replay a training demonstration on each held-out reset. Only its task goal is supplied."""
     training = load_training_trajectories(training_root)
     task = load_groot_task_contract()
     cases = {c["case_id"]: c for c in task["held_out_cases"]}
     center = registered_board_center(task["scene"]["scene_id"])
-    adapters = ("sample_hold", "linear_same_phase")
+    adapters = (
+        ("linear_same_phase",)
+        if translate_goal
+        else ("sample_hold", "linear_same_phase")
+    )
     results = []
     for index, spec in enumerate(task["held_out_episodes"]):
         case = cases[spec["case_id"]]
@@ -146,16 +211,31 @@ def waypoint_reference_report(training_root: Path) -> dict[str, Any]:
                 example.seed,
             ),
         )
-        verdicts = {
-            adapter: replay_groot_sampled_actions(
-                task,
-                split="held_out",
-                episode_index=index,
-                actions=source.joint_target_rad,
-                adapter=adapter,
+        try:
+            actions = (
+                translate_placement_waypoints(task, source, goal)
+                if translate_goal
+                else source.joint_target_rad
             )
-            for adapter in adapters
-        }
+        except UnreachablePlacement as exc:
+            verdicts = {
+                "linear_same_phase": {
+                    "success": False,
+                    "rollout_executed": False,
+                    "reason": str(exc),
+                }
+            }
+        else:
+            verdicts = {
+                adapter: replay_groot_sampled_actions(
+                    task,
+                    split="held_out",
+                    episode_index=index,
+                    actions=actions,
+                    adapter=adapter,
+                )
+                for adapter in adapters
+            }
         results.append(
             {
                 "seed": spec["seed"],
@@ -168,7 +248,7 @@ def waypoint_reference_report(training_root: Path) -> dict[str, Any]:
                 "verdicts": verdicts,
             }
         )
-    return {
+    report = {
         "proof_class": "historical_simulation_open_loop_waypoint_replay",
         "task_contract_sha256": groot_task_contract_sha256(),
         "scene": task["scene"]["scene_id"],
@@ -182,3 +262,6 @@ def waypoint_reference_report(training_root: Path) -> dict[str, Any]:
         },
         "results": results,
     }
+    if translate_goal:
+        report["plan"] = "post_lift_world_goal_translation"
+    return report
