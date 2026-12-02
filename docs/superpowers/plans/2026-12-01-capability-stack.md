@@ -303,7 +303,85 @@ puts it between policies and hardware. Adapt that idea, read-only.
 
 ## Task 5: ROS 2 + MoveIt 2 runtime, SO-101 description and planning bridge
 
-(Defined after the ROS 2 research report; see the ledger.)
+Files: `ros2/pixi.toml`, `ros2/pixi.lock`, `ros2/README.md`,
+`ros2/sim2claw_moveit_bridge.py`, `ros2/launch_moveit.sh`,
+`src/sim2claw/capability/ros/__init__.py`,
+`src/sim2claw/capability/ros/description.py`,
+`src/sim2claw/capability/planning/moveit_planner.py` (create
+`capability/planning/__init__.py` empty if it does not exist yet; Task 2 owns
+its content), `tests/test_capability_ros_description.py`,
+`tests/test_capability_moveit_integration.py`. Add `ros2/.pixi/` and generated
+`ros2/generated/` to `.gitignore`.
+
+Research findings (2026-12-01): RoboStack publishes osx-arm64 builds of ROS 2
+with MoveIt 2 (Lyrical: MoveIt 2.15.2, Python 3.12 builds since 2026-11-09;
+Kilted: 2.14.3, Python 3.12; Jazzy: 2.12.4, Python 3.14 only). Official
+MoveIt Docker images are amd64-only, so use RoboStack natively. Known macOS
+issue: joint-limit YAML parsing is locale-sensitive; export
+`LC_NUMERIC=en_US.UTF-8`. Use `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST` and a
+private `ROS_DOMAIN_ID` (e.g. 61). MuJoCo stays in the uv app.
+
+1. Runtime: install pixi with `brew install pixi` if `which pixi` is empty.
+   Create a pixi workspace in `ros2/` with channels
+   `https://prefix.dev/robostack-lyrical` and `conda-forge`, platform
+   `osx-arm64` (macOS ≥ 14), Python 3.12, packages: ROS base, robot state
+   publisher, xacro if needed, MoveIt move_group, OMPL planner, kinematics
+   plugins, `moveit-configs-utils` if useful. No RViz, no setup assistant, no
+   ros2_control hardware, no serial/servo packages. If Lyrical fails to solve
+   or run, fall back to Kilted and record why. Run installs through
+   `~/.local/bin/agent-storage run --kind build --gib 6 -- pixi install`.
+   Commit `pixi.toml` and `pixi.lock`; never commit `.pixi/`.
+2. Robot description generated from our MuJoCo model (clean room: do not copy
+   upstream URDF/SRDF/config files; you may read them for reference):
+   `description.py` exposes
+   `export_urdf(model: mujoco.MjModel, arm: str = "left") -> str` (kinematic
+   chain of the arm from `<arm>_base` through the gripper, joint origins/axes
+   and limits read from the compiled model, a `tool_link` fixed at the tool
+   site (`<arm>_press_tip` when present, else `<arm>_gripperframe`), visual and
+   collision geometry as primitive approximations of the MuJoCo collision
+   geoms (boxes/cylinders/capsules → cylinders/spheres; meshes → their
+   bounding boxes), and the base placed at its world pose under a `world`
+   link so planning happens in MuJoCo world coordinates);
+   `export_srdf(model, arm) -> str` (group `<arm>_arm` as a chain to
+   `tool_link`, a `parked` group state from `initialize_robot_poses`, and a
+   disabled-collision list computed by sampling ≥ 2000 random in-limit
+   configurations in MuJoCo: disable pairs that are adjacent or always /
+   never in contact);
+   `write_moveit_config(model, out_dir, arm)` writing URDF, SRDF,
+   `kinematics.yaml` (KDL with `position_only_ik: true` — the arm has 5
+   joints), `joint_limits.yaml`, `ompl_planning.yaml`, and a planning-only
+   controllers config (no execution); and
+   `planning_scene_objects(model, arm) -> list[dict]` that converts the
+   workcell's non-arm collision geoms (table, board, pieces, any fixture) to
+   MoveIt collision-object primitives in world coordinates.
+3. Bridge: `ros2/sim2claw_moveit_bridge.py` runs inside the pixi env
+   (rclpy). It serves JSON over HTTP on 127.0.0.1 only (stdlib
+   `http.server`): `GET /health`, `POST /scene` (apply collision objects via
+   `/apply_planning_scene`), `POST /plan` (joint goal, or position goal with
+   optional approach-axis tolerance via `/plan_kinematic_path`), `POST
+   /cartesian` (`/compute_cartesian_path`), `POST /ik` (`/compute_ik`).
+   Returned trajectories are time-parameterized by MoveIt.
+   `ros2/launch_moveit.sh` generates the config into `ros2/generated/` (via
+   `uv run --locked python -m sim2claw.capability.ros.description ...`),
+   starts `robot_state_publisher` + `move_group` (planning only) + the bridge
+   with the environment variables above, and stops all of them on exit.
+4. `moveit_planner.py`: `MoveItPlanner(base_url="http://127.0.0.1:8765", *, arm="left", timeout_s=10.0)`
+   implements `MotionPlanner` (`planner_id = "moveit2_ompl_v1"`) with stdlib
+   `urllib`; `available() -> bool` (health check); `sync_scene(model)` posts
+   `planning_scene_objects`. Converts MoveIt trajectories into our
+   `JointTrajectory` over the prefixed joint names.
+5. Tests: `test_capability_ros_description.py` (runs in the uv env, no ROS):
+   URDF parses with `xml.etree`, has the 5 revolute joints with limits equal
+   to the MuJoCo model's; forward kinematics computed from the URDF (write a
+   tiny URDF FK in the test) matches MuJoCo's tool-site position within
+   0.5 mm on 50 random configurations; SRDF names the group and disables
+   adjacent links; planning-scene objects include the tabletop.
+   `test_capability_moveit_integration.py`: skipped unless `ros2/.pixi` exists
+   and `SIM2CLAW_RUN_MOVEIT=1`; when enabled it launches the stack, plans a
+   joint goal and a position goal in the canonical workcell scene, and checks
+   the result is collision-free in MuJoCo (use Task 2's `CollisionChecker` if
+   it is present on your branch; otherwise a direct `mj_forward` contact
+   check). Run it once with the env var set and report the result.
 
 ## Task 6: Functional modeling (discovery) and action primitives
 
