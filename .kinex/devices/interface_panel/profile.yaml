@@ -1,0 +1,32 @@
+# Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
+# Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
+name: "interface_panel"
+type: "other"
+description: "Unfamiliar interface panel on the simulated tabletop (sim2claw capability lab, simulation only): four operable elements in a row along the panel's +x axis (element_1 nearest the left arm's base) and three lamps nearer the table edge. Only the lamps are observable here; what the elements do is for an agent to discover by acting on them."
+source: "introspected"
+calibrated_at: null
+method: "introspection"
+loaded: false
+runtime:
+  domain_id: 61
+  nodes: []
+  observation: "lamps"
+operations:
+  lamps:
+    description: "JSON object {\"lamp_a\": bool, \"lamp_b\": bool, \"lamp_c\": bool}: whether each lamp is lit, stamped by publication at 20 Hz of simulation time."
+    transport: "topic"
+    direction: "output"
+    endpoint: "/kinex/interface_panel/lamps"
+    type: "std_msgs/msg/String"
+    qos:
+      depth: 1
+      reliability: "reliable"
+      durability: "transient_local"
+frames:
+  base:
+    parent: "sim_world:base"
+    translation_m: [0.135, 0.835, 0.783883941]
+    rotation_xyzw: [0.0, 0.0, -0.176963108, 0.984217485]
+meta:
+  created_at: "2026-12-01T00:00:00.000Z"
+  updated_at: "2026-12-01T00:00:00.000Z"

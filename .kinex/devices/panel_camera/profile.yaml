@@ -1,0 +1,45 @@
+# Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
+# Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
+name: "panel_camera"
+type: "rgb"
+description: "Simulated fixed camera (MuJoCo panel_cam) looking at the interface panel's lamps from beyond the table edge; rendered by the simulation node, no camera hardware."
+source: "introspected"
+calibrated_at: null
+method: "introspection"
+loaded: false
+runtime:
+  domain_id: 61
+  nodes: []
+operations:
+  image:
+    description: "rgb8 320x240 renders at 5 Hz of simulation time, stamped with simulation time in optical frame panel_camera/base."
+    transport: "topic"
+    direction: "output"
+    endpoint: "/kinex/panel_camera/image"
+    type: "sensor_msgs/msg/Image"
+    qos:
+      depth: 1
+      reliability: "reliable"
+      durability: "volatile"
+layout: "mono"
+color:
+  width: 320
+  height: 240
+  fps: 5.0
+  projection:
+    model: "pinhole"
+    fx: 329.697290335
+    fy: 329.697290335
+    cx: 159.5
+    cy: 119.5
+    skew: 0.0
+  distortion:
+    model: "none"
+frames:
+  base:
+    parent: "sim_world:base"
+    translation_m: [0.211634882, 1.041220986, 0.963883941]
+    rotation_xyzw: [-0.157728541, -0.877240399, 0.44624359, 0.080234962]
+meta:
+  created_at: "2026-12-01T00:00:00.000Z"
+  updated_at: "2026-12-01T00:00:00.000Z"
