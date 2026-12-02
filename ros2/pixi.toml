@@ -1,0 +1,18 @@
+# ROS 2 + MoveIt 2 planning runtime for sim2claw (RoboStack, native osx-arm64).
+#
+# Planning only: no RViz, no setup assistant, no ros2_control hardware and no
+# serial/servo packages. MuJoCo stays in the uv application environment; this
+# environment only runs robot_state_publisher, move_group and the HTTP bridge.
+[workspace]
+name = "sim2claw-ros2"
+channels = ["https://prefix.dev/robostack-lyrical", "conda-forge"]
+platforms = [{ name = "osx-arm64-macos14", subdir = "osx-arm64", macos = "14.0" }]
+
+[dependencies]
+python = "3.12.*"
+ros-lyrical-ros-base = "*"
+ros-lyrical-robot-state-publisher = "*"
+ros-lyrical-moveit-msgs = "*"
+ros-lyrical-moveit-ros-move-group = "*"
+ros-lyrical-moveit-planners-ompl = "*"
+ros-lyrical-moveit-kinematics = "*"
