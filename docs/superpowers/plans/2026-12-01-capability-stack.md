@@ -383,18 +383,220 @@ private `ROS_DOMAIN_ID` (e.g. 61). MuJoCo stays in the uv app.
    it is present on your branch; otherwise a direct `mj_forward` contact
    check). Run it once with the env var set and report the result.
 
-## Task 6: Functional modeling (discovery) and action primitives
+## Task 6: Constraint stages, action primitives and functional modeling
 
-(Defined once Tasks 1 and 2 merge; see the ledger.)
+Files: `src/sim2claw/capability/constraints.py`,
+`src/sim2claw/capability/primitives.py`,
+`src/sim2claw/capability/functional.py`,
+`tests/test_capability_functional.py`.
 
-## Task 7: Capability compiler, ReKep-style constraints, evaluator
+Inputs now on `capability-stack`: `CapabilityLab` / `SimArmDevice`
+(`capability/lab.py`, `capability/sim_device.py`) and `ArmKinematics`,
+`CollisionChecker`, `MujocoPlanner` (`capability/planning/`). Read their
+docstrings and tests before starting.
 
-(Defined once Task 6 merges; see the ledger.)
+1. `constraints.py` — ReKep-style geometric layer. ReKep expresses a task as
+   stages of keypoint constraints (subgoal constraints that must hold at the
+   end of a stage, path constraints that hold during it) and solves them by
+   optimization. Implement a small, inspectable version:
+   - `Constraint` (frozen dataclass): `kind` in {`tool_at`, `tool_axis_along`,
+     `keep_height`}, plus `target` (xyz), `axis` (xyz), `weight`,
+     `tolerance`. JSON round trip.
+   - `ConstraintStage`: `name`, `motion` (`"free"` = planned collision-free
+     motion, `"linear"` = straight tool-point line), `subgoal:
+     tuple[Constraint, ...]`, `path: tuple[Constraint, ...]`.
+   - `stages_for(candidate: InterfaceCandidate, action: ActionPrimitive, *, clearance_m=0.04) -> tuple[ConstraintStage, ...]`:
+     press → `approach` (free: tool_at surface+normal·clearance, tool axis
+     along −normal), `contact` (linear: tool_at surface − normal·depth),
+     `retract` (linear: back to the approach point). Slide → `approach`
+     (free: above the start point behind the element: surface −
+     direction·(extent/2 + 0.012) + normal·clearance), `lower` (linear: down
+     to surface − normal·depth), `push` (linear: along direction by
+     travel_m + extent/2, path constraint keep_height), `retract` (linear: up
+     by clearance).
+   - `solve_stage(stage, kinematics, q_seed, *, seed=0) -> SolveResult`
+     (`success, q, cost, residuals`): start from `kinematics.ik` for the
+     `tool_at` target, then refine the weighted sum of constraint costs with
+     `scipy.optimize.minimize` (L-BFGS-B within joint limits). Success when
+     each subgoal constraint is within its tolerance.
+2. `primitives.py`:
+   - `PrimitiveOutcome` (frozen dataclass): `success`, `message`,
+     `channels_before: dict[str, bool]`, `channels_after: dict[str, bool]`,
+     `channels_seen_true: dict[str, bool]` (true at any time during the
+     contact/push stages), `stages: tuple[dict, ...]` (name, planned,
+     executed, status, tool error), `disallowed_contacts: tuple[str, ...]`.
+   - `execute_action(device, planner, kinematics, candidate, action, *, clearance_m=0.04, settle_s=0.4, correction_iterations=2) -> PrimitiveOutcome`:
+     for each stage, solve it, then move: `free` stages through
+     `planner.plan_to_joint`; `linear` stages through
+     `planner.plan_cartesian` for the approach-side part and, for the part
+     that enters the element (contact/lower/push), an IK-interpolated
+     trajectory without planner collision checks (the device's
+     disallowed-contact monitor guards this phase, and it allows contact with
+     the element caps only). Correct gravity sag: after reaching each stage,
+     compare the tool position computed by FK from the MEASURED joint state
+     with the stage target and re-command with the error subtracted, up to
+     `correction_iterations` times. Hold the gripper at its current command.
+     Observe channels before, during (from the device trace) and after a
+     settle.
+3. `functional.py`:
+   - `discover(lab_factory: Callable[[], CapabilityLab], *, seed=0, presses=3, slides_per_direction=2, workers=4) -> FunctionalModel`.
+     Inputs it may use from the lab: `interface_candidates()`,
+     `tangent_axes()`, `observe()` channel names, and the device/planner it
+     builds. It must not read the panel wiring or element types.
+   - For every candidate, try: `press` (depth = 60 % of a nominal 6 mm
+     travel unless the candidate extent suggests otherwise; document the
+     rule) `presses` times; and `slide` along ±(long tangent axis)
+     alternating +, −, +, − (`slides_per_direction` each), travel 12 mm.
+     Run the action series for one (candidate, action family) sequentially
+     in one lab (state carries across trials); run different series in
+     parallel worker processes (`concurrent.futures.ProcessPoolExecutor`
+     with the spawn context), each with a fresh lab and a seed derived from
+     `seed`.
+   - Classify each channel per action: `momentary` (false before and after,
+     seen true during, every trial), `toggle` (after ≠ before every trial),
+     `set` (true after every trial, false before at least once), `reset`
+     (false after every trial, true before at least once), else `none`.
+     Confidence = fraction of trials consistent with the chosen kind.
+     Effects on channels with kind `none` are omitted from `effects` unless
+     no channel changed (then a single `none` effect is kept for the
+     element). Each `ElementModel` holds one action; a switch with set/reset
+     directions yields two `ElementModel`s. Evidence records every trial's
+     before/after/seen-true and the primitive's success.
+   - Trials whose primitive failed (plan failure, collision) count as
+     inconsistent, and the evidence says why.
+4. Tests (`test_capability_functional.py`): constraint JSON round trip;
+   `solve_stage` for a press approach above element_1 meets tolerances;
+   `execute_action` press on element_1 lights `lamp_a` during and not after,
+   without disallowed contacts; slide on the switch changes `lamp_c`; and a
+   full `discover()` on the default lab recovers the hidden wiring exactly
+   (ground truth read from the lab module's private wiring ONLY inside the
+   test): element_1 → lamp_a momentary, element_2 → lamp_b toggle,
+   element_3 → none, element_4 → lamp_c set (one direction) and reset (the
+   other), each with confidence 1.0. Keep total test time reasonable (use
+   `workers` > 1); report the discovery wall time.
 
-## Task 8: CLI and Kinex integration
+## Task 7: Capability compiler, evaluator and executor
 
-(Defined once Tasks 3 and 7 merge; see the ledger.)
+Files: `src/sim2claw/capability/backends.py`,
+`src/sim2claw/capability/evaluator.py`,
+`src/sim2claw/capability/compiler.py`,
+`tests/test_capability_compiler.py`.
 
-## Task 9: End-to-end demonstration and documentation
+1. `backends.py` — the escalation ladder. `Backend` protocol:
+   `backend_id`, `available() -> tuple[bool, str]`,
+   `build(spec, model: FunctionalModel) -> CapabilityProgram | None` (None +
+   reason when it cannot express the goal), and
+   `run(program, device, planner, kinematics, lab) -> RunResult`
+   (`success, message, observations_before, observations_after,
+   channels_seen_true, disallowed_contacts`).
+   - Goal resolution shared helper `resolve_goal(goal, model) -> list[dict]`
+     (steps): `observable_equals` true → prefer an element whose effect is
+     `set` (unconditional actuate), else `toggle` (actuate only if the
+     channel currently reads false), else fail ("momentary effects cannot
+     hold a state"); false → `reset`, else `toggle` when currently true;
+     `observable_pulse` → prefer `momentary`, else `toggle`/`set`. Steps are
+     JSON: `{"op": "actuate", "element_id", "action": <ActionPrimitive JSON>,
+     "candidate": <InterfaceCandidate JSON>, "when": {"channel", "equals"} | null}`
+     followed by `{"op": "verify", ...}`.
+   - `ClassicalBackend(planner="mujoco")`: program body
+     `{"steps": [...], "planner": "<planner_id>", "constraints": [<stage JSON per actuate step>]}`;
+     run executes steps with `primitives.execute_action`.
+     `ClassicalBackend(planner="moveit")` is available only when
+     `MoveItPlanner().available()` (import lazily; if the module does not
+     exist yet, report unavailable).
+   - `AgentProgramBackend(source: str | None = None)`: a program is Python
+     source defining `run(api)` where `api` offers `observe() -> dict`,
+     `actuate(element_id, kind, direction=None)` and `wait(seconds)`. With no
+     source given, it synthesizes one from the functional model by template
+     (retry an actuation up to 3 times until the goal reads true) — the stand-
+     in for Kinex/LLM-generated programs. Execute with `exec` in a namespace
+     whose `__builtins__` is a small allow-list (no import, open, eval,
+     exec, getattr); document that this is a trust boundary for local,
+     reviewed programs, not a sandbox.
+   - `LearnedPolicyBackend` and `RLBackend`: `available()` returns
+     `(False, "<reason>")` unless a checkpoint path is configured; `build`
+     returns None. They exist so the ladder records why it did not escalate.
+2. `evaluator.py`:
+   - `freeze_evaluator(spec, *, evaluator_id=None, development=5, heldout=20, base_seed=1000, perturbations=None, min_success_lower_bound=0.8) -> EvaluatorManifest`
+     with default perturbations `{"panel_xy_m": 0.004, "start_joint_rad": 0.05, "initial_lamp_state_random": 1.0}`
+     and `code_identity` from `identity.module_identity` over the lab,
+     sim_device, primitives, constraints, planner and evaluator modules.
+   - `goal_satisfied(predicate, run_result) -> bool` for the goal kinds above.
+   - `run_trial(manifest, program, seed) -> TrialResult` (fresh lab, reset
+     with the manifest perturbations, run the program's backend, judge with
+     `success_predicate`; disallowed contacts make the trial fail);
+     `run_trials(manifest, program, seeds, *, workers=4)` in a spawn
+     process pool.
+   - `certify(manifest, program, *, ledger_path, workers=4) -> Certificate`:
+     runs ALL held-out seeds once; appends `{evaluator_sha256,
+     program_sha256, successes, trials, issued_at}` to the JSONL ledger and
+     refuses (raises) if that (evaluator, program) pair was already
+     certified. Development seeds are never used here.
+3. `compiler.py`:
+   - `CapabilityCompiler(registry, *, backends=None, workers=4, reports_root=REPO_ROOT/"runs"/"capability-compile")`
+     with the default ladder `[ClassicalBackend("mujoco"),
+     ClassicalBackend("moveit"), AgentProgramBackend(), LearnedPolicyBackend(), RLBackend()]`.
+   - `compile(spec, model, *, evaluator=None) -> CompileReport`: freeze the
+     evaluator first if none is given (Evaluate is fixed before Experiment);
+     for each available backend: build → development trials → if the
+     development success rate is ≥ the manifest threshold, certify on
+     held-out seeds → if the certificate passes, publish to the registry and
+     stop; otherwise record why and escalate. The report (JSON, also written
+     under `reports_root`) lists every backend's availability, build result,
+     development results, certificate summary and the publication.
+   - `make_executor() -> ProgramExecutor` (module-level function too): runs
+     a program once in a fresh nominal lab (no perturbations when
+     `seed is None`, else the evaluator's perturbations) and returns the
+     tuple the gateway expects.
+4. Tests: `resolve_goal` cases (set/toggle/momentary/none, true/false);
+   AgentProgramBackend rejects `import` and runs a trivial program; a full
+   compile of `panel.lamp_b.turn_on` (toggle) and `panel.lamp_c.turn_off`
+   (reset) using a functional model built in the test (no need to run
+   discovery) with small seed counts (development=2, heldout=6,
+   min_success_lower_bound=0.5) publishes a certified version; the
+   certification ledger refuses a repeat; a goal on an unknown channel fails
+   compilation with every backend's reason recorded; `make_executor` runs a
+   published program and reports success. Report total wall time.
+
+## Task 8: CLI and Kinex tools
+
+Files: `src/sim2claw/capability/cli.py`, `src/sim2claw/capability/__main__.py`,
+a minimal hook in `src/sim2claw/cli.py` (one `capability` subcommand that
+forwards the remaining argv to `capability.cli.main`), `.kinex/tools/capability_*.js`,
+`.kinex/skills/capability-compiler/SKILL.md`, `.kinex/CAPABILITIES.md`,
+`tests/test_capability_cli.py`.
+
+1. CLI (`python -m sim2claw.capability` and `sim2claw capability`):
+   `discover [--out PATH] [--workers N]`; `compile --spec SPEC.json --model MODEL.json [--development N --heldout N --threshold X]`;
+   `list [--json]`; `invoke TOOL_NAME [--args JSON] [--client ID]`;
+   `serve-mcp [--client ID] [--policy PATH]`; `serve-rest [--port N] [--policy PATH]`;
+   `specs` (prints the built-in example specs for the panel lamps);
+   `demo` (discover → compile the built-in specs → list). Default registry
+   from `SIM2CLAW_CAPABILITY_REGISTRY` or `outputs/capability-registry`.
+   JSON output on stdout; human progress on stderr.
+2. Kinex tools (JavaScript ES modules, Kinex 1.1.4 contract: default export
+   `{description, parameters, execute(args, ctx)}`, `parameters` a Zod v4
+   schema; resolve Kinex's own zod at runtime with
+   `createRequire(process.argv[1])` from the Kinex launcher script, falling
+   back to `~/.local/share/kinex/install/node_modules/zod`; return
+   `{title, output, isError}`; spawn `uv run --locked sim2claw capability ...`
+   with `ctx.abort`). Tools: `capability_discover`, `capability_compile`
+   (spec fields as parameters), `capability_list`, `capability_invoke`
+   (tool name + JSON args, simulation tier only). Follow the style of the
+   existing `.kinex/tools/chess_pawn_simulation.js` in the main checkout
+   (read-only reference at /Users/kelly/Developer/sim2claw/.kinex/tools/).
+3. Skill `capability-compiler`: when to discover vs compile vs invoke, the
+   proof class, and that physical execution stays with the reviewed gateway.
+4. Tests: CLI `specs`, `list` on an empty registry, `invoke` refusal for an
+   unknown tool, argument parsing; a Node syntax check of each tool
+   (`node --check`) and an import test that loads each tool module with
+   Kinex's zod and validates sample parameters (skip if Kinex is not
+   installed).
+
+## Task 9: ROS 2 simulation node and Kinex device profiles
+
+(Defined once Tasks 1 and 5 merge.)
+
+## Task 10: End-to-end demonstration and documentation
 
 (Defined last.)
