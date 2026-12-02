@@ -10,10 +10,12 @@ import numpy as np
 import pytest
 
 from sim2claw.capability.ros.description import (
+    build_workcell_model,
     export_srdf,
     export_urdf,
     planning_scene_objects,
     tool_site_name,
+    urdf_sha256,
     write_moveit_config,
 )
 from sim2claw.current_workcell import build_current_workcell_spec
@@ -139,18 +141,22 @@ def test_urdf_has_the_arm_joints_with_mujoco_limits(model, urdf):
 
 
 def test_urdf_tool_link_matches_mujoco_tool_site(model, urdf):
+    from sim2claw.capability.planning.kinematics import ArmKinematics
+
     site_name = tool_site_name(model, ARM)
     assert site_name in (f"{ARM}_press_tip", f"{ARM}_gripperframe")
+    kinematics = ArmKinematics(model, ARM)
+    assert kinematics.tool_site == site_name
     site = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_SITE, site_name)
-    worst_pos = worst_rot = 0.0
+    worst_pos = worst_axis = 0.0
     for q in _random_configs(model, 50, seed=7):
         tool = _urdf_link_poses(urdf, q)["tool_link"]
         data = _mujoco_data(model, q)
         worst_pos = max(worst_pos, float(np.linalg.norm(tool[:3, 3] - data.site_xpos[site])))
-        rot = data.site_xmat[site].reshape(3, 3)
-        worst_rot = max(worst_rot, float(np.abs(tool[:3, :3] - rot).max()))
+        axis = kinematics.tool_axis([q[name] for name in ARM_JOINTS])
+        worst_axis = max(worst_axis, float(np.abs(tool[:3, 2] - axis).max()))
     assert worst_pos < 5e-4
-    assert worst_rot < 1e-6  # tool_link +z is the MuJoCo tool site +z
+    assert worst_axis < 1e-6  # tool_link +z is the MuJoCo planner's tool axis
 
 
 def test_urdf_collision_primitives_follow_mujoco_geoms(model, urdf):
@@ -243,16 +249,66 @@ def test_write_moveit_config(model, tmp_path):
     ET.fromstring(paths["srdf"].read_text())
 
 
+# -- the capability-lab workcell (press-tip tool site, interface panel) --------
+
+
+@pytest.fixture(scope="module")
+def lab_model() -> mujoco.MjModel:
+    return build_workcell_model("lab")
+
+
+def test_lab_workcell_uses_press_tip_and_puts_the_panel_in_the_scene(lab_model, model):
+    assert tool_site_name(lab_model, ARM) == f"{ARM}_press_tip"
+    assert tool_site_name(model, ARM) == f"{ARM}_gripperframe"
+    assert urdf_sha256(lab_model, ARM) != urdf_sha256(model, ARM)
+    robot = ET.fromstring(export_urdf(lab_model, ARM))
+    site = mujoco.mj_name2id(lab_model, mujoco.mjtObj.mjOBJ_SITE, f"{ARM}_press_tip")
+    for q in _random_configs(lab_model, 20, seed=5):
+        tool = _urdf_link_poses(robot, q)["tool_link"]
+        data = _mujoco_data(lab_model, q)
+        assert np.linalg.norm(tool[:3, 3] - data.site_xpos[site]) < 5e-4
+        # press tip: tool_link is the site frame itself (+z out of the tip)
+        np.testing.assert_allclose(tool[:3, :3], data.site_xmat[site].reshape(3, 3), atol=1e-6)
+    ids = {o["id"] for o in planning_scene_objects(lab_model, ARM)}
+    assert {"interface_panel", "panel_element_1", "panel_element_4", "measured_table"} <= ids
+    assert not ids & {"lamp_a", "lamp_b", "lamp_c"}  # visual-only geoms stay out
+
+
+def test_cli_writes_the_selected_workcell(tmp_path):
+    import json
+
+    from sim2claw.capability.ros.description import main
+
+    assert main(["--workcell", "lab", "--arm", ARM, "--out", str(tmp_path), "--samples", "500"]) == 0
+    bridge = json.loads((tmp_path / "bridge.json").read_text())
+    assert bridge["workcell"] == "lab" and bridge["tool_site"] == f"{ARM}_press_tip"
+    assert bridge["gripper_default"] == pytest.approx(-0.17)
+    urdf = (tmp_path / "robot.urdf").read_text()
+    import hashlib
+
+    assert bridge["urdf_sha256"] == hashlib.sha256(urdf.encode()).hexdigest()
+    with pytest.raises(SystemExit):
+        main(["--workcell", "mars", "--out", str(tmp_path)])
+
+
 # -- MoveItPlanner client against a canned loopback bridge (no ROS) ----------
 
 
 @pytest.fixture()
-def fake_bridge():
+def fake_bridge(model):
     import json
     import threading
     from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
     seen: list[tuple[str, dict]] = []
+    health = {
+        "ok": True,
+        "arm": "left",
+        "move_group_ready": True,
+        "workcell": "canonical",
+        "tool_site": tool_site_name(model, ARM),
+        "urdf_sha256": urdf_sha256(model, ARM),
+    }
     names = ["left_elbow_flex", "left_shoulder_pan", "left_shoulder_lift", "left_wrist_roll", "left_wrist_flex"]
 
     class Handler(BaseHTTPRequestHandler):
@@ -264,12 +320,17 @@ def fake_bridge():
             self.wfile.write(body)
 
         def do_GET(self):  # noqa: N802
-            self._reply({"ok": True, "arm": "left", "move_group_ready": True})
+            self._reply(health)
 
         def do_POST(self):  # noqa: N802
             payload = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             seen.append((self.path, payload))
-            if self.path == "/plan":
+            if self.path == "/scene":
+                self._reply({"success": True, "objects": [o["id"] for o in payload["objects"]]})
+            elif self.path == "/plan" and payload["goal"].get("joints") == [9, 9, 9, 9, 9]:
+                narrow = [{"positions": [1], "time_from_start_s": 0.0}]  # width 1, not 5
+                self._reply({"success": True, "trajectory": {"joint_names": names, "points": narrow}})
+            elif self.path == "/plan":
                 points = [
                     {"positions": [3, 1, 2, 5, 4], "velocities": [], "time_from_start_s": 0.0},
                     {"positions": [3, 1, 2, 5, 4], "velocities": [], "time_from_start_s": 0.0},
@@ -306,6 +367,7 @@ def test_moveit_planner_converts_and_reorders_trajectories(fake_bridge):
     assert result.trajectory.joint_names == ARM_JOINTS
     np.testing.assert_allclose(result.trajectory.positions_array(), [[1, 2, 3, 4, 5], [2, 4, 6, 8, 10]])
     assert result.diagnostics["proof_class"] == "simulation"
+    assert result.diagnostics["deterministic"] is False
     sent = {"start": [1, 2, 3, 4, 5], "goal": {"joints": [2, 4, 6, 8, 10]}, "planning_time_s": 5.0}
     assert seen[-1] == ("/plan", sent)
     axis = planner.plan_to_pose("left", [0] * 5, [0.1, 0.6, 0.85], approach_axis=(0, 0, -2))
@@ -313,6 +375,36 @@ def test_moveit_planner_converts_and_reorders_trajectories(fake_bridge):
     partial = planner.plan_cartesian("left", [0] * 5, [[0.1, 0.6, 0.8]])
     assert not partial.success and partial.trajectory is None
     assert partial.diagnostics["fraction"] == 0.4 and "0.400" in partial.message
+    assert partial.diagnostics["deterministic"] is False
+    malformed = planner.plan_to_joint("left", [0] * 5, [9] * 5)  # point of width 1
+    assert not malformed.success and "unusable MoveIt trajectory" in malformed.message
+
+
+def test_moveit_planner_refuses_a_bridge_for_another_tool_site(fake_bridge, model, lab_model):
+    from sim2claw.capability.planning.moveit_planner import MoveItBridgeError, MoveItPlanner
+
+    url, seen = fake_bridge  # the fake bridge was launched for the canonical workcell
+    planner = MoveItPlanner(url, arm="left")
+    with pytest.raises(MoveItBridgeError, match="press_tip"):
+        planner.sync_scene(lab_model)
+    assert not any(path == "/scene" for path, _ in seen)  # nothing was sent
+    assert not planner.available()
+    assert not MoveItPlanner(url, arm="left", tool_site="left_press_tip").available()
+    matching = MoveItPlanner(url, arm="left")
+    response = matching.sync_scene(model)
+    assert "measured_table" in response["objects"] and matching.available()
+    assert seen[-1][1]["robot_state"]["name"] == ["left_gripper"]
+
+
+def test_moveit_planner_ignores_environment_proxies(fake_bridge, monkeypatch):
+    from sim2claw.capability.planning.moveit_planner import MoveItPlanner
+
+    url, _ = fake_bridge
+    for name in ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")  # discard port: unusable proxy
+    monkeypatch.delenv("NO_PROXY", raising=False)
+    monkeypatch.delenv("no_proxy", raising=False)
+    assert MoveItPlanner(url, arm="left").available()
 
 
 def test_moveit_planner_fails_cleanly_without_bridge():
@@ -327,8 +419,11 @@ def test_moveit_planner_fails_cleanly_without_bridge():
     assert not planner.available()
     result = planner.plan_to_joint("left", [0] * 5, [0.1] * 5)
     assert not result.success and "unreachable" in result.message
+    assert result.diagnostics["deterministic"] is False
     assert not planner.plan_to_joint("right", [0] * 5, [0] * 5).success
     with pytest.raises(ValueError):
         MoveItPlanner("http://192.168.1.5:8765")
+    with pytest.raises(ValueError):
+        MoveItPlanner("http://127.0.0.1")  # no port
     with pytest.raises(ValueError):
         planner.plan_to_joint("left", [0] * 4, [0] * 5)

@@ -10,8 +10,10 @@ workcell, so MoveIt plans against the same kinematics the simulator runs:
   base hangs from a ``world`` link at its MuJoCo world pose, so planning
   happens in MuJoCo world coordinates. A fixed ``tool_link`` sits at the tool
   site (``<arm>_press_tip`` when the model has it, else
-  ``<arm>_gripperframe``) with the site's orientation; its ``+z`` axis is the
-  tool axis that an ``approach_axis`` refers to.
+  ``<arm>_gripperframe``), oriented so that its ``+z`` axis is the MuJoCo
+  planner's tool axis (:class:`sim2claw.capability.planning.kinematics.ArmKinematics`:
+  the press tip's ``+z``; for the ``gripperframe`` fallback the site's ``+x``,
+  the direction the gripper points). An ``approach_axis`` refers to it.
 * Geometry is a primitive approximation of the MuJoCo *collision* geoms
   (``contype`` or ``conaffinity`` non-zero): boxes, spheres and cylinders are
   kept, a capsule becomes a cylinder plus two end spheres, an ellipsoid and a
@@ -29,13 +31,20 @@ workcell, so MoveIt plans against the same kinematics the simulator runs:
 
 This module only reads the model. It has no ROS dependency; the generated
 files are consumed by ``ros2/launch_moveit.sh`` inside the pixi environment.
-Command line: ``python -m sim2claw.capability.ros.description --arm left
---out ros2/generated/left``.
+Command line: ``python -m sim2claw.capability.ros.description --workcell lab
+--arm left --out ros2/generated/lab-left``. ``--workcell lab`` (the default)
+is the capability lab (:func:`sim2claw.capability.lab.build_capability_lab_spec`:
+tool site ``<arm>_press_tip``, interface panel in the scene); ``canonical`` is
+:func:`sim2claw.current_workcell.build_current_workcell_spec` (tool site
+``<arm>_gripperframe``). The MuJoCo planner and MoveIt must be given the same
+workcell: :class:`~sim2claw.capability.planning.moveit_planner.MoveItPlanner`
+refuses a model whose tool site or URDF differs from the bridge's.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import itertools
 import json
 import math
@@ -55,6 +64,7 @@ DEFAULT_MAX_VELOCITY = 1.0  # rad/s, matches the MuJoCo planner's default
 DEFAULT_MAX_ACCELERATION = 3.0  # rad/s^2
 DEFAULT_COLLISION_SAMPLES = 10000
 PLANNER_CONFIG = "RRTConnectkConfigDefault"
+WORKCELLS = ("lab", "canonical")
 
 _GEOM = mujoco.mjtGeom
 _BODY = mujoco.mjtObj.mjOBJ_BODY
@@ -150,14 +160,50 @@ def _body_id(model: mujoco.MjModel, name: str) -> int:
     return index
 
 
+def build_workcell_model(workcell: str = "lab") -> mujoco.MjModel:
+    """Compile the named workcell (``"lab"`` or ``"canonical"``)."""
+
+    if workcell == "lab":
+        from sim2claw.capability.lab import build_capability_lab_spec
+
+        return build_capability_lab_spec().compile()
+    if workcell == "canonical":
+        from sim2claw.current_workcell import build_current_workcell_spec
+
+        return build_current_workcell_spec().compile()
+    raise ValueError(f"workcell must be one of {WORKCELLS}, got {workcell!r}")
+
+
+def urdf_sha256(model: mujoco.MjModel, arm: str = "left") -> str:
+    """SHA-256 of :func:`export_urdf` -- identifies the robot MoveIt plans for."""
+
+    return hashlib.sha256(export_urdf(model, arm).encode("utf-8")).hexdigest()
+
+
 def tool_site_name(model: mujoco.MjModel, arm: str = "left") -> str:
-    """``<arm>_press_tip`` when the model has it, else ``<arm>_gripperframe``."""
+    """``<arm>_press_tip`` when the model has it, else ``<arm>_gripperframe``.
+
+    The same choice :class:`~sim2claw.capability.planning.kinematics.ArmKinematics`
+    makes, so MoveIt and the MuJoCo planner share one tool point.
+    """
 
     for suffix in TOOL_SITES:
         name = f"{arm}_{suffix}"
         if mujoco.mj_name2id(model, _SITE, name) >= 0:
             return name
     raise ValueError(f"model has no tool site for arm {arm!r} (tried {TOOL_SITES})")
+
+
+def _rotation_z_to(axis: np.ndarray) -> np.ndarray:
+    """The smallest rotation taking local ``+z`` onto unit ``axis``."""
+
+    z = np.array([0.0, 0.0, 1.0])
+    cross = np.cross(z, axis)
+    sin = float(np.linalg.norm(cross))
+    cos = float(z @ axis)
+    if sin < 1e-12:
+        return np.eye(3) if cos > 0 else _axis_angle((1.0, 0.0, 0.0), math.pi)
+    return _axis_angle(cross / sin, math.atan2(sin, cos))
 
 
 def _is_collision_geom(model: mujoco.MjModel, geom: int) -> bool:
@@ -234,14 +280,22 @@ class _ArmStructure:
         missing = [n for n in (*self.arm_joint_names, self.gripper_joint_name) if n not in names]
         if missing:
             raise ValueError(f"arm {arm!r} is missing joints {missing}")
-        self.tool_site = tool_site_name(model, arm)
+        from sim2claw.capability.planning.kinematics import ArmKinematics
+
+        kinematics = ArmKinematics(model, arm)
+        self.tool_site = kinematics.tool_site
+        if self.tool_site != tool_site_name(model, arm):
+            raise ValueError("tool site choice differs from ArmKinematics")
         site = mujoco.mj_name2id(model, _SITE, self.tool_site)
         site_body = int(model.site_bodyid[site])
         if site_body not in self.link_of_body:
             raise ValueError(f"tool site {self.tool_site!r} is not on arm {arm!r}")
         self.tool_parent = self.link_of_body[site_body]
-        self.tool_origin = self.body_in_link[site_body] @ _tf_pq(
-            model.site_pos[site], model.site_quat[site]
+        # tool_link +z is the MuJoCo planner's tool axis (site-local).
+        self.tool_origin = (
+            self.body_in_link[site_body]
+            @ _tf_pq(model.site_pos[site], model.site_quat[site])
+            @ _tf(rot=_rotation_z_to(np.asarray(kinematics.tool_axis_local, dtype=float)))
         )
 
     def joint(self, name: str) -> dict[str, Any]:
@@ -691,6 +745,8 @@ def write_moveit_config(
     *,
     samples: int = DEFAULT_COLLISION_SAMPLES,
     seed: int = 0,
+    workcell: str = "",
+    gripper_default: float | None = None,
 ) -> dict[str, Path]:
     """Write the planning-only MoveIt configuration for ``arm`` into ``out_dir``.
 
@@ -698,7 +754,10 @@ def write_moveit_config(
     ``joint_limits.yaml``, ``ompl_planning.yaml``, ``moveit_controllers.yaml``
     (planning only: execution disabled, no controllers), the combined ROS 2
     parameter files ``move_group.yaml`` and ``robot_state_publisher.yaml``,
-    and ``bridge.json`` (names the HTTP bridge needs). Returns name -> path.
+    and ``bridge.json`` (names the HTTP bridge needs, the tool site, the
+    URDF SHA-256 and ``workcell``; ``gripper_default``, else the parked
+    gripper, is the gripper value the bridge assumes until a scene sets it).
+    Returns name -> path.
     """
 
     out = Path(out_dir)
@@ -740,13 +799,19 @@ def write_moveit_config(
             json.dumps(
                 {
                     "arm": arm,
+                    "workcell": workcell,
+                    "urdf_sha256": hashlib.sha256(urdf.encode("utf-8")).hexdigest(),
                     "group": f"{arm}_arm",
                     "planning_frame": WORLD_LINK,
                     "tool_link": TOOL_LINK,
                     "tool_site": arm_s.tool_site,
                     "arm_joints": list(arm_s.arm_joint_names),
                     "gripper_joint": arm_s.gripper_joint_name,
-                    "gripper_default": parked_configuration(model, arm)[arm_s.gripper_joint_name],
+                    "gripper_default": (
+                        parked_configuration(model, arm)[arm_s.gripper_joint_name]
+                        if gripper_default is None
+                        else float(gripper_default)
+                    ),
                     "links": list(arm_s.links),
                     "pipeline": "ompl",
                     "planner": PLANNER_CONFIG,
@@ -766,15 +831,27 @@ def write_moveit_config(
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--workcell", default="lab", choices=WORKCELLS)
     parser.add_argument("--arm", default="left", choices=("left", "right"))
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--samples", type=int, default=DEFAULT_COLLISION_SAMPLES)
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args(argv)
-    from sim2claw.current_workcell import build_current_workcell_spec
+    model = build_workcell_model(args.workcell)
+    gripper_default = None
+    if args.workcell == "lab":
+        from sim2claw.capability.lab import GRIPPER_CLOSED_RAD
 
-    model = build_current_workcell_spec().compile()
-    paths = write_moveit_config(model, args.out, args.arm, samples=args.samples, seed=args.seed)
+        gripper_default = GRIPPER_CLOSED_RAD  # the lab presses with the gripper closed
+    paths = write_moveit_config(
+        model,
+        args.out,
+        args.arm,
+        samples=args.samples,
+        seed=args.seed,
+        workcell=args.workcell,
+        gripper_default=gripper_default,
+    )
     print(json.dumps({k: str(v) for k, v in paths.items()}, indent=2))
     return 0
 

@@ -1,37 +1,42 @@
-"""MoveIt 2 integration: launch the ROS 2 stack and plan in the canonical workcell.
+"""MoveIt 2 integration: launch the ROS 2 stack and plan in the capability lab.
 
 Skipped unless the pixi ROS 2 environment exists (``ros2/.pixi``) and
-``SIM2CLAW_RUN_MOVEIT=1``. Starts ``ros2/launch_moveit.sh`` in its own process
-group on a free loopback port and a private ROS domain, plans with
-:class:`MoveItPlanner`, and checks every plan against MuJoCo contacts. The
-whole process group is stopped when the module finishes.
+``SIM2CLAW_RUN_MOVEIT=1``. Starts ``ros2/launch_moveit.sh --workcell lab`` in
+its own process group on a free loopback port and a random private ROS
+domain, plans with :class:`MoveItPlanner` against the lab model (tool site
+``<arm>_press_tip``, interface panel in the scene) and checks every plan
+with Task 2's :class:`CollisionChecker` and :class:`ArmKinematics` on the
+same model. Every process is stopped when the module finishes.
 """
 
 from __future__ import annotations
 
 import os
+import random
 import signal
 import socket
 import subprocess
 import time
 from pathlib import Path
 
-import mujoco
 import numpy as np
 import pytest
 
-from sim2claw.capability.planning.moveit_planner import MoveItPlanner
-from sim2claw.capability.ros.description import tool_site_name
+from sim2claw.capability.lab import CapabilityLab
+from sim2claw.capability.planning import ArmKinematics, CollisionChecker
+from sim2claw.capability.planning.moveit_planner import MoveItBridgeError, MoveItPlanner
+from sim2claw.capability.ros.description import build_workcell_model
 from sim2claw.capability.types import MotionPlanner
-from sim2claw.current_workcell import build_current_workcell_spec
-from sim2claw.scene import initialize_robot_poses
 
 REPO = Path(__file__).resolve().parents[1]
 ROS2 = REPO / "ros2"
 ARM = "left"
+WORKCELL = "lab"
 JOINTS = tuple(
     f"{ARM}_{j}" for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 )
+DOWN = (0.0, 0.0, -1.0)
+AXIS_TOL = 0.15  # MoveItPlanner default axis_tolerance_rad
 
 pytestmark = pytest.mark.skipif(
     not ((ROS2 / ".pixi").is_dir() and os.environ.get("SIM2CLAW_RUN_MOVEIT") == "1"),
@@ -45,80 +50,60 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
-class _Workcell:
-    """Direct MuJoCo contact check of the arm (no Task 2 checker on this branch)."""
+class _Lab:
+    """The lab scene at its reset state plus Task 2's MuJoCo kinematics/checker."""
 
     def __init__(self) -> None:
-        self.model = build_current_workcell_spec().compile()
-        self.data = mujoco.MjData(self.model)
-        initialize_robot_poses(self.model, self.data)
-        m = self.model
-        self.adr = [m.jnt_qposadr[mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n)] for n in JOINTS]
-        joint_ids = [mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_JOINT, n) for n in JOINTS]
-        self.lows = np.array([m.jnt_range[j][0] for j in joint_ids])
-        self.highs = np.array([m.jnt_range[j][1] for j in joint_ids])
-        base = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, f"{ARM}_base")
-        self.arm_bodies = {base}
-        for body in range(base + 1, m.nbody):
-            if m.body_parentid[body] in self.arm_bodies:
-                self.arm_bodies.add(body)
-        self.site = mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_SITE, tool_site_name(m, ARM))
-        self.work = mujoco.MjData(m)
-        self.work.qpos[:] = self.data.qpos
-
-    def contacts(self, q) -> list[str]:
-        m, d = self.model, self.work
-        d.qpos[self.adr] = q
-        mujoco.mj_forward(m, d)
-        out = []
-        for i in range(d.ncon):
-            contact = d.contact[i]
-            b1 = int(m.geom_bodyid[contact.geom1])
-            b2 = int(m.geom_bodyid[contact.geom2])
-            if b1 in self.arm_bodies or b2 in self.arm_bodies:
-                names = sorted(mujoco.mj_id2name(m, mujoco.mjtObj.mjOBJ_BODY, b) for b in (b1, b2))
-                out.append("/".join(names))
-        return out
+        self.lab = CapabilityLab(arm=ARM)
+        self.model = self.lab.model
+        self.data = self.lab.data
+        self.kin = ArmKinematics(self.model, ARM)
+        assert self.kin.tool_site == f"{ARM}_press_tip"
+        self.checker = CollisionChecker(self.model, ARM, scene_qpos=self.data.qpos)
+        self.ready = self.data.qpos[[self.model.joint(n).qposadr[0] for n in JOINTS]].copy()
+        self.table_top = 0.784
+        self.candidates = {c.element_id: c for c in self.lab.interface_candidates()}
 
     def tool(self, q) -> tuple[np.ndarray, np.ndarray]:
-        self.work.qpos[self.adr] = q
-        mujoco.mj_kinematics(self.model, self.work)
-        return (
-            self.work.site_xpos[self.site].copy(),
-            self.work.site_xmat[self.site].reshape(3, 3)[:, 2].copy(),
-        )
+        position, _ = self.kin.fk(q)
+        return position, self.kin.tool_axis(q)
+
+    def checker_allowing(self, *bodies: str) -> CollisionChecker:
+        return CollisionChecker(self.model, ARM, allowed_bodies=bodies, scene_qpos=self.data.qpos)
 
     def sample_free(self, rng, predicate, attempts: int = 20000) -> np.ndarray:
+        lows, highs = self.kin.limits[:, 0], self.kin.limits[:, 1]
         for _ in range(attempts):
-            q = rng.uniform(self.lows, self.highs)
-            if predicate(self.tool(q)[0]) and not self.contacts(q):
+            q = rng.uniform(lows, highs)
+            if predicate(self.tool(q)[0]) and self.checker.is_free(q):
                 return q
         raise AssertionError("no collision-free configuration matched")
 
-    def trajectory_contacts(self, trajectory, resolution_rad: float = 0.01) -> list[str]:
+    def trajectory_free(self, trajectory, checker: CollisionChecker | None = None) -> bool:
+        checker = checker or self.checker
         points = trajectory.positions_array()
-        hits: list[str] = []
-        for a, b in zip(points[:-1], points[1:]):
-            steps = max(1, int(np.ceil(np.abs(b - a).max() / resolution_rad)))
-            for s in np.linspace(0.0, 1.0, steps + 1):
-                hits += self.contacts(a + s * (b - a))
-        return hits
+        return all(
+            checker.segment_free(a, b, resolution_rad=0.01, include_start=(i == 0))
+            for i, (a, b) in enumerate(zip(points[:-1], points[1:]))
+        )
 
 
 @pytest.fixture(scope="module")
-def workcell() -> _Workcell:
-    return _Workcell()
+def lab() -> _Lab:
+    return _Lab()
 
 
 @pytest.fixture(scope="module")
-def planner(tmp_path_factory, workcell):
+def planner(tmp_path_factory, lab):
     port = _free_port()
+    domain = random.SystemRandom().randint(62, 101)  # private, inside the portable 0..101 range
     log_path = tmp_path_factory.mktemp("moveit") / "stack.log"
-    env = dict(os.environ, ROS_DOMAIN_ID="61", ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST")
+    env = dict(os.environ, ROS_DOMAIN_ID=str(domain), ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST")
+    pid_file = ROS2 / "generated" / f"{WORKCELL}-{ARM}" / "move_group.pid"
     started = time.monotonic()
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [str(ROS2 / "launch_moveit.sh"), "--arm", ARM, "--port", str(port)],
+            [str(ROS2 / "launch_moveit.sh"), "--workcell", WORKCELL, "--arm", ARM, "--port", str(port)],
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,
@@ -126,20 +111,26 @@ def planner(tmp_path_factory, workcell):
             cwd=REPO,
         )
     client = MoveItPlanner(f"http://127.0.0.1:{port}", arm=ARM, timeout_s=15.0)
+    move_group_pid = None
     try:
         while not client.available():
+            if move_group_pid is None and pid_file.is_file():
+                move_group_pid = int(pid_file.read_text().strip() or 0) or None
             if proc.poll() is not None:
                 pytest.fail(f"MoveIt stack exited early:\n{log_path.read_text()[-4000:]}")
             if time.monotonic() - started > 180.0:
                 pytest.fail(f"MoveIt stack not ready in 180 s:\n{log_path.read_text()[-4000:]}")
             time.sleep(0.5)
-        print(f"\nMoveIt stack ready in {time.monotonic() - started:.1f} s (port {port})")
-        scene = client.sync_scene(workcell.model)
-        assert "measured_table" in scene["objects"]
+        if move_group_pid is None and pid_file.is_file():
+            move_group_pid = int(pid_file.read_text().strip() or 0) or None
+        print(f"\nMoveIt stack ready in {time.monotonic() - started:.1f} s (port {port}, ROS domain {domain})")
+        scene = client.sync_scene(lab.model, lab.data)
+        assert {"measured_table", "interface_panel", "panel_element_1"} <= set(scene["objects"])
         yield client
     finally:
-        # The launcher's own cleanup stops its children; then the whole
-        # process group is killed so nothing can outlive the test.
+        # The launcher's own cleanup stops its children (move_group runs in its
+        # own session); then its process group is killed and move_group, by
+        # pid, in case the launcher could not clean up.
         proc.send_signal(signal.SIGTERM)
         try:
             proc.wait(timeout=30)
@@ -150,50 +141,61 @@ def planner(tmp_path_factory, workcell):
         except ProcessLookupError:
             pass
         proc.wait()
+        if move_group_pid is not None:
+            try:
+                os.kill(move_group_pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
 
 
 @pytest.fixture(scope="module")
-def configurations(workcell):
-    """Seeded, collision-free start / goal / target in the canonical scene."""
+def configurations(lab):
+    """Seeded, collision-free start / goal / target in the lab scene."""
 
     rng = np.random.default_rng(2026)
-    table_top = 0.784
-    # start: tool well above the table; goal: tool low over the board,
-    # among the pieces; pose target: another low, reachable tool point.
-    def over_board(p):
-        return -0.29 < p[0] < 0.12 and 0.29 < p[1] < 0.69 and table_top + 0.04 < p[2] < table_top + 0.09
+    top = lab.table_top
 
-    start = workcell.sample_free(rng, lambda p: p[2] > table_top + 0.20)
-    goal = workcell.sample_free(rng, over_board)
-    target_q = workcell.sample_free(rng, over_board)
+    def over_board(p):
+        return -0.29 < p[0] < 0.12 and 0.29 < p[1] < 0.69 and top + 0.04 < p[2] < top + 0.09
+
+    start = lab.sample_free(rng, lambda p: p[2] > top + 0.20)
+    goal = lab.sample_free(rng, over_board)
+    target_q = lab.sample_free(rng, over_board)
     return start, goal, target_q
 
 
-def test_planner_satisfies_protocol(planner):
-    assert isinstance(planner, MotionPlanner)
-    assert planner.planner_id == "moveit2_ompl_v1"
-    assert planner.available()
-
-
-def _check_trajectory(result, workcell, q_start):
+def _check(result, lab, q_start, checker=None):
     assert result.success, result.message
     trajectory = result.trajectory
     assert trajectory.joint_names == JOINTS
     np.testing.assert_allclose(trajectory.positions_array()[0], q_start, atol=1e-6)
-    assert np.all(np.diff(trajectory.times_array()) > 0)
-    assert np.all(np.diff(trajectory.times_array()) <= 0.1 + 1e-9)
-    speeds = np.abs(np.diff(trajectory.positions_array(), axis=0)) / np.diff(trajectory.times_array())[:, None]
+    times = trajectory.times_array()
+    assert np.all(np.diff(times) > 0) and np.all(np.diff(times) <= 0.1 + 1e-9)
+    speeds = np.abs(np.diff(trajectory.positions_array(), axis=0)) / np.diff(times)[:, None]
     assert speeds.max() <= 1.0 * 1.05  # MoveIt joint velocity limit (rad/s)
-    assert workcell.trajectory_contacts(trajectory) == []
+    assert lab.trajectory_free(trajectory, checker)
     assert result.diagnostics["proof_class"] == "simulation"
+    assert result.diagnostics["deterministic"] is False
 
 
-def test_joint_goal_plan_is_collision_free_in_mujoco(planner, workcell, configurations):
+def test_bridge_plans_for_the_lab_tool_site(planner, lab):
+    assert isinstance(planner, MotionPlanner)
+    assert planner.planner_id == "moveit2_ompl_v1"
+    health = planner.health()
+    assert health["workcell"] == WORKCELL and health["tool_site"] == f"{ARM}_press_tip"
+    assert planner.available()
+    canonical = MoveItPlanner(planner.base_url, arm=ARM, timeout_s=planner.timeout_s)
+    with pytest.raises(MoveItBridgeError, match="tool site"):
+        canonical.sync_scene(build_workcell_model("canonical"))
+    assert not canonical.available()
+
+
+def test_joint_goal_plan_is_collision_free(planner, lab, configurations):
     start, goal, _ = configurations
     t0 = time.monotonic()
     result = planner.plan_to_joint(ARM, start, goal)
     wall = time.monotonic() - t0
-    _check_trajectory(result, workcell, start)
+    _check(result, lab, start)
     np.testing.assert_allclose(result.trajectory.positions_array()[-1], goal, atol=2e-3)
     print(
         f"joint goal: planning {result.planning_time_s:.3f} s, wall {wall:.3f} s, "
@@ -201,81 +203,112 @@ def test_joint_goal_plan_is_collision_free_in_mujoco(planner, workcell, configur
     )
 
 
-def test_position_goal_plan_reaches_target(planner, workcell, configurations):
+def test_position_goal_plans_reach_the_press_tip_target(planner, lab, configurations):
     start, _, target_q = configurations
-    target, axis = workcell.tool(target_q)
+    target, axis = lab.tool(target_q)
     t0 = time.monotonic()
     result = planner.plan_to_pose(ARM, start, target)
     wall = time.monotonic() - t0
-    _check_trajectory(result, workcell, start)
-    reached, _ = workcell.tool(result.trajectory.positions_array()[-1])
+    _check(result, lab, start)
+    reached, _ = lab.tool(result.trajectory.positions_array()[-1])
     assert np.linalg.norm(reached - target) < 2e-3
     print(
         f"position goal: planning {result.planning_time_s:.3f} s, wall {wall:.3f} s, "
         f"error {1000 * np.linalg.norm(reached - target):.2f} mm"
     )
-
     t0 = time.monotonic()
     aligned = planner.plan_to_pose(ARM, start, target, approach_axis=axis)
     wall = time.monotonic() - t0
-    _check_trajectory(aligned, workcell, start)
-    reached, tool_axis = workcell.tool(aligned.trajectory.positions_array()[-1])
+    _check(aligned, lab, start)
+    reached, tool_axis = lab.tool(aligned.trajectory.positions_array()[-1])
     axis_error = float(np.arccos(np.clip(tool_axis @ axis, -1.0, 1.0)))
-    assert np.linalg.norm(reached - target) < 2e-3
-    assert axis_error < 0.15 + 1e-3  # MoveItPlanner default axis_tolerance_rad
+    assert np.linalg.norm(reached - target) < 2e-3 and axis_error < AXIS_TOL + 1e-3
     print(f"position + approach axis: wall {wall:.3f} s, axis error {axis_error:.3f} rad")
 
 
-def test_cartesian_line_and_ik(planner, workcell, configurations):
+def test_downward_approach_above_a_panel_element(planner, lab):
+    """Press-ready pose 3 cm above element 1, tool pointing down, then 2 cm down."""
+
+    element = lab.candidates["element_1"]
+    top = np.asarray(element.position)
+    normal = np.asarray(element.normal)
+    above = top + 0.03 * normal
+    t0 = time.monotonic()
+    result = planner.plan_to_pose(ARM, lab.ready, above, approach_axis=DOWN)
+    wall = time.monotonic() - t0
+    _check(result, lab, lab.ready)
+    q_above = result.trajectory.positions_array()[-1]
+    reached, tool_axis = lab.tool(q_above)
+    axis_error = float(np.arccos(np.clip(tool_axis @ np.asarray(DOWN), -1.0, 1.0)))
+    assert np.linalg.norm(reached - above) < 2e-3 and axis_error < AXIS_TOL + 1e-3
+    print(
+        f"panel approach (element_1 + 3 cm, axis down): wall {wall:.3f} s, "
+        f"error {1000 * np.linalg.norm(reached - above):.2f} mm, axis error {axis_error:.3f} rad"
+    )
+    near = top + 0.01 * normal
+    descent = planner.plan_cartesian(ARM, q_above, [near], approach_axis=DOWN)
+    _check(descent, lab, q_above)
+    end, end_axis = lab.tool(descent.trajectory.positions_array()[-1])
+    assert np.linalg.norm(end - near) < 1.5e-3
+    assert float(np.arccos(np.clip(end_axis @ np.asarray(DOWN), -1.0, 1.0))) < AXIS_TOL + 1e-3
+    print(f"cartesian descent to element_1 + 1 cm: {len(descent.trajectory.points)} points")
+
+
+def test_cartesian_line_and_ik(planner, lab, configurations):
     start, _, target_q = configurations
-    origin, axis = workcell.tool(start)
+    origin, _ = lab.tool(start)
     end = origin + np.array([0.0, 0.0, -0.03])
     result = planner.plan_cartesian(ARM, start, [end])
-    _check_trajectory(result, workcell, start)
+    _check(result, lab, start)
     direction = (end - origin) / np.linalg.norm(end - origin)
     deviation = 0.0
     for q in result.trajectory.positions_array():
-        offset = workcell.tool(q)[0] - origin
+        offset = lab.tool(q)[0] - origin
         deviation = max(deviation, float(np.linalg.norm(offset - (offset @ direction) * direction)))
     assert deviation < 1.5e-3
-    assert np.linalg.norm(workcell.tool(result.trajectory.positions_array()[-1])[0] - end) < 1.5e-3
+    assert np.linalg.norm(lab.tool(result.trajectory.positions_array()[-1])[0] - end) < 1.5e-3
 
-    target, target_axis = workcell.tool(target_q)
+    target, target_axis = lab.tool(target_q)
     ok, q = planner.solve_ik(start, target, approach_axis=target_axis)
     assert ok
-    reached, reached_axis = workcell.tool(q)
+    reached, reached_axis = lab.tool(q)
     assert np.linalg.norm(reached - target) < 1e-3
-    assert np.arccos(np.clip(reached_axis @ target_axis, -1, 1)) < 0.15 + 1e-3
-    assert workcell.contacts(q) == []
+    assert np.arccos(np.clip(reached_axis @ target_axis, -1, 1)) < AXIS_TOL + 1e-3
+    assert lab.checker.is_free(q)
 
 
-def test_allowed_bodies_relax_only_named_contacts(planner, workcell, configurations):
-    """The parked pose rests on a pawn: refused until that pawn is allowed."""
+def test_allowed_bodies_relax_only_named_contacts(planner, lab, configurations):
+    """A pose pressing 2 mm into element 1 is refused until that element is allowed."""
 
-    parked = workcell.data.qpos[workcell.adr].copy()
-    assert set(workcell.contacts(parked)) == {"brown_pawn_e2/left_camera_mount"}
+    element = lab.candidates["element_1"]
+    top, normal = np.asarray(element.position), np.asarray(element.normal)
+    hover = lab.kin.ik(top + 0.02 * normal, approach_axis=DOWN, q_seed=lab.ready)
+    assert hover.success
+    pressed = lab.kin.ik(top - 0.002 * normal, approach_axis=DOWN, q_seed=hover.q)
+    assert pressed.success
+    contacts = lab.checker.contacts(pressed.q)
+    assert contacts and all(c.split(" <-> ")[1].startswith("panel_element_1:") for c in contacts)
+    assert lab.checker_allowing("panel_element_1").is_free(pressed.q)
+
     _, goal, _ = configurations
-    # MoveIt 2.15.2's CheckStartStateCollision adapter aborts with a generic
-    # FAILURE code (the reason only reaches the move_group log).
-    refused = planner.plan_to_joint(ARM, parked, goal)
+    # MoveIt 2.15.2's CheckStartStateCollision aborts with a generic FAILURE
+    # code (the reason only reaches the move_group log).
+    refused = planner.plan_to_joint(ARM, pressed.q, goal)
     assert not refused.success and refused.trajectory is None
     permissive = MoveItPlanner(
-        planner.base_url, arm=ARM, timeout_s=planner.timeout_s, allowed_bodies=("brown_pawn_e2",)
+        planner.base_url, arm=ARM, timeout_s=planner.timeout_s, allowed_bodies=("panel_element_1",)
     )
     try:
-        permissive.sync_scene(workcell.model)
-        result = permissive.plan_to_joint(ARM, parked, goal)
-        assert result.success, result.message
-        hits = set(workcell.trajectory_contacts(result.trajectory))
-        assert hits <= {"brown_pawn_e2/left_camera_mount"}
+        permissive.sync_scene(lab.model, lab.data)
+        result = permissive.plan_to_joint(ARM, pressed.q, goal)
+        _check(result, lab, pressed.q, checker=lab.checker_allowing("panel_element_1"))
     finally:
-        planner.sync_scene(workcell.model)  # restore: nothing allowed
-    assert not planner.plan_to_joint(ARM, parked, goal).success
+        planner.sync_scene(lab.model, lab.data)  # restore: nothing allowed
+    assert not planner.plan_to_joint(ARM, pressed.q, goal).success
 
 
-def test_unreachable_goal_fails_cleanly(planner):
-    start = np.zeros(5)
-    result = planner.plan_to_pose(ARM, start, [3.0, 3.0, 3.0])
+def test_unreachable_goal_fails_cleanly(planner, lab):
+    result = planner.plan_to_pose(ARM, lab.ready, [3.0, 3.0, 3.0])
     assert not result.success and result.trajectory is None
-    other = planner.plan_to_joint("right", start, start)
+    other = planner.plan_to_joint("right", lab.ready, lab.ready)
     assert not other.success and "left" in other.message

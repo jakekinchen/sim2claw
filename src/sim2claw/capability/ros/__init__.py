@@ -12,10 +12,12 @@ from __future__ import annotations
 from typing import Any
 
 __all__ = [
+    "build_workcell_model",
     "export_srdf",
     "export_urdf",
     "planning_scene_objects",
     "tool_site_name",
+    "urdf_sha256",
     "write_moveit_config",
 ]
 

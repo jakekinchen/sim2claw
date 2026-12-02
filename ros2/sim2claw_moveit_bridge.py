@@ -6,12 +6,14 @@ planning-only ``move_group``; ``ros2/launch_moveit.sh`` starts it. It never
 executes a trajectory, publishes no joint commands and opens no device: it
 only calls the move_group planning services and returns their answers.
 
-Endpoints (JSON bodies, 127.0.0.1 only):
+Endpoints (JSON bodies, 127.0.0.1 only). The HTTP surface -- loopback
+``Host`` only, no ``Origin``, ``application/json`` bodies of at most 1 MiB,
+required fields, clamped time/effort values -- is ``moveit_bridge_http.py``.
 
-* ``GET /health`` -- bridge identity and whether every move_group service is
-  ready (``move_group_ready``).
+* ``GET /health`` -- bridge identity (arm, workcell, tool site, URDF SHA-256)
+  and whether move_group answers (``move_group_ready``).
 * ``POST /scene`` -- replace the world collision objects through
-  ``/apply_planning_scene``. Body: ``objects`` (from
+  ``/apply_planning_scene``. Body: ``objects`` (required; from
   ``sim2claw.capability.ros.description.planning_scene_objects``), optional
   ``allowed`` (object ids the robot may touch, e.g. a button to press),
   optional ``robot_state`` (``{"name": [...], "position": [...]}``, e.g. the
@@ -42,7 +44,6 @@ import signal
 import sys
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -76,7 +77,8 @@ from rclpy.executors import SingleThreadedExecutor
 from sensor_msgs.msg import JointState
 from shape_msgs.msg import SolidPrimitive
 
-HOST = "127.0.0.1"
+from moveit_bridge_http import HOST, BridgeError, make_server
+
 SUCCESS = MoveItErrorCodes.SUCCESS
 ERROR_NAMES = {
     value: name
@@ -88,12 +90,6 @@ PRIMITIVES = {
     "sphere": SolidPrimitive.SPHERE,
     "cylinder": SolidPrimitive.CYLINDER,
 }
-
-
-class BridgeError(Exception):
-    def __init__(self, status: int, message: str) -> None:
-        super().__init__(message)
-        self.status = status
 
 
 def _floats(values: Any, length: int | None, label: str) -> list[float]:
@@ -172,6 +168,9 @@ class MoveItBridge:
         self.links = list(config["links"])
         self.pipeline = config["pipeline"]
         self.planner = config["planner"]
+        self.workcell = config.get("workcell", "")
+        self.tool_site = config["tool_site"]
+        self.urdf_sha256 = config["urdf_sha256"]
         self.node = rclpy.create_node(f"sim2claw_moveit_bridge_{self.arm}")
         self.clients = {
             "apply_planning_scene": self.node.create_client(ApplyPlanningScene, "/apply_planning_scene"),
@@ -234,6 +233,9 @@ class MoveItBridge:
         return {
             "ok": True,
             "arm": self.arm,
+            "workcell": self.workcell,
+            "tool_site": self.tool_site,
+            "urdf_sha256": self.urdf_sha256,
             "group": self.group,
             "planning_frame": self.frame,
             "tool_link": self.tool_link,
@@ -304,7 +306,7 @@ class MoveItBridge:
             clear.header.frame_id = self.frame
             objects.append(clear)
         ids = []
-        for entry in payload.get("objects", []):
+        for entry in payload["objects"]:
             obj = CollisionObject()
             obj.header.frame_id = entry.get("frame_id", self.frame)
             obj.id = str(entry["id"])
@@ -610,55 +612,6 @@ class MoveItBridge:
         return {"success": True, "joints": solution}
 
 
-def make_handler(bridge: MoveItBridge):
-    routes = {
-        "/scene": bridge.scene,
-        "/plan": bridge.plan,
-        "/cartesian": bridge.cartesian,
-        "/ik": bridge.ik,
-    }
-
-    class Handler(BaseHTTPRequestHandler):
-        server_version = "sim2claw-moveit-bridge/1"
-
-        def _send(self, status: int, payload: dict[str, Any]) -> None:
-            body = json.dumps(payload).encode("utf-8")
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
-
-        def do_GET(self) -> None:  # noqa: N802 (http.server API)
-            if self.path == "/health":
-                self._send(200, bridge.health())
-            else:
-                self._send(404, {"error": f"unknown endpoint {self.path}"})
-
-        def do_POST(self) -> None:  # noqa: N802 (http.server API)
-            route = routes.get(self.path)
-            if route is None:
-                self._send(404, {"error": f"unknown endpoint {self.path}"})
-                return
-            try:
-                length = int(self.headers.get("Content-Length", "0"))
-                payload = json.loads(self.rfile.read(length) or b"{}")
-                if not isinstance(payload, dict):
-                    raise BridgeError(400, "body must be a JSON object")
-                self._send(200, route(payload))
-            except BridgeError as exc:
-                self._send(exc.status, {"success": False, "error": str(exc)})
-            except (KeyError, TypeError, ValueError) as exc:
-                self._send(400, {"success": False, "error": f"bad request: {exc!r}"})
-            except Exception as exc:  # report, keep serving
-                self._send(500, {"success": False, "error": f"{type(exc).__name__}: {exc}"})
-
-        def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-            sys.stderr.write(f"[bridge] {self.address_string()} {format % args}\n")
-
-    return Handler
-
-
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="sim2claw MoveIt 2 HTTP bridge (planning only)")
     parser.add_argument("--config", required=True, type=Path, help="generated bridge.json")
@@ -676,8 +629,7 @@ def main(argv: list[str] | None = None) -> int:
     executor.add_node(bridge.node)
     spinner = threading.Thread(target=executor.spin, name="rclpy-spin", daemon=True)
     spinner.start()
-    server = ThreadingHTTPServer((HOST, args.port), make_handler(bridge))
-    server.daemon_threads = True
+    server = make_server(bridge, args.port)
 
     def stop(signum: int, _frame: Any) -> None:
         threading.Thread(target=server.shutdown, daemon=True).start()

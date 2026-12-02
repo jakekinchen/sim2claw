@@ -11,10 +11,24 @@ joints and never move the gripper.
 
 Planning only: neither this client nor the bridge executes anything. A plan
 is simulation-class evidence and is labelled ``proof_class: "simulation"``.
+
+Plans are **not deterministic**: OMPL's sampling planners in MoveIt expose no
+seed, so the same request can return different (equally valid) trajectories
+from run to run, and every result carries ``diagnostics["deterministic"] =
+False``. Selection and certification must not assume a repeatable
+trajectory from this backend (the MuJoCo planner is seeded).
+
+The bridge is launched for one workcell model (``ros2/launch_moveit.sh
+--workcell lab|canonical``); its ``/health`` reports the tool site and the
+SHA-256 of its URDF. :meth:`MoveItPlanner.sync_scene` refuses a model whose
+tool site or URDF differs, and :meth:`MoveItPlanner.available` is False once
+the expected tool site is known and the bridge disagrees, so MoveIt's tool
+point can never silently differ from the MuJoCo planner's.
 """
 
 from __future__ import annotations
 
+import http.client
 import json
 import time
 import urllib.error
@@ -28,7 +42,10 @@ import numpy as np
 from ..types import JointTrajectory, PlanResult, TrajectoryPoint
 
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
-_LOOPBACK = {"127.0.0.1", "localhost", "::1"}
+_LOOPBACK = {"127.0.0.1", "localhost"}
+# The bridge is loopback-only: never route its requests through a proxy taken
+# from the environment (HTTP_PROXY / ALL_PROXY).
+_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class MoveItBridgeError(RuntimeError):
@@ -44,6 +61,10 @@ class MoveItPlanner:
     Call :meth:`sync_scene` before planning so MoveIt sees the workcell's
     obstacles; ``allowed_bodies`` names scene objects (MuJoCo body names) the
     arm may touch, such as a button it is meant to press.
+
+    ``tool_site`` (optional) is the tool site the caller plans with, e.g.
+    ``"left_press_tip"``; :meth:`sync_scene` sets it (and the URDF hash) from
+    the model. Plans are not deterministic (see the module docstring).
     """
 
     planner_id = "moveit2_ompl_v1"
@@ -59,10 +80,11 @@ class MoveItPlanner:
         axis_tolerance_rad: float = 0.15,
         cartesian_step_m: float = 0.002,
         allowed_bodies: Iterable[str] = (),
+        tool_site: str | None = None,
     ) -> None:
         parsed = urllib.parse.urlparse(base_url)
-        if parsed.scheme != "http" or parsed.hostname not in _LOOPBACK:
-            raise ValueError("MoveItPlanner only talks to a loopback http:// bridge")
+        if parsed.scheme != "http" or parsed.hostname not in _LOOPBACK or parsed.port is None:
+            raise ValueError("MoveItPlanner only talks to a loopback http://host:port bridge")
         if planning_time_s >= timeout_s:
             raise ValueError("timeout_s must exceed planning_time_s")
         self.base_url = base_url.rstrip("/")
@@ -74,6 +96,8 @@ class MoveItPlanner:
         self.cartesian_step_m = float(cartesian_step_m)
         self.allowed_bodies = tuple(allowed_bodies)
         self.joint_names = tuple(f"{arm}_{j}" for j in ARM_JOINTS)
+        self.expected_tool_site = tool_site
+        self.expected_urdf_sha256: str | None = None
 
     # -- transport ------------------------------------------------------------
 
@@ -89,41 +113,81 @@ class MoveItPlanner:
                 method="POST",
             )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout_s) as response:
-                return json.loads(response.read() or b"{}")
+            with _OPENER.open(request, timeout=self.timeout_s) as response:
+                body = json.loads(response.read() or b"{}")
         except urllib.error.HTTPError as exc:
             try:
-                detail = json.loads(exc.read() or b"{}").get("error", "")
-            except ValueError:
+                detail = json.loads(exc.read() or b"{}")
+                detail = detail.get("error", "") if isinstance(detail, dict) else ""
+            except (ValueError, OSError, http.client.HTTPException):
                 detail = ""
             raise MoveItBridgeError(f"bridge {path} returned HTTP {exc.code}: {detail}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
+        except (urllib.error.URLError, http.client.HTTPException, TimeoutError, OSError, ValueError) as exc:
             raise MoveItBridgeError(f"bridge {path} unreachable: {exc}") from exc
+        if not isinstance(body, dict):
+            raise MoveItBridgeError(f"bridge {path} answered with a non-object")
+        return body
 
     def health(self) -> dict[str, Any]:
         return self._request("/health")
 
     def available(self) -> bool:
-        """True when the bridge answers for this arm and move_group is ready."""
+        """True when the bridge answers for this arm and move_group is ready.
+
+        False as well when the bridge's tool site or URDF differs from the
+        expected ones (set by ``tool_site`` or by :meth:`sync_scene`).
+        """
 
         try:
             health = self.health()
         except MoveItBridgeError:
             return False
-        return bool(health.get("ok") and health.get("move_group_ready") and health.get("arm") == self.arm)
+        if not (health.get("ok") and health.get("move_group_ready") and health.get("arm") == self.arm):
+            return False
+        return self._identity_mismatch(health) is None
+
+    def _identity_mismatch(self, health: dict[str, Any]) -> str | None:
+        """Why the bridge does not plan for the expected robot, or None."""
+
+        if self.expected_tool_site is not None and health.get("tool_site") != self.expected_tool_site:
+            return (
+                f"the MoveIt bridge plans for tool site {health.get('tool_site')!r} "
+                f"(workcell {health.get('workcell')!r}) but this planner expects "
+                f"{self.expected_tool_site!r}; relaunch ros2/launch_moveit.sh with the "
+                "workcell the model comes from (--workcell lab|canonical)"
+            )
+        if self.expected_urdf_sha256 is not None and health.get("urdf_sha256") != self.expected_urdf_sha256:
+            return (
+                f"the MoveIt bridge's URDF (sha256 {str(health.get('urdf_sha256'))[:12]}) differs from "
+                f"the model's ({self.expected_urdf_sha256[:12]}); relaunch ros2/launch_moveit.sh "
+                "for this model's workcell"
+            )
+        return None
 
     def sync_scene(self, model: Any, data: Any | None = None) -> dict[str, Any]:
         """Replace MoveIt's world with the workcell's non-arm collision geoms.
 
         Poses (and the gripper opening MoveIt assumes) come from ``data`` when
         given, else from the parked workcell. Raises :class:`MoveItBridgeError`
-        when the scene could not be applied.
+        when the bridge plans for a different tool site or URDF than ``model``
+        (and then also leaves :meth:`available` False) or when the scene could
+        not be applied.
         """
 
         import mujoco
 
-        from ..ros.description import parked_configuration, planning_scene_objects
+        from ..ros.description import (
+            parked_configuration,
+            planning_scene_objects,
+            tool_site_name,
+            urdf_sha256,
+        )
 
+        self.expected_tool_site = tool_site_name(model, self.arm)
+        self.expected_urdf_sha256 = urdf_sha256(model, self.arm)
+        mismatch = self._identity_mismatch(self.health())
+        if mismatch:
+            raise MoveItBridgeError(mismatch)
         objects = planning_scene_objects(model, self.arm, data=data)
         gripper_name = f"{self.arm}_gripper"
         if data is None:
@@ -246,7 +310,7 @@ class MoveItPlanner:
             success=False,
             planner_id=self.planner_id,
             message=f"this MoveIt bridge plans for arm {self.arm!r}, not {arm!r}",
-            diagnostics={"proof_class": "simulation"},
+            diagnostics={"proof_class": "simulation", "deterministic": False},
         )
 
     def _joints(self, values: Sequence[float], label: str) -> list[float]:
@@ -280,11 +344,12 @@ class MoveItPlanner:
                 planner_id=self.planner_id,
                 planning_time_s=time.monotonic() - started,
                 message=str(exc),
-                diagnostics={"proof_class": "simulation", "bridge_error": True},
+                diagnostics={"proof_class": "simulation", "deterministic": False, "bridge_error": True},
             )
         wall = time.monotonic() - started
         diagnostics = {
             "proof_class": "simulation",
+            "deterministic": False,
             "error_code": response.get("error_code"),
             "error_name": response.get("error_name"),
             "wall_time_s": wall,
@@ -305,7 +370,7 @@ class MoveItPlanner:
             )
         try:
             trajectory = self._trajectory(response["trajectory"])
-        except (KeyError, ValueError) as exc:
+        except (KeyError, ValueError, IndexError, TypeError) as exc:
             return PlanResult(
                 success=False,
                 planner_id=self.planner_id,
