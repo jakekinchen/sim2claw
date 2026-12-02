@@ -35,6 +35,11 @@ def build_parser() -> argparse.ArgumentParser:
     operations = subparsers.add_parser("ops", help="inspect source-linked operations history, lessons and structure")
     operations.add_argument("arguments", nargs=argparse.REMAINDER)
 
+    capability = subparsers.add_parser(
+        "capability", help="discover, compile, list and invoke capabilities (simulation tier)"
+    )
+    capability.add_argument("arguments", nargs=argparse.REMAINDER)
+
     doctor = subparsers.add_parser("doctor", help="fail-closed runtime preflight")
     doctor.add_argument(
         "--target", choices=("auto", "mac", "nvidia", "linux-cpu"), default="auto"
@@ -1225,6 +1230,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from .ops.cli import main as operations_main
 
         return operations_main(values[1:])
+    if values[:1] == ["capability"]:
+        from .capability.cli import main as capability_main
+
+        return capability_main(values[1:])
 
     from .alignment import compare_alignment
     from .capture import fetch_capture
