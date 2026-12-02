@@ -1139,6 +1139,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     waypoint_reference.add_argument("--training-dataset", required=True, type=Path)
 
+    spiking_control = subparsers.add_parser(
+        "offline-spiking-control",
+        help="fit or evaluate a spiking SO-101 controller and its dense baseline",
+    )
+    spiking_steps = spiking_control.add_subparsers(dest="spiking_step", required=True)
+    spiking_train = spiking_steps.add_parser("train", help="fit both policies on CPU")
+    spiking_train.add_argument("--training-dataset", required=True, type=Path)
+    spiking_train.add_argument("--checkpoints", required=True, type=Path)
+    spiking_eval = spiking_steps.add_parser("evaluate", help="evaluate frozen checkpoints")
+    spiking_eval.add_argument("--training-dataset", required=True, type=Path)
+    spiking_eval.add_argument("--checkpoints", required=True, type=Path)
+
     groot_export = subparsers.add_parser(
         "groot-export",
         help="export evaluator-accepted dynamic chess demonstrations for GR00T N1.7",
@@ -2977,6 +2989,23 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(json.dumps({"status": "fail", "error": str(exc)}, sort_keys=True))
             return 1
         print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    if args.command == "offline-spiking-control":
+        from zipfile import BadZipFile
+
+        from .offline_spiking import evaluate_offline_spiking, train_offline_spiking
+
+        run = (
+            train_offline_spiking
+            if args.spiking_step == "train"
+            else evaluate_offline_spiking
+        )
+        try:
+            report = run(args.training_dataset, args.checkpoints)
+        except (OSError, ValueError, RuntimeError, BadZipFile) as exc:
+            print(json.dumps({"status": "fail", "error": str(exc)}, sort_keys=True))
+            return 1
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         return 0
     if args.command == "groot-export":
         from .groot_chess import export_groot_dataset
