@@ -1,6 +1,6 @@
 # Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
 # Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
-# The URDF it names is generated next to it (git-ignored) by the same command.
+# The URDF it names is generated next to it (git-ignored) by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles
 name: "so101_left_gripper"
 type: "gripper"
 description: "Jaw of the simulated SO-101 left arm (sim2claw capability lab, simulation only). One revolute joint, left_gripper: larger values open the jaw. Mounted on so101_left:left_gripper; tcp is the grasp point between the jaws, +z pointing out of the gripper."

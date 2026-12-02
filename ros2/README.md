@@ -163,12 +163,19 @@ The launcher
    install) and starts the node in its own process group on a private,
    loopback-only graph (`ROS_DOMAIN_ID`, default 61;
    `ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST`);
-3. on exit (Ctrl-C, SIGTERM, or the node exiting) stops the node's process
-   group (SIGTERM, then SIGKILL after 10 s, only while the node is still its
-   child) and removes the Fast DDS shared-memory files in
-   `/tmp/boost_interprocess` that appeared during the run and that no live
-   process still maps or locks (unlike `fastdds shm clean`, it never touches
-   other runs' files).
+3. on exit (Ctrl-C, SIGTERM, or the node exiting; the script then exits with
+   the node's status, e.g. 2 when it refused a hardware request) stops the
+   node's process group (SIGTERM, then SIGKILL after 10 s, only while the node
+   is still its child), runs `fastdds shm clean` as `launch_moveit.sh` does
+   (it removes zombie segments of any run, by their locks) and then
+   `fastdds_shm_cleanup.sh`, which removes only the `fastdds_*` files in
+   `/tmp/boost_interprocess` that appeared during this run, belong to the
+   current user and that no process `lsof` can see still has open or mapped
+   (compared by resolved path, `/private/tmp/...` on macOS). The port files
+   `fastdds shm clean` leaves behind are the usual leftovers. Files of other
+   users, and files present before the run, are never touched; another
+   user's process that holds one of this run's files is invisible to `lsof`,
+   which is why only private, per-run domains are fully safe here.
 
 The node steps physics at the model timestep (5 ms) paced by the wall clock
 (real-time factor 1.00 measured), publishes simulation time on `/clock`
@@ -192,8 +199,11 @@ the command semantics are `sim2claw.capability.ros.sim_runtime.LabRuntime`
 validation (unknown or repeated joints, out-of-range targets) and rejected
 with a logged warning, and every step applies `SimArmDevice`'s contact rule,
 so a new disallowed contact (or tracking error above 0.35 rad) aborts the
-trajectory and holds the measured posture, exactly as `SimArmDevice.execute`
-would (tested step for step). The camera renders on its own thread (about
+trajectory and holds the measured arm posture, at the same step as
+`SimArmDevice.execute` would (tested step for step). The gripper keeps its
+target through an arm collision unless the moving jaw is in the contact.
+Contact baselines are captured only at start-up and after a collision, so a
+stream of commands cannot ratchet the allowed penetration or force. The camera renders on its own thread (about
 35-50 ms per frame), so it never delays physics. The node holds about 1.2 GB
 (the lab model and its renderer) and uses about 30 % of one core.
 
@@ -227,7 +237,11 @@ The sim-node integration test launches `launch_sim.sh` on a random private ROS
 domain, drives it from an rclpy client in the `sim` environment (joint state,
 an in-range trajectory, a rejected one, `stop` mid-motion, the gripper, lamps,
 one image, `/clock`, `now`/`wait`/`stop`), stops it and checks that no node
-process and no unheld Fast DDS file of the run is left.
+process and no unheld Fast DDS file of the run is left. Further gated tests
+check that the launcher exits with the node's refusal status (2) and that a
+camera-thread failure is logged and stops the node; the always-on tests cover
+`LabRuntime`, the refusal patterns and `fastdds_shm_cleanup.sh` (a file
+another process holds open or maps, through a symlinked directory, survives).
 
 The integration test launches the stack for the lab workcell on a free
 loopback port and a random private ROS domain, plans in the lab (including a

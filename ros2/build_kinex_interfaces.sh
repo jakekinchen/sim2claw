@@ -35,6 +35,22 @@ if [ ! -d "$HERE/.pixi/envs/sim" ]; then
   exit 3
 fi
 
+# One build at a time: a second launcher waits instead of deleting the tree
+# the first one is building (a lock left by a killed build must be removed by
+# hand once no build runs).
+mkdir -p "$HERE/generated"
+LOCK="$HERE/generated/kinex_interfaces.lock"
+locked=0
+for _ in $(seq 1 240); do
+  if mkdir "$LOCK" 2>/dev/null; then locked=1; break; fi
+  sleep 0.5
+done
+if [ "$locked" != 1 ]; then
+  echo "[interfaces] $LOCK held for 120 s; remove it if no build is running" >&2
+  exit 1
+fi
+trap 'rmdir "$LOCK" 2>/dev/null || true' EXIT
+
 DIGEST="$(
   {
     (cd "$SRC" && find . -type f | LC_ALL=C sort | while IFS= read -r f; do shasum -a 256 "$f"; done)

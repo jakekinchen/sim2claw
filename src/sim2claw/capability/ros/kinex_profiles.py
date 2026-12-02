@@ -474,8 +474,12 @@ def render_profile(profile: Mapping[str, Any]) -> str:
         f"# Kinex {KINEX_VERSION} device profile for the sim2claw ROS 2 simulation node.\n"
         "# Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles "
         "--write-profiles\n"
-        "# The URDF it names is generated next to it (git-ignored) by the same command.\n"
     )
+    if "model" in profile:
+        header += (
+            "# The URDF it names is generated next to it (git-ignored) by: uv run --locked "
+            "python -m sim2claw.capability.ros.kinex_profiles\n"
+        )
     return header + "\n".join(_yaml_lines(profile, 0)) + "\n"
 
 
@@ -508,11 +512,13 @@ DEFAULT_KINEX_CORE = (
 )
 VALIDATOR = Path(__file__).with_name("kinex_validate.mjs")
 
-# Runs in a separate, isolated interpreter with only Kinex's Python assets on
-# its path: resolves URDF trees with kinex.common.urdf.read_tree and link
-# poses with kinex.host.urdf.pose, exactly as the Kinex host does.
+# Runs in a separate, isolated interpreter (-I) with only Kinex's Python
+# assets on its path: resolves URDF trees with kinex.common.urdf.read_tree and
+# link poses with kinex.host.urdf.pose, exactly as the Kinex host does. -B and
+# dont_write_bytecode keep it from writing __pycache__ into the Kinex install.
 _KINEX_URDF_DRIVER = """
 import json, sys
+sys.dont_write_bytecode = True
 sys.path.insert(0, sys.argv[1])
 from kinex.common.urdf import read_tree
 from kinex.host.urdf import pose
@@ -522,6 +528,16 @@ poses = [pose({"tree": trees[item["device"]], "link": item["link"], "positions":
          for item in request.get("poses", [])]
 print(json.dumps({"trees": trees, "poses": poses}, allow_nan=False))
 """
+
+
+def _read_only_env() -> dict[str, str]:
+    """Environment for running code from the Kinex install without writing to
+    it: no Python bytecode caches, no Node compile cache."""
+
+    env = {k: v for k, v in os.environ.items() if k not in ("NODE_COMPILE_CACHE", "PYTHONPYCACHEPREFIX")}
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["NODE_DISABLE_COMPILE_CACHE"] = "1"
+    return env
 
 
 class KinexUnavailable(RuntimeError):
@@ -551,11 +567,12 @@ def kinex_urdf(
         "poses": list(poses),
     }
     completed = subprocess.run(
-        [sys.executable, "-I", "-c", _KINEX_URDF_DRIVER, str(core / "assets" / "python")],
+        [sys.executable, "-I", "-B", "-c", _KINEX_URDF_DRIVER, str(core / "assets" / "python")],
         input=json.dumps(request),
         capture_output=True,
         text=True,
         timeout=60,
+        env=_read_only_env(),
     )
     if completed.returncode != 0:
         raise RuntimeError(f"Kinex URDF reader failed: {completed.stderr.strip()}")
@@ -590,6 +607,7 @@ def validate_with_kinex(root: Path, core: Path | None = None) -> dict[str, Any]:
         capture_output=True,
         text=True,
         timeout=60,
+        env=_read_only_env(),
     )
     if completed.returncode != 0:
         raise RuntimeError(f"Kinex validation failed to run: {completed.stderr.strip()}")
@@ -639,6 +657,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         except KinexUnavailable as exc:
             print(f"skipped Kinex validation: {exc}", file=sys.stderr)
             return 0
+        except FileNotFoundError as exc:
+            print(f"cannot validate: {exc}", file=sys.stderr)
+            return 1
         if problems:
             print("Kinex rejects the profiles:\n  " + "\n  ".join(problems), file=sys.stderr)
             return 1

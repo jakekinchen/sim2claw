@@ -1,6 +1,5 @@
 # Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
 # Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
-# The URDF it names is generated next to it (git-ignored) by the same command.
 name: "panel_camera"
 type: "rgb"
 description: "Simulated fixed camera (MuJoCo panel_cam) looking at the interface panel's lamps from beyond the table edge; rendered by the simulation node, no camera hardware."

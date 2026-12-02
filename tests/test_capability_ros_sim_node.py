@@ -19,6 +19,7 @@ import json
 import math
 import os
 import random
+import re
 import shutil
 import signal
 import subprocess
@@ -28,7 +29,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from sim2claw.capability.lab import READY_POSE_LEFT, CapabilityLab
+from sim2claw.capability.lab import GRIPPER_CLOSED_RAD, READY_POSE_LEFT, CapabilityLab
 from sim2claw.capability.ros.sim_endpoints import (
     ARM_DEVICE,
     ARM_JOINT_NAMES,
@@ -43,7 +44,7 @@ from sim2claw.capability.ros.sim_endpoints import (
     WORLD_DEVICE,
 )
 from sim2claw.capability.ros.sim_runtime import LabRuntime, domain_id, hardware_request
-from sim2claw.capability.sim_device import SimArmDevice
+from sim2claw.capability.sim_device import FORCE_TOLERANCE_N, SimArmDevice
 from sim2claw.capability.types import ExecutionStatus, JointTrajectory, TrajectoryPoint
 
 REPO = Path(__file__).resolve().parents[1]
@@ -74,6 +75,11 @@ COLLIDING_DELTAS = {"left_wrist_flex": -1.5, "left_shoulder_lift": 1.0}
         ([], {"SIM2CLAW_CAMERA_INDEX": "0"}),
         ([], {"SOME_SETTING": "/dev/video0"}),
         ([], {"MOTOR_BUS": "/dev/ttyUSB0"}),
+        (["/dev/ttyO1"], {}),
+        (["--require-world", "/dev/ttymxc0"], {}),
+        ([], {"SOME_SETTING": "/dev/rfcomm0"}),
+        ([], {"SOME_SETTING": "/dev/ttyCH341USB0"}),
+        ([], {"PATHS": "/usr/bin:/dev/ttyACM0"}),
     ],
 )
 def test_hardware_requests_are_refused(argv, env):
@@ -89,6 +95,9 @@ def test_ordinary_arguments_and_environment_are_accepted():
         "PATH": "/usr/bin:/bin",
         "MUJOCO_GL": "cgl",
         "EMPTY_SERIAL_PORT": "",
+        # a "dev" directory is not a device node
+        "PROJECT_PATH": "/Users/x/dev/video-tools/bin:/Users/x/dev/usb-notes",
+        "LOG_FILE": "/Users/x/dev/ttyUSB-logs/run.txt",
     }
     argv = ["--require-world", "--ros-args", "-r", "__node:=sim", "--log-level", "info"]
     assert hardware_request(argv, env) == ""
@@ -176,7 +185,10 @@ def test_runtime_collides_exactly_like_sim_arm_device_and_holds():
     assert runtime.time_s == pytest.approx(reference_lab.data.time)
     assert not runtime.active
     held = runtime.lab.joint_state().positions()
-    np.testing.assert_allclose(runtime.command(), held)
+    # The arm holds where it stopped; the gripper (not in the contact) keeps
+    # its target, as Kinex's gripper contract requires.
+    np.testing.assert_allclose(runtime.command()[:5], held[:5])
+    assert runtime.command()[5] == GRIPPER_CLOSED_RAD
     # The contact it stopped in is the new baseline. The arm's momentum may
     # push it in further for a step or two; each time it holds again, then
     # rests in contact.
@@ -192,6 +204,70 @@ def test_runtime_collides_exactly_like_sim_arm_device_and_holds():
         runtime.lab.joint_state().positions(ARM_JOINT_NAMES), held[:5], atol=0.02
     )
     assert "left_camera_box2|panel_housing" in runtime.lab.disallowed_contact_pairs()
+
+
+def _resting_in_contact() -> LabRuntime:
+    """A runtime whose arm rests against the panel housing after a collision."""
+
+    runtime = LabRuntime()
+    goal = _goal(runtime.lab, COLLIDING_DELTAS)
+    assert runtime.submit_trajectory(ARM_JOINT_NAMES, [(goal, 5.0)]) == ""
+    while not runtime.step():
+        pass
+    _run(runtime, 0.5)
+    return runtime
+
+
+def _push_in(runtime: LabRuntime, *, stream_gripper: bool) -> tuple[float, float, list]:
+    """Press 0.1 rad further in over 10 s; return (seconds to the first event,
+    the largest contact force before it, the events)."""
+
+    pushed = runtime.lab.joint_state().positions(ARM_JOINT_NAMES)
+    pushed[ARM_JOINT_NAMES.index("left_shoulder_lift")] += 0.1
+    assert runtime.submit_trajectory(ARM_JOINT_NAMES, [(pushed, 10.0)]) == ""
+    start, worst = runtime.time_s, 0.0
+    for _ in range(round(10.5 / runtime.dt)):
+        if stream_gripper:  # the same target again and again, plus stops
+            assert runtime.set_gripper_target(float(runtime.command()[5])) == ""
+            runtime.stop_gripper()
+        events = runtime.step()
+        if events:
+            return runtime.time_s - start, worst, events
+        pairs = runtime.lab.disallowed_contact_pairs().values()
+        worst = max(worst, sum(pair.normal_force_n for pair in pairs))
+    return math.inf, worst, []
+
+
+def test_streamed_gripper_commands_do_not_relax_the_contact_baseline():
+    baseline = sum(
+        pair.normal_force_n for pair in _resting_in_contact().lab.disallowed_contact_pairs().values()
+    )
+    alone = _push_in(_resting_in_contact(), stream_gripper=False)
+    streamed = _push_in(_resting_in_contact(), stream_gripper=True)
+    assert [e.kind for e in alone[2]] == ["collision"]
+    assert [e.kind for e in streamed[2]] == ["collision"]
+    assert streamed[0] == pytest.approx(alone[0])  # stopped at the same step
+    assert streamed[1] <= baseline + FORCE_TOLERANCE_N + 1.0
+
+
+def test_a_jaw_collision_also_holds_the_gripper(monkeypatch):
+    runtime = LabRuntime()
+    assert runtime.set_gripper_target(1.2) == ""
+    _run(runtime, 0.2)  # the jaw is still opening
+    jaw = sorted(name for name in runtime._jaw_geoms if "/" not in name)[0]
+    calls = iter([[f"{jaw}|panel_housing"]])
+    real = runtime.device.step_checked
+
+    def step_checked(tolerated, *, record=True):
+        real(tolerated, record=record)
+        return next(calls, [])
+
+    monkeypatch.setattr(runtime.device, "step_checked", step_checked)
+    (event,) = runtime.step()
+    assert event.kind == "collision" and "arm and gripper" in event.message
+    measured = runtime.lab.joint_state().positions()
+    np.testing.assert_allclose(runtime.command(), measured)
+    assert runtime.command()[5] < 1.1  # the 1.2 rad target was replaced by the hold
 
 
 def test_runtime_aborts_on_tracking_error_like_sim_arm_device():
@@ -283,27 +359,89 @@ def _processes() -> dict[int, tuple[float, str]]:
     return out
 
 
-def _ours(markers: tuple[str, ...], not_before: float) -> list[int]:
-    """Processes this test started: they run one of ``markers`` and started
-    no earlier than the launch (``ps`` start times have one-second resolution)."""
+NODE_PID = re.compile(r"\[launch\] simulation node pid (\d+)")
 
+
+def _ours(markers: tuple[str, ...], not_before: float, log: str) -> list[int]:
+    """The node process this run started, if it is still alive: the pid its
+    launcher logged, still running one of ``markers`` and started no earlier
+    than the launch (``ps`` start times have one-second resolution). A bare
+    pid, or a command line alone, could name another run's process."""
+
+    pids = {int(match) for match in NODE_PID.findall(log)}
     return sorted(
         pid
         for pid, (started, command) in _processes().items()
-        if started >= not_before - 1.0 and any(marker in command for marker in markers)
+        if pid in pids
+        and started >= not_before - 1.0
+        and any(marker in command for marker in markers)
     )
 
 
 def _unheld(paths: list[Path]) -> list[Path]:
-    """``paths`` no live process maps or locks (another run's files are held)."""
+    """Our own ``paths`` that no live process maps or holds open.
 
-    if not paths:
+    Paths are resolved first: macOS lsof reports ``/tmp/...`` as
+    ``/private/tmp/...``. Other users' files are never ours to judge (lsof
+    cannot see their processes).
+    """
+
+    mine = [Path(os.path.realpath(p)) for p in paths if p.exists() and p.stat().st_uid == os.getuid()]
+    if not mine:
         return []
     listing = subprocess.run(
-        ["lsof", "-Fn", "--", *map(str, paths)], capture_output=True, text=True
+        ["lsof", "-Fn", "--", *map(str, mine)], capture_output=True, text=True
     ).stdout
     held = {line[1:] for line in listing.splitlines() if line.startswith("n")}
-    return [path for path in paths if path.exists() and str(path) not in held]
+    return [path for path in mine if path.exists() and str(path) not in held]
+
+
+CLEANUP = ROS2 / "fastdds_shm_cleanup.sh"
+
+
+@pytest.mark.skipif(shutil.which("lsof") is None, reason="needs lsof")
+def test_shm_cleanup_removes_only_this_runs_unheld_files(tmp_path):
+    real = tmp_path / "real"
+    real.mkdir()
+    link = tmp_path / "boost_interprocess"  # a symlinked directory, like /tmp on macOS
+    link.symlink_to(real)
+    (real / "fastdds_port_before").write_text("older run")
+    snapshot = tmp_path / "snapshot"
+    with snapshot.open("w") as out:
+        subprocess.run([str(CLEANUP), "snapshot", str(link)], stdout=out, check=True)
+    for name in ("fastdds_held", "fastdds_mapped", "fastdds_zombie", "other_file"):
+        (real / name).write_bytes(b"\0" * 4096)
+    (real / "fastdds_dir").mkdir()
+    # One file held open by another process, one only memory-mapped by it.
+    holder = subprocess.Popen(
+        [shutil.which("python3") or "python3", "-c",
+         "import mmap, os, sys, time\n"
+         "held = open(sys.argv[1], 'rb')\n"
+         "fd = os.open(sys.argv[2], os.O_RDWR)\n"
+         "mapped = mmap.mmap(fd, 0)\n"
+         "os.close(fd)\n"
+         "print('ready', flush=True)\n"
+         "time.sleep(60)\n",
+         str(link / "fastdds_held"), str(link / "fastdds_mapped")],
+        stdout=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "ready"
+        cleaned = subprocess.run(
+            [str(CLEANUP), "clean", str(link), str(snapshot)], capture_output=True, text=True, check=True
+        )
+        left = sorted(p.name for p in real.iterdir())
+        assert left == [
+            "fastdds_dir", "fastdds_held", "fastdds_mapped", "fastdds_port_before", "other_file"
+        ], cleaned.stderr
+        assert "removed 1 " in cleaned.stderr and "2 still in use" in cleaned.stderr
+    finally:
+        holder.kill()
+        holder.wait()
+    # Once nothing holds them, they go too; the older run's file never does.
+    subprocess.run([str(CLEANUP), "clean", str(link), str(snapshot)], capture_output=True, check=True)
+    assert sorted(p.name for p in real.iterdir()) == ["fastdds_dir", "fastdds_port_before", "other_file"]
 
 
 @needs_ros
@@ -325,6 +463,71 @@ def test_node_refuses_hardware_ports_before_starting_ros():
         assert completed.returncode == 2, completed.stderr
         assert "refusing to start" in completed.stderr
         assert "simulation only" in completed.stderr
+
+
+@needs_ros
+def test_launcher_exits_with_the_nodes_status():
+    not_before = time.time()
+    env = {**_pixi_env(random.SystemRandom().randint(62, 101)), "FOLLOWER_PORT": "/dev/ttyACM0"}
+    completed = subprocess.run(
+        [str(ROS2 / "launch_sim.sh"), "--no-world"],
+        capture_output=True,
+        text=True,
+        env=env,
+        cwd=REPO,
+        timeout=180,
+        start_new_session=True,
+    )
+    assert completed.returncode == 2, completed.stderr[-4000:]
+    assert "refusing to start" in completed.stderr
+    assert "simulation node exited with status 2" in completed.stderr
+    assert "[launch] stopped" in completed.stderr
+    assert NODE_PID.search(completed.stderr)
+    assert not _ours((str(NODE_SCRIPT),), not_before, completed.stderr)
+
+
+CAMERA_FAILURE = r'''
+import sys, threading
+sys.path.insert(0, sys.argv[1])
+import sim2claw_sim_node as node_module
+
+class Log:
+    def __init__(self):
+        self.errors = []
+    def error(self, message):
+        self.errors.append(message)
+
+class Node:
+    failure = ""
+    log = Log()
+    def get_logger(self):
+        return self.log
+    def _render_frames(self, stop):
+        raise RuntimeError("renderer lost its GL context")
+
+node, stop = Node(), threading.Event()
+node_module.SimNode._camera_loop(node, stop)
+assert stop.is_set(), "the node was not stopped"
+assert node.failure == "panel camera failed"
+assert "renderer lost its GL context" in node.log.errors[0]
+print("ok")
+'''
+
+
+@needs_ros
+def test_a_camera_failure_is_logged_and_stops_the_node(tmp_path):
+    script = tmp_path / "camera_failure.py"
+    script.write_text(CAMERA_FAILURE)
+    completed = subprocess.run(
+        [PIXI, "run", "--manifest-path", str(ROS2 / "pixi.toml"), "-e", "sim",
+         "python", str(script), str(ROS2)],
+        capture_output=True,
+        text=True,
+        env={**_pixi_env(61), "PYTHONPATH": str(REPO / "src")},
+        cwd=tmp_path,
+        timeout=120,
+    )
+    assert completed.returncode == 0 and completed.stdout.strip() == "ok", completed.stderr[-4000:]
 
 
 CLIENT = r'''
@@ -549,7 +752,7 @@ def test_node_serves_the_lab_as_kinex_devices(tmp_path):
     log_path = tmp_path / "launch.log"
     client_path = tmp_path / "client.py"
     client_path.write_text(CLIENT)
-    env = _pixi_env(domain)
+    env = {**_pixi_env(domain), "ROS_LOG_DIR": str(tmp_path / "ros_logs")}
     shm_before = set(os.listdir(SHM_DIR)) if SHM_DIR.is_dir() else set()
     markers = (str(NODE_SCRIPT),)
     not_before = time.time()
@@ -595,7 +798,7 @@ def test_node_serves_the_lab_as_kinex_devices(tmp_path):
             os.killpg(launcher.pid, signal.SIGKILL)
             launcher.wait()
         stop_s = time.monotonic() - stop_started
-        leftovers = _ours(markers, not_before)
+        leftovers = _ours(markers, not_before, log_path.read_text())
         for pid in leftovers:
             os.kill(pid, signal.SIGKILL)
     launch_log = log_path.read_text()
@@ -609,7 +812,8 @@ def test_node_serves_the_lab_as_kinex_devices(tmp_path):
         f"(ROS domain {domain})"
     )
     assert not leftovers, f"processes the launcher left behind: {leftovers}"
-    assert not _ours(markers, not_before)
+    assert NODE_PID.search(launch_log)
+    assert not _ours(markers, not_before, launch_log)
     assert "[sim-node] stopped" in launch_log and "[launch] stopped" in launch_log
     shm_after = set(os.listdir(SHM_DIR)) if SHM_DIR.is_dir() else set()
     new_files = sorted(SHM_DIR / n for n in shm_after - shm_before if n.startswith("fastdds_"))

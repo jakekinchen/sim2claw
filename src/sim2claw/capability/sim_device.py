@@ -25,7 +25,7 @@ Authority: ``tier`` is ``SIMULATION``; nothing here reaches hardware.
 from __future__ import annotations
 
 import math
-from typing import Any
+from typing import Any, Sequence
 
 import numpy as np
 
@@ -80,7 +80,7 @@ class SimArmDevice:
         """
 
         self.last_trace = []
-        problem = self._validate(trajectory)
+        problem = self.validate(trajectory)
         if problem:
             return ExecutionResult(
                 ExecutionStatus.REJECTED, self.joint_state(), message=problem
@@ -101,14 +101,14 @@ class SimArmDevice:
         for step in range(1, motion_steps + settle_steps + 1):
             command[columns] = trajectory.sample(step * dt)
             self.lab.set_command(command)
-            contacts = self._step_checked(tolerated)
+            contacts = self.step_checked(tolerated)
             if contacts:
                 return self._collision(contacts, worst)
             measured = self.joint_state().positions()
             error = float(np.max(np.abs(measured[columns] - command[columns])))
             worst = max(worst, error)
             if error > max_tracking_error_rad:
-                self._hold_here()
+                self.hold_measured()
                 return ExecutionResult(
                     ExecutionStatus.ABORTED,
                     self.joint_state(),
@@ -135,21 +135,27 @@ class SimArmDevice:
         steps = max(0, round(seconds / float(self.lab.model.opt.timestep)))
         tolerated = self.lab.disallowed_contact_pairs()
         for _ in range(steps):
-            contacts = self._step_checked(tolerated)
+            contacts = self.step_checked(tolerated)
             if contacts:
                 return self._collision(contacts, 0.0)
         return ExecutionResult(ExecutionStatus.SUCCEEDED, self.joint_state())
 
-    def _step_checked(self, tolerated: dict[str, ContactPair]) -> list[str]:
-        """Step once, record the trace, return contacts the rule does not allow.
+    def step_checked(
+        self, tolerated: dict[str, ContactPair], *, record: bool = True
+    ) -> list[str]:
+        """Step physics once and return the contacts the contact rule does not allow.
 
-        ``tolerated`` (pair -> state at the start) drops pairs that separate.
+        ``tolerated`` (pair -> its :class:`ContactPair` when the motion
+        started, from :meth:`CapabilityLab.disallowed_contact_pairs`) is
+        updated in place: pairs that separate are dropped. With ``record`` the
+        step's lamp states are appended to ``last_trace``.
         """
 
         self.lab.step(1)
-        entry: dict[str, Any] = {"time_s": float(self.lab.data.time)}
-        entry.update(self.lab.lamp_states())
-        self.last_trace.append(entry)
+        if record:
+            entry: dict[str, Any] = {"time_s": float(self.lab.data.time)}
+            entry.update(self.lab.lamp_states())
+            self.last_trace.append(entry)
         current = self.lab.disallowed_contact_pairs()
         for name in [name for name in tolerated if name not in current]:
             del tolerated[name]
@@ -162,7 +168,7 @@ class SimArmDevice:
         ]
 
     def _collision(self, contacts: list[str], worst: float) -> ExecutionResult:
-        self._hold_here()
+        self.hold_measured()
         return ExecutionResult(
             ExecutionStatus.COLLISION,
             self.joint_state(),
@@ -171,7 +177,11 @@ class SimArmDevice:
             max_tracking_error_rad=worst,
         )
 
-    def _validate(self, trajectory: JointTrajectory) -> str:
+    def validate(self, trajectory: JointTrajectory) -> str:
+        """Why :meth:`execute` would reject ``trajectory`` (``""`` if it would
+        not): no joints, unknown or repeated joints, targets outside the joint
+        ranges."""
+
         names = trajectory.joint_names
         if not names:
             return "trajectory names no joints"
@@ -191,8 +201,18 @@ class SimArmDevice:
                 )
         return ""
 
-    def _hold_here(self) -> None:
-        self.lab.set_command(self.joint_state().positions())
+    def hold_measured(self, joints: Sequence[str] | None = None) -> None:
+        """Command ``joints`` (default: all six) to their measured positions;
+        the other commands are left as they are."""
+
+        measured = self.joint_state().positions()
+        if joints is None:
+            self.lab.set_command(measured)
+            return
+        columns = [self.joint_names.index(name) for name in joints]
+        command = self.lab.command()
+        command[columns] = measured[columns]
+        self.lab.set_command(command)
 
 
 __all__ = ["FORCE_TOLERANCE_N", "PENETRATION_TOLERANCE_M", "SimArmDevice"]

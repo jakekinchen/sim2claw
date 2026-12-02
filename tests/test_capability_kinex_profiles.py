@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import re
 import shutil
 import xml.etree.ElementTree as ElementTree
@@ -171,6 +172,37 @@ def test_urdfs_split_the_arm_at_the_gripper(model):
 
 # --------------------------------------------------------------------------
 # the installed Kinex package's own checks
+
+
+def _tree_state(root: Path) -> dict[str, tuple[int, int]]:
+    """Every path under ``root`` -> (mtime_ns, size)."""
+
+    state = {}
+    for directory, dirs, files in os.walk(root):
+        for name in (*dirs, *files):
+            path = Path(directory) / name
+            info = path.lstat()
+            state[str(path.relative_to(root))] = (info.st_mtime_ns, info.st_size)
+    return state
+
+
+def test_kinex_validation_writes_nothing_into_the_kinex_install(workspace, rendered):
+    # Runs before any other Kinex call in this module, so a first-import
+    # bytecode cache (or any other write) would show up here.
+    core = _kinex_core()
+    install = core.parents[2]  # .../install/node_modules/@kinex/core -> .../install
+    before = _tree_state(install)
+    report = kp.validate_with_kinex(workspace, core)
+    arm_xml = (workspace / ARM_DEVICE / kp.URDF_FILES[ARM_DEVICE]).read_text()
+    kp.kinex_urdf(
+        core,
+        {ARM_DEVICE: (arm_xml, kp.ARM_BASE_LINK)},
+        [{"device": ARM_DEVICE, "link": "tool_link", "positions": rendered[ARM_DEVICE]["home"]}],
+    )
+    after = _tree_state(install)
+    assert kp.validation_problems(report) == []
+    assert sorted(set(after) - set(before)) == []
+    assert {path for path in before if before[path] != after.get(path)} == set()
 
 
 def test_kinex_accepts_every_profile(kinex_report, workspace):

@@ -1,6 +1,5 @@
 # Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
 # Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
-# The URDF it names is generated next to it (git-ignored) by the same command.
 name: "sim_world"
 type: "world"
 description: "The sim2claw MuJoCo capability lab's world: simulation time paced to the wall clock (time passes by itself), published on /clock by the simulation node. Frame base is the MuJoCo world frame. The world executes no goals."

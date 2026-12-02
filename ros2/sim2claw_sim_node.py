@@ -38,6 +38,7 @@ import signal
 import sys
 import threading
 import time
+import traceback
 from typing import Any
 
 import mujoco
@@ -154,6 +155,7 @@ class SimNode(Node):
         self._wait_pending = False
         self._wait_cancelled = False
         self._closing = False
+        self.failure = ""  # why the node stopped itself, if it did
         self.world = world_interfaces is not None
         if world_interfaces is not None:
             now_srv, wait_srv = world_interfaces
@@ -304,8 +306,20 @@ class SimNode(Node):
             camera.join()
 
     def _camera_loop(self, stop: threading.Event) -> None:
-        """Render ``panel_cam`` every 1/IMAGE_HZ s of simulation time."""
+        """Render ``panel_cam`` every 1/IMAGE_HZ s of simulation time.
 
+        A failure here is logged and stops the whole node (a camera device
+        that silently stops publishing would look like a stalled simulation).
+        """
+
+        try:
+            self._render_frames(stop)
+        except Exception:  # noqa: BLE001 - report any failure, then stop the node
+            self.failure = "panel camera failed"
+            self.get_logger().error(f"{self.failure}:\n{traceback.format_exc()}")
+            stop.set()
+
+    def _render_frames(self, stop: threading.Event) -> None:
         period = 1.0 / IMAGE_HZ
         renderer = mujoco.Renderer(self.runtime.lab.model, IMAGE_HEIGHT, IMAGE_WIDTH)
         try:
@@ -417,8 +431,8 @@ def main(argv: list[str] | None = None) -> int:
         node.destroy_node()
         if rclpy.ok():
             rclpy.shutdown()
-        sys.stderr.write("[sim-node] stopped\n")
-    return 0
+        sys.stderr.write(f"[sim-node] stopped{': ' + node.failure if node.failure else ''}\n")
+    return 1 if node.failure else 0
 
 
 if __name__ == "__main__":

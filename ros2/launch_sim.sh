@@ -10,9 +10,12 @@
 # 2. Activates the pixi `sim` environment, puts ../src on PYTHONPATH (no
 #    install) and runs ros2/sim2claw_sim_node.py in its own process group on a
 #    private, loopback-only ROS graph (ROS_DOMAIN_ID, default 61).
-# 3. Runs until the node exits or this script gets SIGINT/SIGTERM, then stops
-#    the node's process group and removes the Fast DDS shared-memory files
-#    this run created that no process still holds.
+# 3. Runs until the node exits (this script then exits with the node's status,
+#    e.g. 2 for a refused hardware request) or this script gets SIGINT/SIGTERM,
+#    then stops the node's process group, runs `fastdds shm clean` (zombie
+#    segments, as launch_moveit.sh does) and removes the Fast DDS files that
+#    appeared during this run, are ours and nothing holds
+#    (fastdds_shm_cleanup.sh).
 set -euo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,7 +24,7 @@ WORLD=1
 while [ $# -gt 0 ]; do
   case "$1" in
     --no-world) WORLD=0; shift ;;
-    -h|--help) sed -n '2,16p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,19p' "$0"; exit 0 ;;
     *) echo "unknown argument: $1" >&2; exit 2 ;;
   esac
 done
@@ -59,11 +62,14 @@ export ROS_DOMAIN_ID="${ROS_DOMAIN_ID:-61}"
 export ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST
 export LC_NUMERIC=en_US.UTF-8
 export PYTHONPATH="$REPO/src${PYTHONPATH:+:$PYTHONPATH}"
+# ROS log files stay with the other generated files, not in ~/.ros/log.
+export ROS_LOG_DIR="${ROS_LOG_DIR:-$HERE/generated/ros_logs}"
 
 # Fast DDS keeps shared-memory segments and port files here (boost
 # interprocess); remember what exists so cleanup touches only this run's files.
 SHM_DIR="/tmp/boost_interprocess"
-SHM_BEFORE="$(ls -1 "$SHM_DIR" 2>/dev/null | LC_ALL=C sort || true)"
+SHM_SNAPSHOT="$(mktemp "${TMPDIR:-/tmp}/sim2claw-shm-snapshot.XXXXXX")"
+"$HERE/fastdds_shm_cleanup.sh" snapshot "$SHM_DIR" > "$SHM_SNAPSHOT"
 
 NODE_PID=""
 # The node's pid is only signalled while it is still a child of this script:
@@ -72,24 +78,11 @@ is_child() {
   [ -n "$1" ] && [ "$(ps -p "$1" -o ppid= 2>/dev/null | tr -d ' ')" = "$$" ]
 }
 clean_shm() {
-  [ -d "$SHM_DIR" ] || return 0
-  if ! command -v lsof >/dev/null 2>&1; then
-    echo "[launch] lsof missing: left $SHM_DIR as it is" >&2
-    return 0
-  fi
-  new="$(ls -1 "$SHM_DIR" 2>/dev/null | LC_ALL=C sort | comm -13 <(printf '%s\n' "$SHM_BEFORE") - | grep '^fastdds_' || true)"
-  [ -n "$new" ] || return 0
-  paths=()
-  while IFS= read -r name; do paths+=("$SHM_DIR/$name"); done <<< "$new"
-  # Files another live participant still maps or locks stay.
-  held="$(lsof -Fn -- "${paths[@]}" 2>/dev/null | sed -n 's/^n//p' | LC_ALL=C sort -u || true)"
-  removed=0
-  for path in "${paths[@]}"; do
-    if ! printf '%s\n' "$held" | grep -qxF -- "$path"; then
-      rm -f -- "$path" && removed=$((removed + 1))
-    fi
-  done
-  echo "[launch] removed $removed Fast DDS shared-memory file(s) this run left" >&2
+  # Zombie segments of any run (lock-checked by Fast DDS itself), then this
+  # run's own leftovers that nothing holds (port files survive shm clean).
+  fastdds shm clean >/dev/null 2>&1 || true
+  "$HERE/fastdds_shm_cleanup.sh" clean "$SHM_DIR" "$SHM_SNAPSHOT" || true
+  rm -f -- "$SHM_SNAPSHOT"
 }
 cleanup() {
   status=$?
@@ -122,9 +115,9 @@ python -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
 NODE_PID=$!
 echo "[launch] simulation node pid $NODE_PID on ROS domain $ROS_DOMAIN_ID (loopback only)" >&2
 
-# bash 3.2 has no 'wait -n': poll until the node exits.
-while is_child "$NODE_PID"; do
-  sleep 1
-done
-echo "[launch] simulation node exited" >&2
-exit 1
+# A trapped SIGINT/SIGTERM interrupts this wait and runs cleanup.
+NODE_STATUS=0
+wait "$NODE_PID" || NODE_STATUS=$?
+NODE_PID=""  # reaped: its pid may be reused, never signal it again
+echo "[launch] simulation node exited with status $NODE_STATUS" >&2
+exit "$NODE_STATUS"

@@ -18,12 +18,20 @@ Commands follow the Kinex device contracts and ``SimArmDevice.execute``:
   the same tracking-error limit as ``execute``;
 * the gripper target (:meth:`set_gripper_target`) is a jaw position inside
   the gripper joint's range that persists until replaced;
-* contacts follow ``SimArmDevice``'s contact rule at every step, whether or
-  not anything moves: a new disallowed contact (or a tolerated one that
-  deepens or pushes harder) aborts the active trajectory and holds all six
-  joints at their measured positions; the pairs in contact then become the
-  tolerated baseline, so the arm can be commanded out of contact (the arm's
-  momentum may push in once or twice more, and each time it holds again);
+* contacts follow ``SimArmDevice.step_checked`` (its contact rule) at every
+  step, whether or not anything moves: a new disallowed contact (or a
+  tolerated one that deepens by more than 1 mm or pushes 5 N harder than its
+  baseline) aborts the active trajectory and holds the five arm joints at
+  their measured positions. The gripper keeps its target (Kinex's gripper
+  contract: a held object stays gripped) unless a contact involves the moving
+  jaw, in which case it holds its measured opening too. The pairs in contact
+  then become the tolerated baseline, so the arm can be commanded out of
+  contact (its momentum may push in once or twice more, and each time it
+  holds again);
+* baselines are captured at start-up and after a collision only. Unlike
+  back-to-back ``execute`` calls, a new trajectory, gripper target or stop
+  never resets the baseline of a contact that already exists, so a stream of
+  commands cannot ratchet the allowed penetration or force;
 * :meth:`stop_arm` ends the trajectory and holds the measured arm posture;
   :meth:`stop_gripper` keeps the active grip target (Kinex gripper ``stop``),
   or holds the measured opening before any target was given.
@@ -39,6 +47,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
+import mujoco
 import numpy as np
 
 from ..lab import PANEL_CAMERA, CapabilityLab
@@ -55,11 +64,14 @@ PHYSICAL_REFUSAL = (
     "through the reviewed sim2claw physical gateway procedures"
 )
 
-# Device nodes that are hardware ports (serial, USB, cameras, buses). Terminal
-# ptys (/dev/ttys*, /dev/pts/*) are not, so e.g. GPG_TTY does not trip this.
+# Device nodes that are hardware ports (serial, USB, Bluetooth serial, cameras,
+# buses), as a path of their own: at the start of a value or after a
+# separator, so a directory such as /Users/x/dev/video-tools does not match.
+# Terminal ptys (/dev/ttys*, /dev/pts/*) are not ports, so GPG_TTY passes.
 _HARDWARE_PATH = re.compile(
-    r"/dev/(?:tty\.|cu\.|ttyUSB|ttyACM|ttyS\d|ttyAMA|ttyTHS|serial|video|media\d|v4l|"
-    r"bus/usb|usb|hidraw|i2c-|spidev|gpiochip)"
+    r"(?:^|[=:,;\s])/dev/(?:tty\.|cu\.|ttyUSB|ttyACM|ttyS\d|ttyAMA|ttyTHS|ttyO\d|ttymxc|"
+    r"ttyCH341USB|ttyXRUSB|ttyGS|ttyHS|rfcomm|serial|video|media\d|v4l|bus/usb|usb|"
+    r"hidraw|i2c-|spidev|gpiochip)"
 )
 _COM_PORT = re.compile(r"^(?:\\\\\.\\)?COM\d+$", re.IGNORECASE)
 _HARDWARE_FLAGS = frozenset(
@@ -124,6 +136,21 @@ def domain_id(environ: Mapping[str, str]) -> int:
     return int(raw)
 
 
+def _jaw_geom_labels(lab: CapabilityLab) -> frozenset[str]:
+    """Contact labels (as :meth:`CapabilityLab.disallowed_contacts` names
+    them) of the geoms the gripper joint moves."""
+
+    model = lab.model
+    joint = mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, GRIPPER_JOINT_NAME)
+    jaw = int(model.jnt_bodyid[joint])
+    body = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_BODY, jaw)
+    return frozenset(
+        mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, geom) or f"{body}/geom{geom}"
+        for geom in range(model.ngeom)
+        if int(model.geom_bodyid[geom]) == jaw
+    )
+
+
 @dataclass
 class Event:
     """Something the node should log: ``kind`` is ``succeeded``, ``aborted``
@@ -180,13 +207,13 @@ class LabRuntime:
         self.dt = float(self.lab.model.opt.timestep)
         self.lock = threading.RLock()
         self.steps = 0
-        self._arm_columns = list(range(len(ARM_JOINT_NAMES)))
         self._gripper_column = len(ARM_JOINT_NAMES)
         self._gripper_range = tuple(float(v) for v in self.lab.joint_limits[self._gripper_column])
         self._command = self.lab.command()
         self._active: _Active | None = None
         self._gripper_commanded = False
         self._tolerated = self.lab.disallowed_contact_pairs()
+        self._jaw_geoms = _jaw_geom_labels(self.lab)
 
     # ------------------------------------------------------------- commands
     def submit_trajectory(
@@ -215,7 +242,7 @@ class LabRuntime:
             )
         except (TypeError, ValueError) as exc:
             return f"invalid trajectory: {exc}"
-        problem = self.device._validate(trajectory)  # SimArmDevice.execute's checks
+        problem = self.device.validate(trajectory)  # SimArmDevice.execute's checks
         if problem:
             return problem
         with self.lock:
@@ -226,7 +253,6 @@ class LabRuntime:
             motion_steps = math.ceil(trajectory.duration_s / self.dt - 1e-9)
             settle_steps = max(0, round(self.settle_s / self.dt))
             self._active = _Active(columns, trajectory, motion_steps + settle_steps, motion_steps)
-            self._tolerated = self.lab.disallowed_contact_pairs()
         return ""
 
     def set_gripper_target(self, value: float) -> str:
@@ -241,7 +267,6 @@ class LabRuntime:
         with self.lock:
             self._command[self._gripper_column] = float(value)
             self._gripper_commanded = True
-            self._tolerated = self.lab.disallowed_contact_pairs()
         return ""
 
     def stop_arm(self) -> str:
@@ -250,10 +275,8 @@ class LabRuntime:
         with self.lock:
             was_active = self._active is not None
             self._active = None
-            measured = self.lab.joint_state().positions()
-            self._command[self._arm_columns] = measured[self._arm_columns]
-            self.lab.set_command(self._command)
-            self._tolerated = self.lab.disallowed_contact_pairs()
+            self.device.hold_measured(ARM_JOINT_NAMES)
+            self._command = self.lab.command()
         prefix = "stopped the active trajectory" if was_active else "no active trajectory"
         return f"{prefix}; holding the measured posture"
 
@@ -263,10 +286,8 @@ class LabRuntime:
         with self.lock:
             if self._gripper_commanded:
                 return "keeping the active grip target"
-            measured = self.lab.joint_state().positions()
-            self._command[self._gripper_column] = measured[self._gripper_column]
-            self.lab.set_command(self._command)
-            self._tolerated = self.lab.disallowed_contact_pairs()
+            self.device.hold_measured((GRIPPER_JOINT_NAME,))
+            self._command = self.lab.command()
         return "no grip target yet; holding the measured opening"
 
     # -------------------------------------------------------------- physics
@@ -279,18 +300,19 @@ class LabRuntime:
                 active.step += 1
                 self._command[active.columns] = active.trajectory.sample(active.step * self.dt)
             self.lab.set_command(self._command)
-            # SimArmDevice's contact rule; it appends to last_trace, which a
-            # long-running node does not keep.
-            contacts = self.device._step_checked(self._tolerated)
-            self.device.last_trace.clear()
+            # A long-running node keeps no per-step trace.
+            contacts = self.device.step_checked(self._tolerated, record=False)
             self.steps += 1
             if contacts:
-                self._hold_measured()
+                jaw = any(contact.split("|", 1)[0] in self._jaw_geoms for contact in contacts)
+                self._hold(with_gripper=jaw)
+                self._tolerated = self.lab.disallowed_contact_pairs()
+                held = "arm and gripper" if jaw else "arm (gripper keeps its target)"
                 return [
                     Event(
                         "collision",
-                        f"disallowed contact at t={self.lab.data.time:.3f}s; "
-                        "holding the measured posture",
+                        f"disallowed contact at t={self.lab.data.time:.3f}s; holding the "
+                        f"measured {held}",
                         tuple(contacts),
                     )
                 ]
@@ -302,7 +324,7 @@ class LabRuntime:
             )
             active.worst_error = max(active.worst_error, error)
             if error > self.max_tracking_error_rad:
-                self._hold_measured()
+                self._hold(with_gripper=False)
                 return [
                     Event(
                         "aborted",
@@ -320,11 +342,11 @@ class LabRuntime:
                 ]
             return []
 
-    def _hold_measured(self) -> None:
+    def _hold(self, *, with_gripper: bool) -> None:
         self._active = None
-        self.device._hold_here()  # all six joints at their measured positions
+        joints = (*ARM_JOINT_NAMES, GRIPPER_JOINT_NAME) if with_gripper else ARM_JOINT_NAMES
+        self.device.hold_measured(joints)
         self._command = self.lab.command()
-        self._tolerated = self.lab.disallowed_contact_pairs()
 
     # -------------------------------------------------------------- reading
     @property

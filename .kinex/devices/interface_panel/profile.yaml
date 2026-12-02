@@ -1,6 +1,5 @@
 # Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
 # Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
-# The URDF it names is generated next to it (git-ignored) by the same command.
 name: "interface_panel"
 type: "other"
 description: "Unfamiliar interface panel on the simulated tabletop (sim2claw capability lab, simulation only): four operable elements in a row along the panel's +x axis (element_1 nearest the left arm's base) and three lamps nearer the table edge. Only the lamps are observable here; what the elements do is for an agent to discover by acting on them."

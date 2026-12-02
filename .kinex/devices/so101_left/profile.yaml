@@ -1,6 +1,6 @@
 # Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
 # Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
-# The URDF it names is generated next to it (git-ignored) by the same command.
+# The URDF it names is generated next to it (git-ignored) by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles
 name: "so101_left"
 type: "joint"
 description: "Simulated SO-101 left arm in the sim2claw MuJoCo capability lab, served by ros2/sim2claw_sim_node.py in real time (simulation only, no hardware). Five revolute joints driven by P-only position actuators, so the arm sags slightly under gravity; correct from joint_state. tool_link is the lab's press tip (+z points out of the fixed jaw). The jaw is the separate so101_left_gripper device."
