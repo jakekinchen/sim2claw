@@ -149,29 +149,35 @@ class SeriesTask:
     lab_factory: LabFactory
 
 
-def _summarize_stage(stage: Mapping[str, Any]) -> dict[str, Any]:
-    keys = (
-        "name",
-        "motion",
-        "planned",
-        "executed",
-        "status",
-        "tool_error_m",
-        "message",
-        "corrections",
-        "max_tracking_error_rad",
-        "wall_s",
-        "sim_s",
-        "solve_wall_s",
-        "plan_wall_s",
-        "execute_wall_s",
-    )
-    summary = {key: stage[key] for key in keys if key in stage}
+_STAGE_EVIDENCE_KEYS = (
+    "name",
+    "motion",
+    "planned",
+    "executed",
+    "status",
+    "tool_error_m",
+    "message",
+    "corrections",
+    "max_tracking_error_rad",
+    "sim_s",
+)
+# Wall-clock timings vary run to run, so they go to the DiscoveryReport and
+# never into the (hashed) functional model.
+_STAGE_TIMING_KEYS = ("wall_s", "solve_wall_s", "plan_wall_s", "execute_wall_s")
+
+
+def _summarize_stage(stage: Mapping[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+    """``(evidence, timing)`` for one stage record: deterministic fields and
+    wall-clock timings, kept apart."""
+
+    summary = {key: stage[key] for key in _STAGE_EVIDENCE_KEYS if key in stage}
     if "seen_true" in stage:
         summary["seen_true"] = dict(stage["seen_true"])
     if "slide_roll" in stage:
         summary["slide_roll_aligned"] = bool(stage["slide_roll"].get("aligned"))
-    return summary
+    timing = {"name": stage.get("name")}
+    timing.update({key: stage[key] for key in _STAGE_TIMING_KEYS if key in stage})
+    return summary, timing
 
 
 def run_series(task: SeriesTask) -> dict[str, Any]:
@@ -196,6 +202,7 @@ def run_series(task: SeriesTask) -> dict[str, Any]:
             outcome = execute_action(
                 device, planner, kinematics, candidate, action, seed=task.seed + trial
             )
+            stages = [_summarize_stage(stage) for stage in outcome.stages]
             trials.append(
                 {
                     "trial": trial,
@@ -209,9 +216,13 @@ def run_series(task: SeriesTask) -> dict[str, Any]:
                     "after": dict(outcome.channels_after),
                     "seen_true": dict(outcome.channels_seen_true),
                     "disallowed_contacts": list(outcome.disallowed_contacts),
-                    "stages": [_summarize_stage(stage) for stage in outcome.stages],
-                    "wall_s": outcome.wall_time_s,
+                    "stages": [evidence for evidence, _ in stages],
                     "sim_s": outcome.sim_time_s,
+                    "timing": {
+                        "trial": trial,
+                        "wall_s": outcome.wall_time_s,
+                        "stages": [timing for _, timing in stages],
+                    },
                 }
             )
         error = None
@@ -241,7 +252,7 @@ def _candidate(lab: Any, element_id: str) -> InterfaceCandidate:
 
 
 def _consistent(kind: str, trial: Mapping[str, Any], channel: str) -> bool:
-    if not trial.get("success"):
+    if not trial.get("success") or trial.get("disallowed_contacts"):
         return False
     before = bool(trial["before"].get(channel, False))
     after = bool(trial["after"].get(channel, False))
@@ -311,11 +322,16 @@ def _trial_evidence(trial: Mapping[str, Any], element_id: str) -> dict[str, Any]
         "disallowed_contacts": list(trial["disallowed_contacts"]),
         "candidate_position": list(trial["candidate_position"]),
         "stages": list(trial["stages"]),
-        "wall_s": trial["wall_s"],
         "sim_s": trial["sim_s"],
     }
+    if "error" in trial:
+        evidence["error"] = trial["error"]
     if not trial["success"]:
         evidence["inconsistent_because"] = f"primitive failed: {trial['message']}"
+    elif trial["disallowed_contacts"]:
+        evidence["inconsistent_because"] = (
+            f"disallowed contact during the trial: {list(trial['disallowed_contacts'])}"
+        )
     return evidence
 
 
@@ -329,6 +345,29 @@ def series_seeds(seed: int, count: int) -> list[int]:
 
     children = np.random.SeedSequence(int(seed)).spawn(count)
     return [int(child.generate_state(1)[0] % (2**31 - 1)) for child in children]
+
+
+@dataclass(frozen=True)
+class DiscoveryReport:
+    """Wall-clock facts about one discovery run (kept out of the model, whose
+    hash must not depend on timing).
+
+    ``series`` has one entry per (candidate, action family) series:
+    ``element_id``, ``family``, ``seed``, ``wall_s``, ``error`` and
+    ``trials`` (each ``{"trial", "wall_s", "stages": [per-stage wall
+    timings]}``).
+    """
+
+    wall_time_s: float
+    workers: int
+    series: tuple[Mapping[str, Any], ...]
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "wall_time_s": self.wall_time_s,
+            "workers": self.workers,
+            "series": [dict(item) for item in self.series],
+        }
 
 
 def discover(
@@ -345,9 +384,32 @@ def discover(
     with the same candidate / observation / device interface). With
     ``workers > 1`` it must pickle (a top-level function, a class or a
     ``functools.partial`` of one), since series run in spawn worker
-    processes; ``workers=1`` runs every series in this process.
+    processes; ``workers=1`` runs every series in this process. The model
+    holds no wall-clock data, so the same lab and seed give the same model
+    content (and, with equal ``created_at``, the same ``sha256``);
+    :func:`discover_with_report` also returns the timings.
     """
 
+    return discover_with_report(
+        lab_factory,
+        seed=seed,
+        presses=presses,
+        slides_per_direction=slides_per_direction,
+        workers=workers,
+    )[0]
+
+
+def discover_with_report(
+    lab_factory: LabFactory,
+    *,
+    seed: int = 0,
+    presses: int = 3,
+    slides_per_direction: int = 2,
+    workers: int = 4,
+) -> tuple[FunctionalModel, DiscoveryReport]:
+    """:func:`discover`, plus a :class:`DiscoveryReport` of wall-clock timings."""
+
+    started = time.perf_counter()
     if presses < 1 or slides_per_direction < 1:
         raise ValueError("presses and slides_per_direction must be at least 1")
     if workers < 1:
@@ -416,13 +478,29 @@ def discover(
                     evidence=tuple(_trial_evidence(t, candidate.element_id) for t in group),
                 )
             )
-    return FunctionalModel(
+    model = FunctionalModel(
         model_id=f"functional_{workcell_id}_seed{seed}",
         workcell_id=workcell_id,
         observable_channels=channels,
         elements=tuple(elements),
         proof_class=PROOF_CLASS_SIMULATION,
     )
+    report = DiscoveryReport(
+        wall_time_s=time.perf_counter() - started,
+        workers=pool_size,
+        series=tuple(
+            {
+                "element_id": result["element_id"],
+                "family": result["family"],
+                "seed": result["seed"],
+                "wall_s": result["wall_s"],
+                "error": result["error"],
+                "trials": [trial["timing"] for trial in result["trials"]],
+            }
+            for result in results
+        ),
+    )
+    return model, report
 
 
 def _failed_trial(trial: int, family: str, error: str) -> dict[str, Any]:
@@ -438,8 +516,8 @@ def _failed_trial(trial: int, family: str, error: str) -> dict[str, Any]:
         "seen_true": {},
         "disallowed_contacts": [],
         "stages": [],
-        "wall_s": 0.0,
         "sim_s": 0.0,
+        "timing": {"trial": trial, "wall_s": 0.0, "stages": []},
         "error": error,
     }
 
@@ -450,9 +528,11 @@ __all__ = [
     "NOMINAL_PRESS_TRAVEL_M",
     "PRESS_DEPTH_FRACTION",
     "SLIDE_TRAVEL_M",
+    "DiscoveryReport",
     "SeriesTask",
     "classify_channel",
     "discover",
+    "discover_with_report",
     "effects_for",
     "press_action",
     "press_depth_m",

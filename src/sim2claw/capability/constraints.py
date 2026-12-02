@@ -96,7 +96,13 @@ class Constraint:
         object.__setattr__(self, "target", _vec3(self.target, "target"))
         object.__setattr__(self, "axis", _vec3(self.axis, "axis"))
         if self.kind in ("tool_axis_along", "keep_height"):
-            object.__setattr__(self, "axis", tuple(float(v) for v in _unit(self.axis, "axis")))
+            norm = float(np.linalg.norm(np.asarray(self.axis)))
+            # An axis that is already unit (to rounding) is kept bit-for-bit,
+            # so to_json / from_json round trips are exact.
+            if abs(norm - 1.0) >= 1e-12:
+                object.__setattr__(
+                    self, "axis", tuple(float(v) for v in _unit(self.axis, "axis"))
+                )
         if not (math.isfinite(self.weight) and self.weight > 0):
             raise ValueError("weight must be finite and positive")
         if not (math.isfinite(self.tolerance) and self.tolerance > 0):

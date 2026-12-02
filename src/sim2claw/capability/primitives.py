@@ -119,9 +119,10 @@ class PrimitiveOutcome:
     ``stages`` has one JSON-ready dict per stage attempted (``name``,
     ``motion``, ``planned``, ``executed``, ``status``, ``tool_error_m``,
     ``seen_true`` and timing / plan diagnostics). ``success`` is false when
-    a stage could not be solved or planned, or execution hit a disallowed
-    contact, was rejected, aborted in free motion, or was obstructed where no
-    contact was expected.
+    a stage could not be solved or planned, execution was rejected, aborted
+    in free motion or obstructed where no contact was expected, or a
+    disallowed contact was reported at any point (``disallowed_contacts``
+    is then non-empty).
     """
 
     success: bool
@@ -267,6 +268,8 @@ class _ActionRun:
         self.q_cmd = self.measured_q()
         self.correction = np.zeros(3)
         self.contacts: list[str] = []
+        self.collided = False  # any COLLISION result, wherever it happened
+        self.moved = False  # any trajectory reached the device
         self.channels = tuple(observable_channels(device.observe()))
         self.self_checker = _self_checker(kinematics)
 
@@ -309,6 +312,10 @@ class _ActionRun:
         )
         record["execute_wall_s"] += time.perf_counter() - started
         self.absorb_trace(seen)
+        if result.status is not ExecutionStatus.REJECTED:
+            self.moved = True
+        if result.status is ExecutionStatus.COLLISION:
+            self.collided = True
         if result.ok:
             self.q_cmd = np.asarray(trajectory.points[-1].positions, dtype=float)
         else:  # the device holds the measured pose after a stop
@@ -324,18 +331,30 @@ class _ActionRun:
         result = self.device.hold(seconds)
         self.absorb_trace(seen, start=start)
         self.contacts.extend(result.disallowed_contacts)
+        if result.status is ExecutionStatus.COLLISION:
+            self.collided = True
         if not result.ok:
             self.q_cmd = self.measured_q()
         return result
 
-    def relax(self, record: dict, seen: dict[str, bool]) -> None:
-        """Command the measured pose so a blocked push stops pushing."""
+    def relax(self, record: dict, seen: dict[str, bool]) -> str:
+        """Command the measured pose so a blocked push stops pushing.
+
+        Returns ``"succeeded"`` or the failure status (``"collision"`` when
+        the release hit a disallowed contact); a failure is written to
+        ``record``.
+        """
 
         here = self.measured_q()
         trajectory = JointTrajectory(
             self.kin.joint_names, (TrajectoryPoint(tuple(here), RELAX_DURATION_S),)
         )
-        self.execute(trajectory, record, seen, limit=FREE_TRACKING_LIMIT_RAD)
+        result = self.execute(trajectory, record, seen, limit=FREE_TRACKING_LIMIT_RAD)
+        if result.ok:
+            return "succeeded"
+        status = self.status(result, record, expects_contact=False, entering=False)
+        record["message"] = f"release failed: {result.message}"
+        return status
 
     def absorb_trace(self, seen: dict[str, bool], start: int = 0) -> None:
         for entry in list(getattr(self.device, "last_trace", []))[start:]:
@@ -435,7 +454,10 @@ class _ActionRun:
         if release_first:
             # Leaving a contact: stop pushing first so friction does not hold
             # the tool against the element.
-            self.relax(record, seen)
+            released = self.relax(record, seen)
+            if released != "succeeded":
+                record["status"] = released
+                return self.finish(record, started, sim_start), seen
 
         solve_started = time.perf_counter()
         solve = solve_stage(
@@ -557,7 +579,9 @@ class _ActionRun:
             )
             part["shortfall_m"] = float(np.linalg.norm(self.measured_tool() - b))
             if status == "blocked":
-                self.relax(record, seen)
+                released = self.relax(record, seen)
+                if released != "succeeded":
+                    status = released
             part["status"] = status
             if status != "succeeded":
                 return status
@@ -626,7 +650,9 @@ class _ActionRun:
                 )
                 record["status"] = status
                 if status == "blocked":
-                    self.relax(record, seen)
+                    released = self.relax(record, seen)
+                    if released != "succeeded":
+                        record["status"] = released
                 break
             new_size = float(np.linalg.norm(self.measured_tool() - target))
             errors.append(new_size)
@@ -637,7 +663,9 @@ class _ActionRun:
                         f"correction made no progress ({size * 1000:.2f} -> "
                         f"{new_size * 1000:.2f} mm): the element stopped the tool"
                     )
-                self.relax(record, seen)
+                released = self.relax(record, seen)
+                if released != "succeeded":
+                    record["status"] = released
                 break
             self.correction = correction
             size = new_size
@@ -782,10 +810,12 @@ def execute_action(
     Channels are observed before the first stage, during the ``contact`` /
     ``push`` stages (every physics step of the device trace, including the
     ``action.hold_s`` hold at the end of those stages) and after a final
-    ``settle_s`` hold. If a stage fails after the arm has moved, the tool is
-    lifted straight out to ``clearance_m`` above the surface (a ``recover``
-    stage) before the final observation. ``seed`` seeds the stage solves' IK
-    restarts.
+    ``settle_s`` hold. If a stage fails after the arm has moved (in any
+    stage), the tool is lifted straight out to ``clearance_m`` above the
+    surface (a ``recover`` stage) before the final observation. ``success``
+    is false whenever any disallowed contact or collision was reported
+    anywhere in the action (stage motions, holds, releases, the recovery or
+    the final settle). ``seed`` seeds the stage solves' IK restarts.
     """
 
     started = time.perf_counter()
@@ -839,13 +869,17 @@ def execute_action(
         records.append(record)
         if record["status"] not in OK_STATUSES:
             failure = f"{stage.name} {record['status']}: {record['message']}".strip()
-            if record["executed"]:
+            if run.moved:  # any earlier motion may have left the tool near the element
                 records.append(run.recover(clearance_m))
             break
         previous = (stage, record)
-    run.hold(settle_s, {})
+    settled = run.hold(settle_s, {})
+    if not settled.ok and not failure:
+        failure = f"settle {settled.status.value}: {settled.message}".strip()
     after = observable_channels(device.observe())
     contacts = tuple(dict.fromkeys(run.contacts))
+    if not failure and (contacts or run.collided):
+        failure = f"disallowed contact during the action: {list(contacts)}"
     blocked = [r["name"] for r in records if r["status"] == "blocked"]
     if failure:
         message = failure

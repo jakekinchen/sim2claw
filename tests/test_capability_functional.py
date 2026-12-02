@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import math
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -24,6 +25,7 @@ from sim2claw.capability.functional import (
     ALL_CHANNELS,
     classify_channel,
     discover,
+    discover_with_report,
     effects_for,
     press_action,
     press_depth_m,
@@ -39,7 +41,14 @@ from sim2claw.capability.spec import (
     InterfaceCandidate,
     PROOF_CLASS_SIMULATION,
 )
-from sim2claw.capability.types import JointTrajectory, TrajectoryPoint
+from sim2claw.capability.constraints import SolveResult
+from sim2claw.capability.primitives import RELAX_DURATION_S
+from sim2claw.capability.types import (
+    ExecutionResult,
+    ExecutionStatus,
+    JointTrajectory,
+    TrajectoryPoint,
+)
 
 DOWN = np.array([0.0, 0.0, -1.0])
 
@@ -96,6 +105,35 @@ def test_constraint_and_stage_json_round_trip():
         ConstraintStage("bad", "teleport", ())
     with pytest.raises(ValueError):
         stages_for(candidate, ActionPrimitive("twist", (0, 0, 1)))
+
+
+def test_constraint_json_round_trip_is_exact_for_random_axes():
+    rng = np.random.default_rng(20261202)
+    for _ in range(2000):
+        kind = str(rng.choice(["tool_at", "tool_axis_along", "keep_height"]))
+        axis = rng.normal(size=3)
+        constraint = Constraint(
+            kind,
+            target=tuple(rng.uniform(-1.0, 1.0, size=3)),
+            axis=tuple(axis / np.linalg.norm(axis)),
+            weight=float(rng.uniform(0.1, 5.0)),
+            tolerance=float(rng.uniform(1e-4, 0.2)),
+        )
+        again = Constraint.from_json(json.loads(json.dumps(constraint.to_json())))
+        assert again == constraint
+        assert Constraint.from_json(again.to_json()) == again
+    for _ in range(100):
+        normal = rng.normal(size=3)
+        candidate = InterfaceCandidate(
+            "e", tuple(rng.uniform(-1, 1, size=3)), tuple(normal), float(rng.uniform(0.002, 0.02))
+        )
+        for action in (
+            ActionPrimitive("press", tuple(-normal), depth_m=0.003),
+            ActionPrimitive("slide", tuple(rng.normal(size=3)), depth_m=0.003, travel_m=0.012),
+        ):
+            for stage in stages_for(candidate, action):
+                payload = json.loads(json.dumps(stage.to_json()))
+                assert ConstraintStage.from_json(payload) == stage
 
 
 def test_stages_for_press_and_slide_geometry():
@@ -270,6 +308,113 @@ def test_unreachable_candidate_fails_without_moving(rig):
     assert rig.device.joint_state().positions()[:5] == pytest.approx(before[:5], abs=1e-3)
 
 
+def _outcome_trial(outcome: PrimitiveOutcome) -> dict:
+    """The trial record discovery builds from an outcome (the fields it classifies)."""
+
+    return {
+        "success": outcome.success,
+        "before": outcome.channels_before,
+        "after": outcome.channels_after,
+        "seen_true": outcome.channels_seen_true,
+        "disallowed_contacts": list(outcome.disallowed_contacts),
+    }
+
+
+INJECTED = "left_gripper/injected|tabletop"
+
+
+class _CollidingDevice(SimArmDevice):
+    """Reports a disallowed contact on chosen calls: the release (a one-point
+    move to the measured pose over RELAX_DURATION_S) or a hold of a given
+    length."""
+
+    def __init__(self, lab, *, on_release=False, on_hold_s=None):
+        super().__init__(lab)
+        self.on_release = on_release
+        self.on_hold_s = on_hold_s
+
+    def _collide(self, result):
+        return ExecutionResult(
+            ExecutionStatus.COLLISION,
+            result.final_state,
+            message="injected collision",
+            disallowed_contacts=(INJECTED,),
+        )
+
+    def execute(self, trajectory, **kwargs):
+        result = super().execute(trajectory, **kwargs)
+        release = (
+            len(trajectory.points) == 1
+            and trajectory.points[0].time_from_start_s == RELAX_DURATION_S
+        )
+        if self.on_release and release:
+            self.on_release = False
+            return self._collide(result)
+        return result
+
+    def hold(self, seconds):
+        result = super().hold(seconds)
+        if self.on_hold_s is not None and seconds == pytest.approx(self.on_hold_s):
+            self.on_hold_s = None
+            return self._collide(result)
+        return result
+
+
+def test_a_collision_while_releasing_fails_the_action(rig):
+    rig.device = _CollidingDevice(rig.lab, on_release=True)
+    switch = rig.candidate("element_4")
+    outcome = rig.act(switch, press_action(switch))  # rigid top: blocked, then released
+    assert not outcome.success
+    assert INJECTED in outcome.disallowed_contacts
+    contact = outcome.stages[1]
+    assert contact["name"] == "contact" and contact["status"] == "collision", contact
+    assert outcome.stages[-1]["name"] == "recover"
+    trial = _outcome_trial(outcome)
+    assert all(classify_channel([trial], lamp)[1] == 0.0 for lamp in LAMPS)
+    (effect,) = effects_for([trial], LAMPS)
+    assert (effect.kind, effect.confidence) == ("none", 0.0)
+
+
+def test_a_collision_during_the_final_settle_fails_the_action(rig):
+    rig.device = _CollidingDevice(rig.lab, on_hold_s=0.4)
+    candidate = rig.candidate("element_1")
+    outcome = rig.act(candidate, press_action(candidate), settle_s=0.4)
+    # Every stage went fine and lamp_a behaved momentarily ...
+    assert [s["status"] for s in outcome.stages] == ["succeeded"] * 3
+    assert outcome.channels_seen_true["lamp_a"] and not outcome.channels_after["lamp_a"]
+    # ... but the settle hold reported a disallowed contact.
+    assert not outcome.success and outcome.message.startswith("settle collision")
+    assert outcome.disallowed_contacts == (INJECTED,)
+    trial = _outcome_trial(outcome)
+    assert classify_channel([trial], "lamp_a") == ("none", 0.0)
+    # Discovery's evidence rejects such a trial even if success were misreported.
+    trial["success"] = True
+    assert classify_channel([trial], "lamp_a") == ("none", 0.0)
+
+
+def test_a_stage_failing_before_it_moves_still_recovers(rig, monkeypatch):
+    original = primitives_module.solve_stage
+
+    def failing_retract(stage, kinematics, q_seed, *, seed=0):
+        if stage.name == "retract":
+            return SolveResult(False, np.asarray(q_seed, dtype=float), 1e9, {})
+        return original(stage, kinematics, q_seed, seed=seed)
+
+    monkeypatch.setattr(primitives_module, "solve_stage", failing_retract)
+    candidate = rig.candidate("element_1")
+    outcome = rig.act(candidate, press_action(candidate), clearance_m=0.03)
+    assert not outcome.success
+    retract = outcome.stages[2]
+    assert retract["status"] == "solve_failed" and not retract["executed"]
+    recover = outcome.stages[3]
+    assert recover["name"] == "recover" and recover["status"] == "succeeded", recover
+    height = (rig.lab.tool_position() - np.asarray(candidate.position)) @ np.asarray(
+        candidate.normal
+    )
+    assert height > 0.025  # lifted clear instead of being left on the button
+    assert not outcome.channels_after["lamp_a"]
+
+
 # -------------------------------------------------------------- classification
 def _trial(before, after, seen, success=True):
     return {
@@ -351,13 +496,33 @@ def test_discover_needs_a_picklable_factory_for_workers():
         discover(lambda: CapabilityLab(), workers=2)
 
 
-def test_discover_recovers_the_hidden_wiring():
-    from sim2claw.capability import lab as lab_module
-
+@pytest.fixture(scope="module")
+def discovered():
     started = time.perf_counter()
-    model = discover(CapabilityLab, seed=0, workers=8)
+    model, report = discover_with_report(CapabilityLab, seed=0, workers=8)
     wall = time.perf_counter() - started
     print(f"\ndiscovery wall time {wall:.1f} s with 8 workers")
+    return model, report, wall
+
+
+def test_discovered_model_is_reproducible_and_holds_no_wall_clock_data(discovered):
+    model, report, _ = discovered
+    assert report.workers == 8 and report.wall_time_s > 0
+    assert len(report.series) == 8
+    assert all(trial["wall_s"] > 0 for series in report.series for trial in series["trials"])
+    json.dumps(report.to_json())
+    text = json.dumps(model.to_json())
+    assert "wall_s" not in text
+
+    again = discover(CapabilityLab, seed=0, workers=4)  # other pool size, same seed
+    fixed = "2026-12-02T00:00:00Z"
+    assert replace(again, created_at=fixed).sha256 == replace(model, created_at=fixed).sha256
+
+
+def test_discover_recovers_the_hidden_wiring(discovered):
+    from sim2claw.capability import lab as lab_module
+
+    model, _, wall = discovered
 
     assert model.proof_class == PROOF_CLASS_SIMULATION
     assert model.observable_channels == LAMPS
