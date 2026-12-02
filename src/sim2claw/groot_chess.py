@@ -443,11 +443,16 @@ def collect_groot_expert_episode(
     episode_index: int,
     render_frames: bool = True,
     control_mode: str = "physics_ramp",
+    observe_ramp_step: Callable[
+        [ChessRookLiftEnv, str, int, np.ndarray | None], None
+    ] | None = None,
 ) -> GrootExpertEpisode:
     if split not in {"training", "held_out"}:
         raise ValueError("split must be training or held_out")
     if control_mode not in {"physics_ramp", "sample_hold"}:
         raise ValueError("control mode must be physics_ramp or sample_hold")
+    if observe_ramp_step is not None and control_mode != "physics_ramp":
+        raise ValueError("ramp observation requires physics_ramp execution")
     zoh_contract = (
         load_groot_zoh_dataset_contract() if control_mode == "sample_hold" else None
     )
@@ -574,6 +579,8 @@ def collect_groot_expert_episode(
         for phase_step in range(count):
             blend = min(1.0, float(phase_step + 1) / float(ramp))
             action = start + blend * (goal - start)
+            if observe_ramp_step is not None:
+                observe_ramp_step(env, name, physics_step, action)
             if physics_step % sample_stride == 0:
                 record(action, name)
             env.step(action)
@@ -654,6 +661,8 @@ def collect_groot_expert_episode(
         if renderer is not None:
             renderer.close()
 
+    if observe_ramp_step is not None:
+        observe_ramp_step(env, "terminal", physics_step, None)
     verdict = evaluate_episode(
         env,
         contract,
