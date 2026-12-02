@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import time
 from dataclasses import replace
 
@@ -19,6 +20,7 @@ from sim2claw.capability.backends import (
     LearnedPolicyBackend,
     RLBackend,
     RunResult,
+    backend_for_program,
     default_ladder,
     resolve_goal,
     synthesize_agent_source,
@@ -28,13 +30,18 @@ from sim2claw.capability.compiler import CapabilityCompiler, make_executor
 from sim2claw.capability.evaluator import (
     DEFAULT_PERTURBATIONS,
     CertificationRefused,
+    HELDOUT_SEED_FLOOR,
     certify,
+    evaluation_key,
     evaluator_code_identity,
     freeze_evaluator,
     goal_satisfied,
     read_ledger,
+    run_isolated,
     run_trial,
     run_trials,
+    trial_worker,
+    trial_workers_for,
 )
 from sim2claw.capability.functional import ALL_CHANNELS, press_action, slide_action
 from sim2claw.capability.gateway import CapabilityGatewayService, GatewayPolicy
@@ -250,6 +257,19 @@ REJECTED_SOURCES = {
     "def run(api):\n    return {}['__builtins__']\n": "containing '__'",
     "class Thing:\n    pass\n\ndef run(api):\n    return Thing\n": "ClassDef",
     "def main(api):\n    return 1\n": "must define run",
+    # Review probes: match patterns read dunders by keyword, str.format reads
+    # attributes by field name, exception bindings and keywords are names too.
+    "def run(api):\n    try:\n        api.wait(9)\n    except ValueError as e:\n        match e:\n"
+    "            case ValueError(args=a):\n                return a\n": "may not use Match",
+    "def run(api):\n    return ('{0.' + '_session}').format(api)\n": "may not access .format",
+    "def run(api):\n    return '{x}'.format_map({'x': 1})\n": "may not access .format_map",
+    "def run(api):\n    try:\n        api.wait(9)\n    except ValueError as _e:\n        return 1\n": "may not bind '_e'",
+    "def run(api):\n    try:\n        api.wait(9)\n    except:\n        return 1\n": "bare except",
+    "def run(api):\n    return dict(_hidden=1)\n": "may not pass '_hidden'",
+    "def run(api):\n    with api:\n        pass\n": "may not use With",
+    "def run(api):\n    yield api\n": "may not use Yield",
+    "type Alias = int\n\ndef run(api):\n    return 1\n": "may not use TypeAlias",
+    "def run(api):\n    global x\n    return 1\n": "may not use Global",
 }
 
 
@@ -307,6 +327,9 @@ def test_agent_program_failures_are_recorded_not_raised():
         ("def run(api):\n    api.wait(6)\n", "0 to 5 seconds"),
         ("def run(api):\n    api.actuate('element_9', 'press')\n    raise RuntimeError('missing')\n", "missing"),
         ("def run(api):\n    for i in range(3):\n        api.wait(4.5)\n", "budget"),
+        # The budget cannot be caught and swallowed by the program.
+        ("def run(api):\n    try:\n        for i in range(3):\n            api.wait(4.5)\n"
+         "    except (RuntimeError, ValueError):\n        return 'swallowed'\n", "budget"),
     ):
         result = _agent_run(source)
         assert not result.success and expected in result.message, (source, result.message)
@@ -343,7 +366,7 @@ def test_freeze_evaluator_defaults():
     assert manifest.spec_sha256 == spec.sha256 and manifest.success_predicate == dict(spec.goal)
     assert manifest.evaluator_id == "panel_lamp_b_turn_on_eval_v1"
     names = set(manifest.code_identity)
-    for module in ("lab", "sim_device", "primitives", "constraints", "evaluator", "backends"):
+    for module in ("spec", "lab", "sim_device", "primitives", "constraints", "evaluator", "backends", "compiler"):
         assert f"sim2claw.capability.{module}" in names
     assert "sim2claw.capability.planning.mujoco_planner" in names
     assert manifest.code_identity == evaluator_code_identity()
@@ -351,6 +374,10 @@ def test_freeze_evaluator_defaults():
         freeze_evaluator(spec, perturbations={"gravity": 1.0})
     with pytest.raises(ValueError, match="cannot evaluate"):
         freeze_evaluator(replace(spec, goal={"kind": "observable_hold", "channel": "lamp_b"}))
+    later = freeze_evaluator(spec, heldout_block=2)
+    assert later.heldout_seeds == tuple(range(31000, 31020)) and later.development_seeds == manifest.development_seeds
+    with pytest.raises(ValueError, match="development seeds"):
+        freeze_evaluator(spec, base_seed=9999, development=5)
 
 
 def _run_result(after: dict, seen: dict | None = None) -> RunResult:
@@ -381,6 +408,8 @@ def test_heldout_seeds_are_reserved_for_certify(tmp_path):
         run_trials(manifest, program, [manifest.development_seeds[0], manifest.heldout_seeds[0]], workers=1)
     with pytest.raises(ValueError, match="held-out"):
         run_trial(manifest, program, manifest.heldout_seeds[-1])
+    with pytest.raises(ValueError, match="held-out"):  # the whole held-out seed space
+        run_trials(manifest, program, [HELDOUT_SEED_FLOOR + 123], workers=1)
     # Refusals happen before any trial and leave the ledger untouched.
     ledger = tmp_path / "ledger.jsonl"
     stale = replace(manifest, code_identity={**manifest.code_identity, "sim2claw.capability.lab": "0" * 64})
@@ -428,9 +457,10 @@ def compiled(tmp_path_factory):
     print(f"\ncompiled 2 capabilities in {wall:.1f} s")
     for capability_id, (_, _, report) in reports.items():
         cert = report.certificate
-        dev = report.attempts[0]["development"]
+        rung = next(a for a in report.attempts if "publication" in a)
+        dev = rung["development"]
         print(
-            f"  {capability_id}: {report.status} via {report.attempts[-1]['backend']}, dev "
+            f"  {capability_id}: {report.status} via {rung['backend']}, dev "
             f"{dev['successes']}/{dev['trials']}, held-out {cert.successes}/{len(cert.trials)}, "
             f"Wilson LB {cert.success_lower_bound:.3f}, compile wall {report.wall_time_s:.1f} s"
         )
@@ -443,8 +473,14 @@ def test_compile_publishes_certified_versions(compiled):
         assert report.published, report.to_json()["attempts"]
         assert report.status == "published" and report.proof_class == PROOF_CLASS_SIMULATION
         assert report.evaluator == evaluator
-        # Classical MuJoCo certified, so the ladder stopped at its first rung.
-        assert [a["backend"] for a in report.attempts] == ["classical[mujoco]"]
+        # Classical MuJoCo certified, so the ladder stopped at its first rung;
+        # every rung is still listed with its availability and outcome.
+        by_name = {a["backend"]: a for a in report.attempts}
+        assert list(by_name) == ["classical[mujoco]", "classical[moveit]", "agent_program", "learned_policy", "rl_policy"]
+        assert by_name["agent_program"]["outcome"] == "not tried: the ladder stopped at classical[mujoco] (published)"
+        assert by_name["agent_program"]["build"]["built"] and "development" not in by_name["agent_program"]
+        assert by_name["rl_policy"]["outcome"].startswith("unavailable")
+        assert report.heldout_block["supplied"] is True
         attempt = report.attempts[0]
         assert attempt["available"] and attempt["build"]["built"]
         assert attempt["development"]["seeds"] == list(evaluator.development_seeds)
@@ -464,6 +500,10 @@ def test_compile_publishes_certified_versions(compiled):
 
         written = json.loads(open(report.report_path).read())
         assert written["status"] == "published" and written["certificate"]["successes"] == 6
+        # Held-out outcomes appear as counts and categories only, never per seed.
+        assert set(written["certificate"]) >= {"successes", "trials", "failure_categories", "passed"}
+        assert "seeds" not in written["certificate"] and "failures" not in written["certificate"]
+        assert "seeds" not in written["attempts"][0]["certificate"]
         assert written["publication"]["tool_name"] == report.publication.tool_name
         assert written["attempts"][0]["build"]["program"]["body"]["planner"] == "mujoco_rrtconnect_v1"
     # lamp_b's initial state is randomized, so its toggle step is conditional and
@@ -476,8 +516,10 @@ def test_certification_ledger_refuses_a_repeat(compiled):
     compiler = compiled["compiler"]
     ledger = compiler.ledger_path
     rows = read_ledger(ledger)
-    assert len(rows) == 2
-    assert {"evaluator_sha256", "program_sha256", "successes", "trials", "issued_at"} <= set(rows[0])
+    assert [row["kind"] for row in rows] == ["intent", "result", "intent", "result"]
+    results = [row for row in rows if row["kind"] == "result"]
+    assert {"evaluator_sha256", "program_sha256", "successes", "trials", "issued_at"} <= set(results[0])
+    assert rows[0]["evaluation_key"] == rows[1]["evaluation_key"] and rows[0]["heldout_seeds"] == list(range(11000, 11006))
     spec, evaluator, report = compiled["reports"]["panel.lamp_b.turn_on"]
     with pytest.raises(CertificationRefused, match="already certified"):
         certify(evaluator, report.program, ledger_path=ledger, workers=1)
@@ -485,9 +527,9 @@ def test_certification_ledger_refuses_a_repeat(compiled):
     # refuses it and the ladder stops instead of shopping for another backend.
     again = compiler.compile(spec, compiled["model"], evaluator=evaluator)
     assert again.status == "refused" and not again.published
-    assert [a["backend"] for a in again.attempts] == ["classical[mujoco]"]
     assert again.attempts[0]["outcome"].startswith("certification refused")
-    assert len(read_ledger(ledger)) == 2
+    assert again.attempts[2]["outcome"].startswith("not tried: the ladder stopped at classical[mujoco] (refused)")
+    assert len(read_ledger(ledger)) == 4
     assert compiled["registry"].versions("panel.lamp_b.turn_on") == ["1.0.0"]
 
 
@@ -551,7 +593,8 @@ def test_ladder_escalates_past_a_rung_that_fails_development(tmp_path):
     assert agent["certificate"]["successes"] == 6 and agent["certificate"]["passed"]
     assert report.publication.version == "1.0.0" and report.certificate.backend_id == "agent_program"
     assert registry.resolve(spec.capability_id).program.body["source"] == HAND_WRITTEN
-    assert [row["backend_id"] for row in read_ledger(compiler.ledger_path)] == ["agent_program"]
+    rows = read_ledger(compiler.ledger_path)
+    assert [(row["kind"], row["backend_id"]) for row in rows] == [("intent", "agent_program"), ("result", "agent_program")]
 
 
 # ------------------------------------------------------------------ executor and gateway
@@ -573,9 +616,11 @@ def test_make_executor_runs_a_published_program(compiled):
     assert success and after["lamp_b"] is True, message
     with pytest.raises(ValueError, match="held-out"):
         executor(entry.program, entry.spec, seed=evaluator.heldout_seeds[0], arguments={})
-    # Without a registry the executor still runs (default perturbations for seeds).
+    # Without a registry or ledger the executor runs nominal only.
     success, message, *_ = make_executor()(entry.program, entry.spec, seed=None, arguments={})
     assert success, message
+    with pytest.raises(ValueError, match="needs a registry or certification ledger"):
+        make_executor()(entry.program, entry.spec, seed=evaluator.development_seeds[0], arguments={})
 
 
 def test_executor_judges_a_pulse_goal_from_what_was_seen():
@@ -632,3 +677,259 @@ def test_gateway_serves_compiled_capabilities_over_mcp_stdio(compiled, tmp_path)
         assert receipt["program_sha256"] == registry.resolve(content["capability_id"]).program.sha256
     refused = replies[4]["result"]
     assert refused["isError"] is True and "physical gateway" in refused["structuredContent"]["message"]
+
+
+# ------------------------------------------------------------------ fix round 1: re-rolls
+
+
+def test_the_ledger_keys_on_evaluation_content_not_the_manifest(compiled, monkeypatch):
+    """Renaming the evaluator, freezing it again, or freezing it after a code
+    edit gives a new manifest hash but the same evaluation: all refused."""
+
+    from sim2claw.capability import evaluator as evaluator_module
+
+    spec, evaluator, report = compiled["reports"]["panel.lamp_b.turn_on"]
+    ledger = compiled["compiler"].ledger_path
+    before = read_ledger(ledger)
+    renamed = replace(evaluator, evaluator_id="totally_new_eval")
+    refrozen = replace(freeze_evaluator(spec, **SMALL), frozen_at="2030-01-01T00:00:00Z")
+
+    def refused(manifest):
+        assert manifest.sha256 != evaluator.sha256
+        assert evaluation_key(manifest, report.program) == evaluation_key(evaluator, report.program)
+        with pytest.raises(CertificationRefused, match="already certified on these held-out seeds"):
+            certify(manifest, report.program, ledger_path=ledger, workers=1)
+
+    refused(renamed)
+    refused(refrozen)
+    # Simulate an edit to evaluation code, then a fresh freeze that matches it.
+    edited = {**evaluator_module.evaluator_code_identity(), "sim2claw.capability.lab": "e" * 64}
+    monkeypatch.setattr(evaluator_module, "evaluator_code_identity", lambda: dict(edited))
+    after_code_edit = freeze_evaluator(spec, **SMALL)
+    assert after_code_edit.code_identity != evaluator.code_identity
+    refused(after_code_edit)
+    assert read_ledger(ledger) == before
+    # A different predicate on the same seeds is a different evaluation.
+    flipped = replace(evaluator, success_predicate={"kind": "observable_equals", "channel": "lamp_b", "value": False})
+    assert evaluation_key(flipped, report.program) != evaluation_key(evaluator, report.program)
+
+
+def test_recompiling_does_not_reroll_and_a_new_program_gets_fresh_heldout_seeds(tmp_path):
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    registry = CapabilityRegistry(tmp_path / "registry")
+    reports = tmp_path / "reports"
+    classical = CapabilityCompiler(
+        registry, backends=[ClassicalBackend()], workers=4, reports_root=reports, evaluator_options=SMALL
+    )
+    first = classical.compile(spec, lab_model())
+    assert first.published and first.heldout_block["block"] == 0
+    assert first.evaluator.heldout_seeds == tuple(range(11000, 11006))
+
+    # compile() freezes a new evaluator (new frozen_at): same program, same seeds -> refused.
+    second = classical.compile(spec, lab_model())
+    assert second.status == "refused" and second.heldout_block["block"] == 0
+    assert second.evaluator.sha256 != first.evaluator.sha256
+    assert "already certified" in second.attempts[0]["outcome"]
+
+    # A different program (the agent template) gets the next block, recorded in the report.
+    agent = CapabilityCompiler(
+        registry, backends=[AgentProgramBackend()], workers=4, reports_root=reports, evaluator_options=SMALL
+    )
+    third = agent.compile(spec, lab_model())
+    assert third.published, third.to_json()["attempts"]
+    assert third.heldout_block["block"] == 1 and third.evaluator.heldout_seeds == tuple(range(21000, 21006))
+    assert third.heldout_block["skipped_blocks"] == [
+        {"block": 0, "first_seed": 11000, "consumed_by_programs": [first.program.sha256]}
+    ]
+    assert third.publication.version == "1.1.0"
+    rows = [r for r in read_ledger(classical.ledger_path) if r["kind"] == "result"]
+    assert [(r["backend_id"], r["heldout_seeds"][0]) for r in rows] == [("classical", 11000), ("agent_program", 21000)]
+
+
+def test_a_failed_certificate_reports_counts_and_categories_only(tmp_path):
+    """No development seeds: straight to certification. A no-op program
+    passes only where lamp_b happened to start on."""
+
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    evaluator = freeze_evaluator(spec, development=0, heldout=6, min_success_lower_bound=0.5)
+    compiler = CapabilityCompiler(
+        CapabilityRegistry(tmp_path / "registry"),
+        backends=[AgentProgramBackend("def run(api):\n    return 'did nothing'\n")],
+        workers=4,
+        reports_root=tmp_path / "reports",
+    )
+    report = compiler.compile(spec, lab_model(), evaluator=evaluator)
+    assert report.status == "failed" and report.certificate is None
+    summary = report.attempts[0]["certificate"]
+    assert not summary["passed"] and summary["trials"] == 6
+    assert summary["failure_categories"] == {"goal_not_satisfied": 6 - summary["successes"]}
+    assert summary["successes"] < 6
+    text = open(report.report_path).read()
+    assert "goal not satisfied" not in text and "reads False" not in text
+    assert report.attempts[0]["outcome"].startswith("certificate failed")
+
+
+def test_supplied_evaluator_must_judge_the_spec_goal(tmp_path):
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    evaluator = freeze_evaluator(spec, **SMALL)
+    wrong = replace(evaluator, success_predicate={"kind": "observable_pulse", "channel": "lamp_b"})
+    compiler = CapabilityCompiler(CapabilityRegistry(tmp_path / "r"), workers=1, reports_root=tmp_path / "reports")
+    with pytest.raises(ValueError, match="success predicate is not the spec's goal"):
+        compiler.compile(spec, lab_model(), evaluator=wrong)
+
+
+# ------------------------------------------------------------------ fix round 1: held-out guards
+
+
+def test_executor_refuses_heldout_and_unchecked_seeds(compiled):
+    registry = compiled["registry"]
+    entry = registry.resolve("panel.lamp_b.turn_on")
+    held = entry.evaluator.heldout_seeds
+    modified = replace(entry.program, body={**entry.program.body, "functional_model_id": "edited"})
+    with_registry = compiled["compiler"].make_executor()
+    ledger_only = make_executor(ledger_path=compiled["compiler"].ledger_path)
+    for executor in (with_registry, ledger_only):
+        for program in (entry.program, modified):  # published or not, the seeds are the capability's
+            with pytest.raises(ValueError, match="held-out"):
+                executor(program, entry.spec, seed=held[0], arguments={})
+    with pytest.raises(ValueError, match="held-out seed space"):
+        with_registry(entry.program, entry.spec, seed=HELDOUT_SEED_FLOOR + 5, arguments={})
+    with pytest.raises(ValueError, match="needs a registry or certification ledger"):
+        make_executor()(modified, entry.spec, seed=held[0], arguments={})
+
+
+def test_trial_worker_runs_heldout_seeds_only_for_certify(compiled):
+    _, evaluator, report = compiled["reports"]["panel.lamp_b.turn_on"]
+    manifest_json, program_json = evaluator.to_json(), report.program.to_json()
+    for payload in (
+        (manifest_json, program_json, evaluator.heldout_seeds[0]),
+        (manifest_json, program_json, evaluator.heldout_seeds[0], "forged-token"),
+        (manifest_json, program_json, HELDOUT_SEED_FLOOR + 77, None),
+    ):
+        with pytest.raises(PermissionError, match="only inside certify"):
+            trial_worker(payload)
+    assert trial_worker((manifest_json, program_json, evaluator.development_seeds[0])).success
+
+
+# ------------------------------------------------------------------ fix round 1: time limits and crashes
+
+LOOPING = "def run(api):\n    while True:\n        pass\n"
+
+
+def test_isolated_jobs_time_out_die_or_hit_the_memory_watchdog():
+    started = time.perf_counter()
+    timed = run_isolated(time.sleep, [30, 0], workers=2, timeout_s=1.5)
+    assert [o.status for o in timed] == ["timeout", "ok"]
+    died = run_isolated(os._exit, [3], workers=1, timeout_s=30)
+    assert died[0].status == "died"
+    hog = run_isolated(time.sleep, [30], workers=1, timeout_s=30, memory_limit_bytes=1)
+    assert hog[0].status == "memory" and "resident memory" in hog[0].message
+    assert time.perf_counter() - started < 45
+
+
+def test_a_looping_agent_program_times_out_in_trials_and_in_the_executor(tmp_path):
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    program = AgentProgramBackend(LOOPING).build(spec, lab_model())
+    manifest = freeze_evaluator(spec, **SMALL)
+    started = time.perf_counter()
+    trials = run_trials(manifest, program, manifest.development_seeds, workers=2, trial_timeout_s=2.0)
+    assert [t.measurements["failure_category"] for t in trials] == ["timeout", "timeout"]
+    assert all(not t.success and t.failure_reason.startswith("timeout") for t in trials)
+    success, message, before, after, duration = make_executor(timeout_s=2.0)(program, spec, seed=None, arguments={})
+    assert not success and "stopped (timeout)" in message and before == {} and after == {}
+    assert time.perf_counter() - started < 40
+
+
+def test_the_ledger_lock_wait_is_bounded(compiled, tmp_path):
+    import fcntl
+
+    _, evaluator, report = compiled["reports"]["panel.lamp_b.turn_on"]
+    ledger = tmp_path / "ledger.jsonl"
+    with open(tmp_path / "ledger.jsonl.lock", "a") as holder:
+        fcntl.flock(holder.fileno(), fcntl.LOCK_EX)
+        started = time.perf_counter()
+        with pytest.raises(CertificationRefused, match="stayed locked"):
+            certify(evaluator, report.program, ledger_path=ledger, workers=1, lock_timeout_s=0.3)
+        assert time.perf_counter() - started < 5
+    assert read_ledger(ledger) == []
+
+
+CRASH_SEED = 11_002
+
+
+def crash_on_one_seed(payload):
+    """Pool entry for the crash test: kill the worker on CRASH_SEED."""
+
+    if int(payload[2]) == CRASH_SEED:
+        os._exit(9)
+    return trial_worker(payload)
+
+
+def test_a_crashing_worker_fails_its_trial_and_the_report_is_still_written(tmp_path, monkeypatch):
+    from sim2claw.capability import evaluator as evaluator_module
+
+    monkeypatch.setattr(evaluator_module, "_trial_entry", crash_on_one_seed)
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    evaluator = freeze_evaluator(spec, **SMALL)
+    compiler = CapabilityCompiler(
+        CapabilityRegistry(tmp_path / "registry"), backends=[ClassicalBackend()], workers=1,
+        reports_root=tmp_path / "reports",
+    )
+    report = compiler.compile(spec, lab_model(), evaluator=evaluator)
+    assert report.status == "failed" and not report.published
+    summary = report.attempts[0]["certificate"]
+    assert summary["successes"] == 5 and summary["failure_categories"] == {"worker_died": 1}
+    assert report.attempts[0]["outcome"].startswith("certificate failed")
+    assert json.loads(open(report.report_path).read())["status"] == "failed"
+    rows = read_ledger(compiler.ledger_path)
+    assert [r["kind"] for r in rows] == ["intent", "result"] and rows[1]["failure_categories"] == {"worker_died": 1}
+    monkeypatch.undo()
+    with pytest.raises(CertificationRefused, match="already certified"):
+        certify(evaluator, ClassicalBackend().build(spec, lab_model()), ledger_path=compiler.ledger_path, workers=1)
+
+
+def test_an_aborted_certification_still_consumes_its_evaluation(tmp_path, monkeypatch):
+    from sim2claw.capability import compiler as compiler_module
+    from sim2claw.capability import evaluator as evaluator_module
+
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    evaluator = freeze_evaluator(spec, **SMALL)
+    program = ClassicalBackend().build(spec, lab_model())
+    ledger = tmp_path / "ledger.jsonl"
+
+    def abort(*args, **kwargs):
+        raise RuntimeError("power cut")
+
+    monkeypatch.setattr(evaluator_module, "_run_trials", abort)
+    with pytest.raises(RuntimeError, match="power cut"):
+        certify(evaluator, program, ledger_path=ledger, workers=1)
+    monkeypatch.undo()
+    assert [r["kind"] for r in read_ledger(ledger)] == ["intent"]
+    with pytest.raises(CertificationRefused, match="never finished"):
+        certify(evaluator, program, ledger_path=ledger, workers=1)
+
+    # An unexpected error inside compile() is recorded and the report is written.
+    monkeypatch.setattr(compiler_module, "run_trials", abort)
+    compiler = CapabilityCompiler(
+        CapabilityRegistry(tmp_path / "registry"), backends=[ClassicalBackend()], workers=1,
+        reports_root=tmp_path / "reports",
+    )
+    report = compiler.compile(spec, lab_model(), evaluator=evaluator)
+    assert report.status == "error" and report.error == "RuntimeError: power cut"
+    assert report.attempts[0]["outcome"] == "error: RuntimeError: power cut"
+    assert json.loads(open(report.report_path).read())["error"] == "RuntimeError: power cut"
+
+
+# ------------------------------------------------------------------ fix round 1: MoveIt
+
+
+def test_moveit_programs_carry_their_bridge_and_run_one_at_a_time():
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    url = "http://127.0.0.1:8799"
+    moveit_program, _ = ClassicalBackend("moveit", moveit_url=url).try_build(spec, lab_model())
+    assert moveit_program.body["moveit_url"] == url and moveit_program.body["planner"] == "moveit2_ompl_v1"
+    backend = backend_for_program(moveit_program)
+    assert backend.planner == "moveit" and backend.moveit_url == url
+    assert trial_workers_for(moveit_program, 8) == 1
+    mujoco_program = ClassicalBackend().build(spec, lab_model())
+    assert "moveit_url" not in mujoco_program.body and trial_workers_for(mujoco_program, 8) == 8

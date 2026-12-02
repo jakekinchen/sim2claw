@@ -45,16 +45,22 @@ the live candidate.
 Agent programs: trust boundary, not a sandbox. :class:`AgentProgramBackend`
 runs program source with ``exec`` in a namespace whose ``__builtins__`` is the
 small allow-list :data:`AGENT_BUILTINS` (no ``import``, ``open``, ``eval``,
-``exec``, ``getattr``, ``print``...), after an AST check that rejects import
-statements, names / attributes starting with ``_``, frame and code
-introspection attributes and string constants containing ``__``. The
-program's only handle on the world is :class:`AgentAPI` (``observe``,
-``actuate``, ``wait``), with per-run budgets on actuations and waiting. This
-stops honest mistakes in local, reviewed programs; it is NOT a security
-sandbox: CPython offers no in-process isolation, nothing bounds CPU time or
-memory, and a determined program can still find a way out. Run only programs
-whose source has been reviewed; the source is part of the program body, so
-its SHA-256 is bound into the certificate and the publication.
+``exec``, ``getattr``, ``print``...), after an AST check that admits only an
+allow-list of syntax (no ``match``, ``class``, ``async``, ``with``, ``yield``,
+``global``, ``import``, bare ``except``...) and rejects names, attributes,
+parameters, keyword arguments and exception bindings starting with ``_``,
+frame and code introspection attributes, ``str.format`` / ``format_map``
+(their fields read attributes by name) and string constants containing
+``__``. The program's only handle on the world is :class:`AgentAPI`
+(``observe``, ``actuate``, ``wait``), with per-run budgets on actuations and
+waiting that the program cannot catch. This stops honest mistakes in local,
+reviewed programs; it is NOT a security sandbox: CPython offers no in-process
+isolation and a determined program can still find a way out. Time and memory
+are bounded outside this module: the evaluator runs every trial in a worker
+process with a wall-clock timeout and a memory watchdog, and the executor
+runs agent programs in a child process the same way. Run only programs whose
+source has been reviewed; the source is part of the program body, so its
+SHA-256 is bound into the certificate and the publication.
 
 Authority: simulation tier only. Nothing here opens a camera or serial port
 or commands physical motion.
@@ -107,8 +113,14 @@ class AgentProgramError(ValueError):
     """Agent program source failed validation."""
 
 
-class AgentBudgetExceeded(RuntimeError):
-    """An agent program exceeded its actuation or wait budget."""
+class AgentBudgetExceeded(BaseException):
+    """An agent program exceeded its actuation or wait budget.
+
+    Derives from ``BaseException`` so a program's ``except RuntimeError`` /
+    ``except ValueError`` cannot swallow it (bare ``except:`` is rejected by
+    :func:`validate_agent_source` and ``BaseException`` is not an allowed
+    builtin); the session also remembers the breach, so the run fails even
+    if the exception were swallowed."""
 
 
 # --------------------------------------------------------------------------
@@ -616,6 +628,8 @@ class ClassicalBackend(_BackendBase):
                 "arm": self.arm,
                 "functional_model_id": model.model_id,
                 "functional_model_sha256": model.sha256,
+                # The bridge the availability check probed is the bridge trials use.
+                **({"moveit_url": self.moveit_url} if self.planner == "moveit" else {}),
             },
         )
         actuate = steps[0]
@@ -686,14 +700,31 @@ AGENT_BUILTINS: Mapping[str, Any] = MappingProxyType({
     "ValueError": ValueError,
 })
 
-# Attribute names that reach frames, code or globals without a leading "_".
+# Attribute names that reach frames, code or globals without a leading "_",
+# and str.format / format_map, whose replacement fields ("{0._x}") read
+# attributes by name at run time.
 _FORBIDDEN_ATTRIBUTES = frozenset(
     {
         "gi_frame", "gi_code", "gi_yieldfrom", "cr_frame", "cr_code", "cr_await",
         "ag_frame", "ag_code", "ag_await", "f_back", "f_globals", "f_locals",
         "f_builtins", "f_code", "tb_frame", "tb_next", "co_code", "func_globals",
-        "mro", "format_map",
+        "mro", "format", "format_map",
     }
+)
+
+# The only syntax an agent program may use (an allow-list: anything newer or
+# rarer, such as match statements, class or async definitions, with, yield,
+# global / nonlocal, import, type aliases or except*, is rejected).
+_ALLOWED_NODES: tuple[type, ...] = (
+    ast.Module, ast.Expr, ast.FunctionDef, ast.arguments, ast.arg, ast.Return,
+    ast.Assign, ast.AugAssign, ast.For, ast.While, ast.If, ast.Pass, ast.Break,
+    ast.Continue, ast.Raise, ast.Try, ast.ExceptHandler, ast.Assert, ast.Delete,
+    ast.BoolOp, ast.BinOp, ast.UnaryOp, ast.Compare, ast.Call, ast.keyword,
+    ast.IfExp, ast.Lambda, ast.NamedExpr, ast.Dict, ast.List, ast.Tuple, ast.Set,
+    ast.ListComp, ast.SetComp, ast.DictComp, ast.GeneratorExp, ast.comprehension,
+    ast.Constant, ast.Name, ast.Attribute, ast.Subscript, ast.Slice, ast.Starred,
+    ast.JoinedStr, ast.FormattedValue,
+    ast.expr_context, ast.boolop, ast.operator, ast.unaryop, ast.cmpop,
 )
 
 
@@ -713,9 +744,15 @@ def validate_agent_source(source: str) -> ast.Module:
         where = f" (line {getattr(node, 'lineno', '?')})"
         if isinstance(node, (ast.Import, ast.ImportFrom)):
             raise AgentProgramError("agent programs may not import modules" + where)
-        if isinstance(node, (ast.Global, ast.Nonlocal, ast.ClassDef, ast.AsyncFunctionDef,
-                             ast.Await, ast.AsyncFor, ast.AsyncWith)):
+        if not isinstance(node, _ALLOWED_NODES):
             raise AgentProgramError(f"agent programs may not use {type(node).__name__}" + where)
+        if isinstance(node, ast.ExceptHandler):
+            if node.type is None:
+                raise AgentProgramError("agent programs may not use a bare except" + where)
+            if node.name is not None and node.name.startswith("_"):
+                raise AgentProgramError(f"agent programs may not bind {node.name!r}" + where)
+        if isinstance(node, ast.keyword) and node.arg is not None and node.arg.startswith("_"):
+            raise AgentProgramError(f"agent programs may not pass {node.arg!r}" + where)
         if isinstance(node, ast.Name) and node.id.startswith("_"):
             raise AgentProgramError(f"agent programs may not use the name {node.id!r}" + where)
         if isinstance(node, ast.Attribute) and (
@@ -771,10 +808,15 @@ class _AgentSession:
     def __init__(self, actuator: _Actuator) -> None:
         self.actuator = actuator
         self.waited_s = 0.0
+        self.breach = ""
+
+    def exceed(self, what: str) -> AgentBudgetExceeded:
+        self.breach = self.breach or what
+        return AgentBudgetExceeded(what)
 
     def actuate(self, element_id: Any, kind: Any, direction: Any) -> dict[str, Any]:
         if self.actuator.actuations >= AGENT_MAX_ACTUATIONS:
-            raise AgentBudgetExceeded(f"more than {AGENT_MAX_ACTUATIONS} actuations")
+            raise self.exceed(f"more than {AGENT_MAX_ACTUATIONS} actuations")
         if not isinstance(element_id, str):
             raise ValueError("element_id must be a string")
         record: dict[str, Any] = {"op": "actuate", "element_id": element_id, "kind": kind}
@@ -795,7 +837,7 @@ class _AgentSession:
         if not (math.isfinite(value) and 0.0 <= value <= 5.0):
             raise ValueError("wait(seconds) takes 0 to 5 seconds")
         if self.waited_s + value > AGENT_MAX_WAIT_S:
-            raise AgentBudgetExceeded(f"more than {AGENT_MAX_WAIT_S} s of waiting")
+            raise self.exceed(f"more than {AGENT_MAX_WAIT_S} s of waiting")
         self.waited_s += value
         result = self.actuator.device.hold(value)
         self.actuator.contacts.extend(getattr(result, "disallowed_contacts", ()) or ())
@@ -929,13 +971,18 @@ class AgentProgramBackend(_BackendBase):
         except AgentProgramError as exc:
             return actuator.result(f"program rejected: {exc}", "")
         namespace: dict[str, Any] = {"__builtins__": dict(AGENT_BUILTINS)}
+        session = _AgentSession(actuator)
         try:
             exec(compile(tree, "<agent_program>", "exec"), namespace)  # noqa: S102 (see module doc)
-            returned = namespace["run"](AgentAPI(_AgentSession(actuator)))
+            returned = namespace["run"](AgentAPI(session))
         except AgentBudgetExceeded as exc:
             return actuator.result(f"program exceeded its budget: {exc}", "")
         except Exception as exc:  # the program's own failure, recorded as the run's outcome
+            if session.breach:
+                return actuator.result(f"program exceeded its budget: {session.breach}", "")
             return actuator.result(f"program raised {type(exc).__name__}: {exc}", "")
+        if session.breach:  # swallowed somehow: the breach still fails the run
+            return actuator.result(f"program exceeded its budget: {session.breach}", "")
         message = "program finished" if returned is None else f"program returned: {str(returned)[:200]}"
         return actuator.result("", message)
 
@@ -989,6 +1036,14 @@ class RLBackend(_CheckpointBackend):
     kind = "reinforcement-learning policy"
 
 
+def uses_shared_planner(program: CapabilityProgram) -> bool:
+    """True for programs whose planner is one shared external service (the
+    MoveIt bridge holds a single planning scene, which ``make_planner``
+    replaces), so their trials must run one at a time."""
+
+    return program.backend_id == "classical" and program.body.get("planner") == MOVEIT_PLANNER_ID
+
+
 def default_ladder() -> list[Backend]:
     return [
         ClassicalBackend("mujoco"),
@@ -1000,7 +1055,8 @@ def default_ladder() -> list[Backend]:
 
 
 def backend_for_program(program: CapabilityProgram, *, moveit_url: str = DEFAULT_MOVEIT_URL) -> Backend:
-    """The backend that executes ``program`` (by ``backend_id`` and planner)."""
+    """The backend that executes ``program`` (by ``backend_id`` and planner;
+    a MoveIt program's own ``moveit_url`` wins over ``moveit_url``)."""
 
     arm = str(program.body.get("arm", DEFAULT_ARM))
     if program.backend_id == "classical":
@@ -1008,7 +1064,8 @@ def backend_for_program(program: CapabilityProgram, *, moveit_url: str = DEFAULT
         if planner == MUJOCO_PLANNER_ID:
             return ClassicalBackend("mujoco", arm=arm)
         if planner == MOVEIT_PLANNER_ID:
-            return ClassicalBackend("moveit", moveit_url=moveit_url, arm=arm)
+            url = str(program.body.get("moveit_url", moveit_url))
+            return ClassicalBackend("moveit", moveit_url=url, arm=arm)
         raise ValueError(f"no classical executor for planner {planner!r}")
     if program.backend_id == "agent_program":
         return AgentProgramBackend(arm=arm)
@@ -1038,6 +1095,7 @@ __all__ = [
     "candidate_from_json",
     "candidate_to_json",
     "default_ladder",
+    "uses_shared_planner",
     "execute_steps",
     "observation_json",
     "resolve_goal",
