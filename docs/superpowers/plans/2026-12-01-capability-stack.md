@@ -667,4 +667,41 @@ devices; verify the ROS side here and the profiles against Kinex's schema.
 
 ## Task 10: End-to-end demonstration and documentation
 
-(Defined last.)
+Files: `docs/capability-stack/README.md`, `docs/capability-stack/DEPENDENCIES.md`,
+`scripts/capability_e2e.py` (a thin driver; the logic lives in the package),
+`tests/test_capability_e2e.py`. Generated output only under `runs/`.
+
+1. `scripts/capability_e2e.py` runs, against a fresh temporary registry under
+   `runs/capability-e2e-<utc>/`:
+   discover → write the functional model → compile the built-in panel specs
+   with default evaluator settings → list published tools → start the MCP
+   gateway as a subprocess (`python -m sim2claw.capability serve-mcp`) and
+   drive it over stdio as a real MCP client (initialize, tools/list,
+   tools/call for every published tool, plus one physical-tier request that
+   must be refused) → collect receipts. Optional `--moveit`: launch the
+   MoveIt stack (`ros2/launch_moveit.sh --workcell lab`), compile one spec
+   with the ladder forced to `ClassicalBackend("moveit")` first, then stop the
+   stack with the same identity-checked teardown as the integration test.
+   Optional `--ros-sim`: launch `ros2/launch_sim.sh`, read one joint state and
+   the lamps topic via the pixi env, stop it. It writes one summary JSON
+   (`summary.json`) with every number: discovery time and model, per-spec
+   ladder outcome, development and held-out successes, Wilson lower bounds,
+   invocation outcomes and durations, refusal text, and the proof class.
+2. `tests/test_capability_e2e.py`: runs the driver in a reduced mode
+   (development 2, held-out 6, threshold 0.5, `--skip-ros`) into `tmp_path`
+   and asserts the summary: every built-in spec except the impossible one is
+   published and invocable over MCP, the physical request is refused without
+   execution, and every artifact says `proof_class: simulation`.
+3. `docs/capability-stack/README.md`: what was built and why (the three
+   original components on Kinex + ROS 2 + MuJoCo + MoveIt), a layer diagram
+   in text, how to run each piece (discover, compile, serve, MoveIt, ROS sim,
+   Kinex tools), the authority and proof-class boundaries, what is verified
+   and in which proof class (with the e2e numbers), what is deliberately
+   deferred (MJX, LeRobot/SmolVLA, RL, Intrinsic, physical tier, Kinex on a
+   Linux host) and the reopening conditions.
+4. `docs/capability-stack/DEPENDENCIES.md`: every adopted dependency with
+   version, source URL, license and reason (AGENTS.md requires this): Kinex
+   1.1.4, RoboStack Lyrical ROS 2 + MoveIt 2.15.2 + OMPL, pixi, Fast DDS,
+   MuJoCo 3.10 (existing), scipy (existing), the Kinex `custom_interfaces`
+   built from the installed package, and the clean-room notes (robot
+   description generated from MuJoCo; no upstream URDF/SRDF copied).
