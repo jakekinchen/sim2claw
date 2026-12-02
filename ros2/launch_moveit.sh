@@ -38,6 +38,10 @@ if [ ! -d "$HERE/.pixi/envs/default" ]; then
 fi
 
 OUT="$HERE/generated/$WORKCELL-$ARM"
+PID_FILE="$OUT/move_group.pid"
+# A pid file left by a launcher that could not clean up names a process that
+# is gone or, worse, a reused pid: drop it before anything can read it.
+rm -f "$PID_FILE"
 echo "[launch] generating MoveIt config for workcell $WORKCELL, arm $ARM into $OUT" >&2
 (cd "$REPO" && uv run --locked python -m sim2claw.capability.ros.description \
   --workcell "$WORKCELL" --arm "$ARM" --out "$OUT" >/dev/null)
@@ -56,22 +60,36 @@ export LC_NUMERIC=en_US.UTF-8
 
 PIDS=""
 MOVE_GROUP_PID=""
+# A pid is only signalled while it is still a child of this script: once a
+# child has exited and been reaped its pid may be reused by another process.
+is_child() {
+  [ -n "$1" ] && [ "$(ps -p "$1" -o ppid= 2>/dev/null | tr -d ' ')" = "$$" ]
+}
+signal_children() {  # signal_children SIGNAL PID...
+  sig="$1"; shift
+  for pid in "$@"; do
+    if is_child "$pid"; then kill "-$sig" "$pid" 2>/dev/null || true; fi
+  done
+}
 cleanup() {
   trap - EXIT INT TERM
   # move_group 2.15.2 (RoboStack osx-arm64) segfaults in rclcpp::Node teardown
   # after a clean SIGINT/SIGTERM shutdown, leaving a macOS crash report each
   # time. It holds no state (planning only), so it is stopped with SIGKILL.
-  [ -n "$MOVE_GROUP_PID" ] && kill -KILL "$MOVE_GROUP_PID" 2>/dev/null || true
-  rm -f "$OUT/move_group.pid"
-  for pid in $PIDS; do kill -TERM "$pid" 2>/dev/null || true; done
+  signal_children KILL $MOVE_GROUP_PID
+  signal_children TERM $PIDS
   for _ in 1 2 3 4 5 6 7 8 9 10; do
     alive=""
-    for pid in $PIDS; do kill -0 "$pid" 2>/dev/null && alive="$alive $pid"; done
+    for pid in $PIDS; do is_child "$pid" && alive="$alive $pid"; done
     [ -z "$alive" ] && break
     sleep 0.5
   done
-  for pid in $PIDS; do kill -KILL "$pid" 2>/dev/null || true; done
+  signal_children KILL $PIDS
   wait 2>/dev/null || true
+  # Remove the pid file only if it is still the one this launcher wrote.
+  if [ -n "$MOVE_GROUP_PID" ] && [ "$(cat "$PID_FILE" 2>/dev/null)" = "$MOVE_GROUP_PID" ]; then
+    rm -f "$PID_FILE"
+  fi
   # A killed Fast DDS participant leaves shared-memory segments behind in
   # /tmp/boost_interprocess; remove those zombies (segments in use are kept).
   fastdds shm clean >/dev/null 2>&1 || true
@@ -86,13 +104,15 @@ trap 'exit 143' TERM
 PIDS="$PIDS $!"
 # move_group runs in its own session, so a terminal Ctrl-C reaches only this
 # script (whose cleanup stops it) instead of making move_group crash on
-# SIGINT. Its pid is recorded for callers that must make sure it is gone.
+# SIGINT. Its pid is published atomically for callers that must make sure it
+# is gone; they must confirm the process identity before signalling it.
 python -c 'import os, sys; os.setsid(); os.execv(sys.argv[1], sys.argv[1:])' \
   "$CONDA_PREFIX/lib/moveit_ros_move_group/move_group" \
   --ros-args --params-file "$OUT/move_group.yaml" &
 MOVE_GROUP_PID=$!
 PIDS="$PIDS $!"
-echo "$MOVE_GROUP_PID" > "$OUT/move_group.pid"
+printf '%s\n' "$MOVE_GROUP_PID" > "$PID_FILE.tmp.$$"
+mv -f "$PID_FILE.tmp.$$" "$PID_FILE"
 python "$HERE/sim2claw_moveit_bridge.py" --config "$OUT/bridge.json" --port "$PORT" &
 PIDS="$PIDS $!"
 echo "[launch] running (pids$PIDS); bridge on http://127.0.0.1:$PORT" >&2
@@ -100,7 +120,7 @@ echo "[launch] running (pids$PIDS); bridge on http://127.0.0.1:$PORT" >&2
 # bash 3.2 has no 'wait -n': poll until any process exits.
 while true; do
   for pid in $PIDS; do
-    if ! kill -0 "$pid" 2>/dev/null; then
+    if ! is_child "$pid"; then
       echo "[launch] process $pid exited; stopping the stack" >&2
       exit 1
     fi

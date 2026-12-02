@@ -62,8 +62,12 @@ The script
 
 Never leave the stack running: stop it with Ctrl-C (or SIGTERM to the
 script). `move_group` is stopped with SIGKILL because MoveIt 2.15.2 on this
-platform segfaults in its node teardown after a clean shutdown; its pid is in
-`ros2/generated/<workcell>-<arm>/move_group.pid` while it runs. The script
+platform segfaults in its node teardown after a clean shutdown. While it runs
+its pid is in `ros2/generated/<workcell>-<arm>/move_group.pid` (written
+atomically, removed at start and on cleanup); pids are reused, so confirm the
+process still runs that directory's `move_group.yaml` and started after the
+launch before signalling it. The launcher itself only signals processes that
+are still its children. The script
 then runs `fastdds shm clean` to drop the shared-memory segments a killed
 Fast DDS participant leaves in `/tmp/boost_interprocess`.
 

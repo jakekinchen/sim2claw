@@ -44,6 +44,57 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+def _processes() -> dict[int, tuple[int, float, str]]:
+    """pid -> (process group, start time in epoch seconds, command line)."""
+
+    listing = subprocess.run(
+        ["ps", "-A", "-ww", "-o", "pid=,pgid=,lstart=,command="],
+        capture_output=True,
+        text=True,
+        env={**os.environ, "LC_ALL": "C"},
+        check=True,
+    ).stdout
+    out = {}
+    for line in listing.splitlines():
+        fields = line.split()
+        if len(fields) < 8:
+            continue
+        try:
+            started = time.mktime(time.strptime(" ".join(fields[2:7]), "%a %b %d %H:%M:%S %Y"))
+            out[int(fields[0])] = (int(fields[1]), started, " ".join(fields[7:]))
+        except ValueError:
+            continue
+    return out
+
+
+def _ours(entry: tuple[int, float, str] | None, markers: tuple[str, ...], not_before: float) -> bool:
+    """A process started by this test run: it runs one of our generated
+    configs (``markers``) and started no earlier than the launch (``ps``
+    start times have one-second resolution)."""
+
+    if entry is None:
+        return False
+    _, started, command = entry
+    return started >= not_before - 1.0 and any(marker in command for marker in markers)
+
+
+def _stop_leftovers(move_group_pid: int | None, markers: tuple[str, ...], not_before: float) -> list[int]:
+    """SIGKILL processes of this run that outlived the launcher (identity-checked)."""
+
+    table = _processes()
+    candidates = {pid for pid, entry in table.items() if _ours(entry, markers, not_before)}
+    if move_group_pid is not None and _ours(table.get(move_group_pid), markers, not_before):
+        candidates.add(move_group_pid)
+    killed = []
+    for pid in sorted(candidates):
+        try:
+            os.kill(pid, signal.SIGKILL)
+            killed.append(pid)
+        except ProcessLookupError:
+            pass
+    return killed
+
+
 def _free_port() -> int:
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("127.0.0.1", 0))
@@ -99,7 +150,12 @@ def planner(tmp_path_factory, lab):
     domain = random.SystemRandom().randint(62, 101)  # private, inside the portable 0..101 range
     log_path = tmp_path_factory.mktemp("moveit") / "stack.log"
     env = dict(os.environ, ROS_DOMAIN_ID=str(domain), ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST")
-    pid_file = ROS2 / "generated" / f"{WORKCELL}-{ARM}" / "move_group.pid"
+    out_dir = ROS2 / "generated" / f"{WORKCELL}-{ARM}"
+    pid_file = out_dir / "move_group.pid"
+    # This run's processes are the ones running its generated configs.
+    markers = tuple(str(out_dir / name) for name in ("move_group.yaml", "robot_state_publisher.yaml", "bridge.json"))
+    pid_file.unlink(missing_ok=True)  # never trust a pid file from an earlier run
+    not_before = time.time()
     started = time.monotonic()
     with log_path.open("w") as log:
         proc = subprocess.Popen(
@@ -129,23 +185,21 @@ def planner(tmp_path_factory, lab):
         yield client
     finally:
         # The launcher's own cleanup stops its children (move_group runs in its
-        # own session); then its process group is killed and move_group, by
-        # pid, in case the launcher could not clean up.
+        # own session). Only if it hangs is its process group killed -- while
+        # the launcher is still alive and unreaped, so the group id cannot have
+        # been reused. Anything of this run that is left after that is found
+        # by identity (generated config path and start time), never by a bare
+        # pid.
         proc.send_signal(signal.SIGTERM)
         try:
             proc.wait(timeout=30)
         except subprocess.TimeoutExpired:
-            pass
-        try:
             os.killpg(proc.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        proc.wait()
-        if move_group_pid is not None:
-            try:
-                os.kill(move_group_pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
+            proc.wait()
+        leftovers = _stop_leftovers(move_group_pid, markers, not_before)
+        if leftovers:
+            print(f"killed processes the launcher left behind: {leftovers}")
+        assert not [pid for pid, e in _processes().items() if _ours(e, markers, not_before)]
 
 
 @pytest.fixture(scope="module")
