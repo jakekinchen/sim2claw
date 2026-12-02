@@ -51,7 +51,7 @@ from sim2claw.capability.gateway import CapabilityGatewayService, GatewayPolicy
 from sim2claw.capability.gateway.mcp_stdio import serve
 from sim2claw.capability.lab import CAPABILITY_LAB_ID, LAMPS, CapabilityLab
 from sim2claw.capability.planning import ArmKinematics, MujocoPlanner
-from sim2claw.capability.registry import CapabilityRegistry
+from sim2claw.capability.registry import CapabilityRegistry, RegistryError
 from sim2claw.capability.sim_device import SimArmDevice
 from sim2claw.capability.spec import (
     PROOF_CLASS_SIMULATION,
@@ -1088,3 +1088,60 @@ def test_workers_exit_when_their_parent_is_killed(tmp_path):
         for pid, command in children.items():
             if _ours(pid, command):  # only the exact processes recorded above
                 os.kill(pid, signal.SIGKILL)
+
+
+# ------------------------------------------------------------------ fix round 3
+
+
+def test_a_registry_publishes_only_from_its_own_ledger(tmp_path):
+    """The review's probe on one registry: another ledger cannot reopen
+    consumed held-out seeds, by compiling or by certifying directly."""
+
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    registry = CapabilityRegistry(tmp_path / "registry")
+    # A no-op program certifies and fails on block 0, in the registry's ledger.
+    failing = CapabilityCompiler(
+        registry, backends=[AgentProgramBackend(NOOP)], workers=4, reports_root=tmp_path / "reports",
+        evaluator_options={"development": 0, "heldout": 6, "min_success_lower_bound": 0.5},
+    ).compile(spec, lab_model())
+    assert failing.status == "failed" and failing.heldout_block["blocks"] == [0]
+    assert registry.ledger_path == tmp_path / "registry" / "certification-ledger.jsonl"
+
+    # 1. A compiler (or executor) cannot be pointed at another ledger.
+    with pytest.raises(ValueError, match="not this registry's certification ledger"):
+        CapabilityCompiler(registry, ledger_path=tmp_path / "other.jsonl", backends=[ClassicalBackend()])
+    with pytest.raises(ValueError, match="not this registry's certification ledger"):
+        make_executor(registry=registry, ledger_path=tmp_path / "other.jsonl")
+    assert CapabilityCompiler(registry, ledger_path=registry.ledger_path).ledger_path == registry.ledger_path
+
+    # 2. Certifying block 0 against a fresh ledger succeeds there, but the
+    #    registry does not publish it.
+    evaluator = freeze_evaluator(spec, **SMALL)
+    program = ClassicalBackend().build(spec, lab_model())
+    third = tmp_path / "third.jsonl"
+    certificate = certify(evaluator, program, ledger_path=third, workers=4)
+    assert certificate.passed and certificate.successes == 6
+    with pytest.raises(RegistryError, match="not recorded"):
+        registry.publish(spec, evaluator, certificate, program)
+
+    # 3. Splicing that ledger's rows into the registry's does not help: the
+    #    seeds were consumed by the earlier (failed) certification.
+    with registry.ledger_path.open("a") as handle:
+        handle.write(third.read_text())
+    with pytest.raises(RegistryError, match="consumed by an earlier certification"):
+        registry.publish(spec, evaluator, certificate, program)
+    assert registry.versions(spec.capability_id) == []
+
+
+def test_repeated_heldout_seeds_cannot_inflate_a_certificate(tmp_path):
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    manifest = freeze_evaluator(spec, **SMALL)
+    with pytest.raises(ValueError, match="held-out seeds must be unique"):
+        replace(manifest, heldout_seeds=(101000,) * 6)
+    # Even a manifest forced past its own validation is refused before any trial.
+    forced = freeze_evaluator(spec, **SMALL)
+    object.__setattr__(forced, "heldout_seeds", (101000,) * 6)
+    program = ClassicalBackend().build(spec, lab_model())
+    with pytest.raises(CertificationRefused, match="must be unique"):
+        certify(forced, program, ledger_path=tmp_path / "ledger.jsonl", workers=1)
+    assert read_ledger(tmp_path / "ledger.jsonl") == []

@@ -82,6 +82,7 @@ from .evaluator import (
 )
 from .identity import write_json_atomic
 from .lab import CAPABILITY_LAB_ID, CapabilityLab
+from .ledger import LEDGER_NAME, ledger_path_for
 from .planning import ArmKinematics
 from .registry import CapabilityRegistry, RegistryEntry, RegistryError
 from .sim_device import SimArmDevice
@@ -97,7 +98,6 @@ from .spec import (
 )
 
 DEFAULT_REPORTS_ROOT = REPO_ROOT / "runs" / "capability-compile"
-LEDGER_NAME = "certification-ledger.jsonl"
 REPORT_SCHEMA = "sim2claw.capability_compile_report.v2"
 EXECUTOR_TIMEOUT_S = 120.0
 _EVALUATOR_OPTIONS = frozenset(
@@ -194,6 +194,19 @@ class CompileReport:
         }
 
 
+def _registry_ledger(registry: CapabilityRegistry, ledger_path: Path | None) -> Path:
+    """The registry's own ledger; any other ``ledger_path`` is refused, since
+    publication only accepts certifications that ledger records."""
+
+    own = ledger_path_for(registry.root)
+    if ledger_path is not None and Path(ledger_path).resolve() != own.resolve():
+        raise ValueError(
+            f"ledger_path {ledger_path} is not this registry's certification ledger ({own}); "
+            "a registry's certifications are recorded only in its own ledger"
+        )
+    return own
+
+
 def _registry_entries(registry: CapabilityRegistry | None, capability_id: str) -> list[RegistryEntry]:
     if registry is None:
         return []
@@ -209,6 +222,8 @@ def _registry_entries(registry: CapabilityRegistry | None, capability_id: str) -
 class CapabilityCompiler:
     """Climb the backend ladder for a spec and publish the first certified rung.
 
+    Certifications are recorded in the registry's own ledger
+    (``registry.root / LEDGER_NAME``); a different ``ledger_path`` is refused.
     ``evaluator_options`` are :func:`freeze_evaluator` keyword arguments
     (``development``, ``heldout``, ``base_seed``, ``perturbations``,
     ``min_success_lower_bound``, ``evaluator_id``) for evaluators this
@@ -232,7 +247,7 @@ class CapabilityCompiler:
             raise ValueError("the ladder needs at least one backend")
         self.workers = int(workers)
         self.reports_root = Path(reports_root)
-        self.ledger_path = Path(ledger_path) if ledger_path is not None else Path(registry.root) / LEDGER_NAME
+        self.ledger_path = _registry_ledger(registry, ledger_path)
         options = dict(evaluator_options or {})
         unknown = sorted(set(options) - _EVALUATOR_OPTIONS)
         if unknown:
@@ -614,8 +629,9 @@ class SimulationExecutor:
     """:class:`~sim2claw.capability.spec.ProgramExecutor` over a fresh capability lab.
 
     With ``seed=None`` the lab starts nominal (no perturbations). A seeded run
-    is a development run: it needs a ``registry`` or ``ledger_path`` to check
-    against, and refuses every seed at or above
+    is a development run: it needs a ``registry`` (whose own ledger is then
+    used; a different ``ledger_path`` is refused) or a ``ledger_path`` to
+    check against, and refuses every seed at or above
     :data:`~sim2claw.capability.evaluator.HELDOUT_SEED_FLOOR` and every
     held-out seed the ledger or registry records for the capability. It uses
     the perturbations of the evaluator that certified the program (found in
@@ -641,8 +657,8 @@ class SimulationExecutor:
         isolate_all: bool = False,
     ) -> None:
         self.registry = registry
-        if ledger_path is None and registry is not None:
-            ledger_path = Path(registry.root) / LEDGER_NAME
+        if registry is not None:
+            ledger_path = _registry_ledger(registry, ledger_path)
         self.ledger_path = None if ledger_path is None else Path(ledger_path)
         self.timeout_s = float(timeout_s)
         self.memory_limit_bytes = memory_limit_bytes

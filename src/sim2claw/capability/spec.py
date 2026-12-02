@@ -243,9 +243,10 @@ class EvaluatorManifest:
     """Frozen before any certification trial; its hash goes into certificates.
 
     ``development_seeds`` may be used freely while experimenting;
-    ``heldout_seeds`` are used once, for certification. The two sets must be
-    disjoint. ``perturbations`` holds named ranges the evaluator samples per
-    seed (for example ``{"panel_xy_m": 0.004, "start_joint_rad": 0.05}``).
+    ``heldout_seeds`` are used once, for certification. Each set must hold
+    unique seeds and the two must be disjoint. ``perturbations`` holds named
+    ranges the evaluator samples per seed (for example
+    ``{"panel_xy_m": 0.004, "start_joint_rad": 0.05}``).
     """
 
     evaluator_id: str
@@ -262,6 +263,10 @@ class EvaluatorManifest:
 
     def __post_init__(self) -> None:
         validate_capability_id(self.capability_id)
+        if len(set(self.development_seeds)) != len(tuple(self.development_seeds)):
+            raise ValueError("development seeds must be unique")
+        if len(set(self.heldout_seeds)) != len(tuple(self.heldout_seeds)):
+            raise ValueError("held-out seeds must be unique (a repeated seed would count one trial twice)")
         if set(self.development_seeds) & set(self.heldout_seeds):
             raise ValueError("development and held-out seeds must be disjoint")
         if not self.heldout_seeds:

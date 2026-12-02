@@ -11,6 +11,12 @@ Layout under the registry root (generated data, never committed)::
 Versions are immutable: publishing never overwrites an existing version, and
 revocation rewrites only ``publication.json``'s status. Every load re-verifies
 the hash chain spec -> evaluator -> certificate -> program -> publication.
+
+The registry's certification ledger (``<root>/certification-ledger.jsonl``,
+:mod:`sim2claw.capability.ledger`) is the authority on held-out seed use:
+:meth:`CapabilityRegistry.publish` accepts a certificate only when that ledger
+records it as a ``result`` on held-out seeds no earlier certification of the
+capability consumed.
 """
 
 from __future__ import annotations
@@ -22,6 +28,7 @@ from pathlib import Path
 
 from ..paths import REPO_ROOT
 from .identity import write_json_atomic
+from .ledger import LedgerCorrupt, ledger_path_for, publication_problem, read_rows
 from .spec import (
     CapabilityProgram,
     CapabilitySpec,
@@ -84,6 +91,8 @@ def verify_chain(
     used = {t.seed for t in certificate.trials}
     if not used or not used <= set(evaluator.heldout_seeds):
         raise RegistryError("certificate trials must use only held-out seeds")
+    if sorted(t.seed for t in certificate.trials) != sorted(evaluator.heldout_seeds):
+        raise RegistryError("certificate trials must cover every held-out seed exactly once")
     if any(t.disallowed_contacts > evaluator.max_disallowed_contacts and t.success for t in certificate.trials):
         raise RegistryError("a trial counted as success exceeded the contact limit")
     if publication is not None:
@@ -101,6 +110,12 @@ class CapabilityRegistry:
     def __init__(self, root: Path | None = None) -> None:
         self.root = Path(root) if root is not None else default_registry_root()
 
+    @property
+    def ledger_path(self) -> Path:
+        """This registry's authoritative certification ledger."""
+
+        return ledger_path_for(self.root)
+
     # -- writing -----------------------------------------------------------
 
     def publish(
@@ -115,7 +130,9 @@ class CapabilityRegistry:
         """Publish a certified capability as a new immutable version.
 
         Without ``version``, the next minor version is used when the spec is
-        unchanged from the latest version, and the next major otherwise.
+        unchanged from the latest version, and the next major otherwise. The
+        certificate must be recorded in this registry's ledger (see the
+        module doc).
         """
 
         verify_chain(spec, evaluator, certificate, program)
@@ -124,6 +141,20 @@ class CapabilityRegistry:
                 f"certificate did not pass: lower bound {certificate.success_lower_bound:.3f}"
                 f" < {certificate.min_success_lower_bound:.3f}"
             )
+        try:
+            rows = read_rows(self.ledger_path)
+        except LedgerCorrupt as exc:
+            raise RegistryError(str(exc)) from None
+        problem = publication_problem(
+            rows,
+            capability_id=spec.capability_id,
+            certificate_sha256=certificate.sha256,
+            evaluator_sha256=evaluator.sha256,
+            program_sha256=program.sha256,
+            heldout_seeds=evaluator.heldout_seeds,
+        )
+        if problem:
+            raise RegistryError(problem)
         if version is None:
             version = self._next_version(spec)
         validate_semver(version)
