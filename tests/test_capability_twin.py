@@ -34,12 +34,12 @@ def test_kinematic_tracking_stays_in_sync(model):
     samples = twin.run(synth(clock, noise_rad=0.002), 3.0, clock)
     assert all(s.in_sync for s in samples[3:])
     assert max(s.joint_residual_rad for s in samples[3:]) < twin.max_joint_residual_rad
-    assert twin.health()["in_sync"]
+    assert twin.health(clock.now())["in_sync"]
 
 
 def test_no_data_is_not_in_sync(model):
     twin = TwinSynchronizer(model, ARM)
-    assert twin.health()["in_sync"] is False
+    assert twin.health(0.0)["in_sync"] is False
     s = twin.tick(0.0)
     assert not s.in_sync and s.reason == "no data"
 
@@ -103,21 +103,53 @@ def test_dynamic_mode_tracks_within_looser_bound(model):
     assert s.joint_residual_rad < 0.15
 
 
-def test_constant_joint_offset_beyond_threshold_is_flagged():
-    # A twin whose shoulder_lift cannot produce force stays put while the
-    # observation sits 0.3 rad away: a constant offset the twin must flag.
-    broken = build_current_workcell_spec().compile()
-    aid = broken.actuator(NAMES[1]).id
-    broken.actuator_forcelimited[aid] = 1
-    broken.actuator_forcerange[aid] = (0.0, 0.0)
-    twin = _dynamic_twin(broken)
-    q = np.zeros(6)
-    _step_to(twin, q, 0.0, 0.2)
-    q[1] = 0.3
-    s = _step_to(twin, q, 0.2, 1.0)
-    assert not s.in_sync
+def test_dynamic_twin_flags_observation_it_cannot_follow(model):
+    # Kinematic mode copies observations and cannot detect an offset; the
+    # dynamic twin must physically follow, so a step beyond what it can reach
+    # within one tick is flagged, while a reachable step is not (control).
+    def after_step(delta):
+        twin = _dynamic_twin(model)
+        _step_to(twin, np.zeros(6), 0.0, 0.2)
+        q = np.zeros(6)
+        q[0] = delta
+        t = 0.2
+        twin.ingest(JointState(NAMES, tuple(q), stamp_s=t), arrival_s=t)
+        return twin.tick(t)
+
+    assert after_step(0.02).in_sync
+    s = after_step(1.5)
+    assert not s.in_sync and "joint residual" in s.reason
     assert s.joint_residual_rad > 0.15
-    assert "joint residual" in s.reason
+
+
+def test_kinematic_twin_cannot_detect_offset_by_construction(model):
+    twin = TwinSynchronizer(model, ARM)
+    q = np.zeros(6)
+    twin.ingest(JointState(NAMES, tuple(q), stamp_s=0.0), arrival_s=0.0)
+    twin.tick(0.0)
+    q[0] = 1.5
+    twin.ingest(JointState(NAMES, tuple(q), stamp_s=0.0166), arrival_s=0.0166)
+    assert twin.tick(0.0166).joint_residual_rad < 0.05
+
+
+def test_gripper_only_observation_is_not_in_sync(model):
+    twin = TwinSynchronizer(model, ARM)
+    twin.ingest(JointState((NAMES[5],), (0.1,), stamp_s=0.0), arrival_s=0.0)
+    s = twin.tick(0.0)
+    assert not s.in_sync and "incomplete" in s.reason
+    assert not twin.health(0.0)["in_sync"]
+    ok, msg = twin.gate(_traj(_ready_twin(model), 0.0), 0.0)
+    assert not ok and "incomplete" in msg
+
+
+def test_partial_arm_observation_is_not_in_sync(model):
+    twin = TwinSynchronizer(model, ARM)
+    twin.ingest(JointState(NAMES[:3], (0.1, 0.1, 0.1), stamp_s=0.0), arrival_s=0.0)
+    s = twin.tick(0.0)
+    assert not s.in_sync and "incomplete" in s.reason
+    # completing the arm over later messages brings it into sync
+    twin.ingest(JointState(NAMES[3:5], (0.1, 0.1), stamp_s=0.01), arrival_s=0.01)
+    assert twin.tick(0.01).in_sync
 
 
 def _ready_twin(model):
@@ -137,26 +169,39 @@ def _traj(twin, delta):
 
 def test_gate_allows_trajectory_from_twin_state(model):
     twin = _ready_twin(model)
-    ok, msg = twin.gate(_traj(twin, 0.0))
+    ok, msg = twin.gate(_traj(twin, 0.0), twin.last_sample.time_s)
     assert ok, msg
 
 
 def test_gate_refuses_when_out_of_sync(model):
     twin = _ready_twin(model)
     twin.tick(twin.last_sample.time_s + 1.0)  # observations go stale
-    ok, msg = twin.gate(_traj(twin, 0.0))
+    ok, msg = twin.gate(_traj(twin, 0.0), twin.last_sample.time_s)
     assert not ok and "not in sync" in msg
+
+
+def test_gate_and_health_refuse_when_ticks_stop(model):
+    twin = _ready_twin(model)
+    t = twin.last_sample.time_s
+    assert twin.health(t)["in_sync"]  # cached sample is in sync
+    traj = _traj(twin, 0.0)
+    ok, _ = twin.gate(traj, t)
+    assert ok
+    # the tick loop stalls; no tick is made, only the clock moves on
+    assert not twin.health(t + 1.0)["in_sync"]
+    ok, msg = twin.gate(traj, t + 1.0)
+    assert not ok and "stale" in msg
 
 
 def test_gate_refuses_trajectory_away_from_twin(model):
     twin = _ready_twin(model)
-    ok, msg = twin.gate(_traj(twin, 0.2))
+    ok, msg = twin.gate(_traj(twin, 0.2), twin.last_sample.time_s)
     assert not ok and "trajectory start" in msg
 
 
 def test_gate_refuses_before_any_data(model):
     twin = TwinSynchronizer(model, ARM)
-    ok, _ = twin.gate(_traj(_ready_twin(model), 0.0))
+    ok, _ = twin.gate(_traj(_ready_twin(model), 0.0), 0.0)
     assert not ok
 
 

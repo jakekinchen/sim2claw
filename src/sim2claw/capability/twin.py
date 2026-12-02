@@ -191,6 +191,8 @@ class TwinSynchronizer:
         # (arrival_s, {joint: position}) for the two latest observations
         self._obs: list[tuple[float, dict[str, float]]] = []
         self._initialized = False
+        self._joint_res = float("inf")
+        self._tool_res = float("inf")
         self._last: TwinSample | None = None
 
     # ------------------------------------------------------------- accessors
@@ -291,40 +293,52 @@ class TwinSynchronizer:
             np.linalg.norm(self._fk_tool(self._scratch) - np.array(self._data.site_xpos[self._tool_site]))
         )
 
+        self._joint_res, self._tool_res = joint_res, tool_res
+        twin = tuple(float(v) for v in self.twin_positions())
+        ok, reason = self._evaluate(age, joint_res, tool_res)
+        self._last = TwinSample(now_s, twin, age, joint_res, tool_res, ok, reason)
+        return self._last
+
+    def _evaluate(self, age: float, joint_res: float, tool_res: float) -> tuple[bool, str]:
         reasons = []
+        latest = self._obs[-1][1] if self._obs else {}
+        missing = [n for n in self.arm_joint_names if n not in latest]
+        if missing:
+            reasons.append(f"incomplete arm data (missing {missing})")
         if age > self.max_age_s:
             reasons.append(f"stale observation (age {age:.3f}s > {self.max_age_s}s)")
         if joint_res > self.max_joint_residual_rad:
             reasons.append(f"joint residual {joint_res:.4f} rad > {self.max_joint_residual_rad}")
         if tool_res > self.max_tool_residual_m:
             reasons.append(f"tool residual {tool_res:.4f} m > {self.max_tool_residual_m}")
-        twin = tuple(float(v) for v in self.twin_positions())
-        self._last = TwinSample(
-            now_s, twin, age, joint_res, tool_res, not reasons, "; ".join(reasons)
-        )
-        return self._last
+        return not reasons, "; ".join(reasons)
 
     # ---------------------------------------------------------------- health
-    def health(self) -> dict:
-        s = self._last
-        if s is None:
+    def health(self, now_s: float) -> dict:
+        """Sync status at ``now_s``: observation age is re-evaluated against the
+        current time, so a stalled tick loop cannot report a stale twin in sync."""
+
+        if self._last is None or not self._obs:
             return {"in_sync": False, "reason": "no data", "proof_class": "simulation"}
+        age = max(0.0, now_s - self._obs[-1][0])
+        ok, reason = self._evaluate(age, self._joint_res, self._tool_res)
         return {
-            "in_sync": s.in_sync,
-            "reason": s.reason,
-            "observation_age_s": s.observation_age_s,
-            "joint_residual_rad": s.joint_residual_rad,
-            "tool_residual_m": s.tool_residual_m,
-            "time_s": s.time_s,
+            "in_sync": ok,
+            "reason": reason,
+            "observation_age_s": age,
+            "joint_residual_rad": self._joint_res,
+            "tool_residual_m": self._tool_res,
+            "time_s": now_s,
+            "last_tick_s": self._last.time_s,
             "mode": self.mode,
             "proof_class": "simulation",
         }
 
     # ------------------------------------------------------------------ gate
-    def gate(self, trajectory: JointTrajectory) -> tuple[bool, str]:
+    def gate(self, trajectory: JointTrajectory, now_s: float) -> tuple[bool, str]:
         """May this trajectory be forwarded? Pure check; forwards nothing."""
 
-        h = self.health()
+        h = self.health(now_s)
         if not h["in_sync"]:
             return False, f"twin not in sync: {h['reason'] or 'unknown'}"
         unknown = [n for n in trajectory.joint_names if n not in self._qadr]
