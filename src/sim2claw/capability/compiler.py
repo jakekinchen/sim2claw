@@ -8,24 +8,32 @@
    classical MoveIt, agent program, learned policy, RL) reports whether it is
    available and, if so, builds a program or says why it cannot express the
    goal. Building runs no trial.
-2. **Evaluate before experimenting.** Unless an evaluator is supplied, one
-   is frozen (:func:`~sim2claw.capability.evaluator.freeze_evaluator`) before
-   any trial of any rung. Its held-out block is the first one that no
-   *other* program has consumed for this capability (per the certification
-   ledger and the registry): a program built here may meet the seeds it was
-   certified on before (and is then refused as a repeat), but a different
-   program always gets held-out seeds no earlier program saw. A supplied
-   evaluator must match the spec, its goal and the current evaluation code.
+2. **Evaluate before experimenting.** Held-out seeds, once consumed for a
+   capability, are never used again for it (see
+   :mod:`~sim2claw.capability.evaluator`). Unless an evaluator is supplied,
+   one manifest per built rung is frozen
+   (:func:`~sim2claw.capability.evaluator.freeze_evaluator`) before any trial
+   of any rung, each on its own held-out block: the first blocks with no
+   seed consumed for this capability (per the certification ledger and the
+   registry) and not given to an earlier rung. All share the development
+   seeds, predicate, perturbations and threshold. A supplied evaluator must
+   match the spec, its goal and the current evaluation code, have held-out
+   seeds in the held-out space and none consumed; it serves every rung, so
+   only the first rung to reach certification can certify (later ones are
+   refused).
 3. **Escalate.** For each built program, in ladder order: run the
    development seeds; if the development success rate reaches the
    manifest's ``min_success_lower_bound`` (or the manifest has no development
    seeds), certify on the held-out seeds; if the certificate passes, publish
    to the registry and stop. Otherwise the reason is recorded and the next
-   rung is tried. A certification the ledger refuses (this program was
-   already certified on these seeds) stops the ladder instead of escalating,
-   and so does an unexpected error (status ``error``).
-4. **Report.** Every rung's availability, build result, development results
-   and certificate summary, the held-out block choice and the publication go
+   rung is tried. A certification the ledger refuses (its held-out seeds
+   were consumed meanwhile, for example by a concurrent compile, or a
+   supplied evaluator already served an earlier rung's certification) stops
+   the ladder instead of escalating, and so does an unexpected error
+   (status ``error``).
+4. **Report.** Every rung's availability, build result, evaluator and
+   held-out block, development results and certificate summary, the block
+   choice (with skipped blocks) and the publication go
    into a :class:`CompileReport`, always written as JSON under
    ``reports_root``, also when compilation fails or errors. Held-out results
    appear only as counts and failure categories, never per seed, so they
@@ -59,8 +67,12 @@ from .evaluator import (
     canonical_predicate,
     certify,
     check_code_identity,
+    check_heldout_space,
     consumed_heldout,
+    consumed_overlap,
+    describe_consumption,
     failure_categories,
+    read_ledger,
     freeze_evaluator,
     goal_satisfied,
     heldout_block_seeds,
@@ -130,10 +142,14 @@ class CompileReport:
     """What one :meth:`CapabilityCompiler.compile` call did.
 
     ``status`` is ``published``, ``failed`` (no rung certified), ``refused``
-    (the ledger refused a repeat certification) or ``error`` (``error`` says
-    what raised). ``attempts`` has one JSON-ready record per rung, in ladder
-    order, each with an ``outcome`` sentence. ``heldout_block`` records how
-    the evaluator's held-out seeds were chosen.
+    (the ledger refused a certification: its held-out seeds were consumed)
+    or ``error`` (``error`` says what raised). ``attempts`` has one
+    JSON-ready record per rung, in ladder order, each with an ``outcome``
+    sentence and, for built rungs, its ``evaluator_sha256`` and held-out
+    range. ``evaluator`` is the manifest of the rung where the ladder stopped
+    (the published one when published), else of the last rung tried, else
+    the first frozen. ``heldout_block`` records how held-out blocks were
+    chosen and which were skipped as consumed.
     """
 
     capability_id: str
@@ -232,42 +248,71 @@ class CapabilityCompiler:
         if canonical_predicate(evaluator.success_predicate) != canonical_predicate(spec.goal):
             raise ValueError("the evaluator's success predicate is not the spec's goal")
         check_code_identity(evaluator)
+        check_heldout_space(evaluator)
+        consumed = consumed_overlap(read_ledger(self.ledger_path), evaluator)
+        if consumed:
+            raise CertificationRefused(
+                "the supplied evaluator cannot certify: " + describe_consumption(consumed, evaluator)
+            )
+        held = set(evaluator.heldout_seeds)
+        published = [
+            entry.publication.version for entry in _registry_entries(self.registry, spec.capability_id)
+            if held & set(entry.evaluator.heldout_seeds)
+        ]
+        if published:
+            raise CertificationRefused(
+                f"the supplied evaluator cannot certify: its held-out seeds were consumed by published "
+                f"{spec.capability_id} version(s) {published}; freeze it on an unconsumed block"
+            )
 
-    def _fresh_evaluator(
-        self, spec: CapabilitySpec, candidate_programs: Sequence[str]
-    ) -> tuple[EvaluatorManifest, dict[str, Any]]:
-        """Freeze an evaluator on the first held-out block no other program consumed."""
+    def _consumed(self, capability_id: str) -> list[tuple[frozenset[int], str]]:
+        consumed = list(consumed_heldout(self.ledger_path, capability_id))
+        consumed += [
+            (frozenset(entry.evaluator.heldout_seeds), entry.program.sha256)
+            for entry in _registry_entries(self.registry, capability_id)
+        ]
+        return consumed
+
+    def _assign_blocks(
+        self, spec: CapabilitySpec, count: int
+    ) -> tuple[list[EvaluatorManifest], dict[str, Any]]:
+        """Freeze ``count`` manifests on the first fully unconsumed, distinct
+        held-out blocks (one per built rung)."""
 
         base = int(self.evaluator_options.get("base_seed", 1000))
         heldout = int(self.evaluator_options.get("heldout", 20))
-        consumed = list(consumed_heldout(self.ledger_path, spec.capability_id))
-        consumed += [
-            (frozenset(entry.evaluator.heldout_seeds), entry.program.sha256)
-            for entry in _registry_entries(self.registry, spec.capability_id)
-        ]
-        candidates = set(candidate_programs)
-        skipped = []
+        consumed = self._consumed(spec.capability_id)
+        used = {seed for seeds, _ in consumed for seed in seeds}
+        manifests: list[EvaluatorManifest] = []
+        blocks: list[int] = []
+        skipped: list[dict[str, Any]] = []
         block = 0
-        while True:
+        while len(manifests) < count:
             seeds = set(heldout_block_seeds(base, heldout, block))
-            others = sorted({program for used, program in consumed if used & seeds and program not in candidates})
-            if not others:
-                break
-            skipped.append({"block": block, "first_seed": min(seeds), "consumed_by_programs": others})
+            if seeds & used:
+                skipped.append(
+                    {
+                        "block": block,
+                        "first_seed": min(seeds),
+                        "consumed_by_programs": sorted({p for s, p in consumed if s & seeds}),
+                    }
+                )
+            else:
+                manifests.append(freeze_evaluator(spec, heldout_block=block, **self.evaluator_options))
+                blocks.append(block)
             block += 1
-        evaluator = freeze_evaluator(spec, heldout_block=block, **self.evaluator_options)
         info = {
             "supplied": False,
-            "block": block,
-            "first_seed": evaluator.heldout_seeds[0],
-            "count": len(evaluator.heldout_seeds),
+            "blocks": blocks,
+            "count": heldout,
             "skipped_blocks": skipped,
             "reason": (
-                "default block" if not skipped
-                else f"blocks {[s['block'] for s in skipped]} were consumed by other programs"
+                "first unconsumed blocks" if not skipped
+                else f"blocks {[s['block'] for s in skipped]} hold seeds already consumed for "
+                f"{spec.capability_id}"
             ),
         }
-        return evaluator, info
+        return manifests, info
 
     # -- compiling -----------------------------------------------------------
 
@@ -280,9 +325,12 @@ class CapabilityCompiler:
     ) -> CompileReport:
         """Compile ``spec`` against ``model`` (see the module doc).
 
-        Raises only for caller errors found before anything runs (a workcell
+        Raises only for caller errors found before anything runs: a workcell
         mismatch, or a supplied evaluator that does not fit the spec or the
-        current code); everything later is recorded in the report.
+        current code (``ValueError`` / :class:`CertificationRefused`) or whose
+        held-out seeds are already consumed or lie below the held-out floor
+        (:class:`CertificationRefused`). Everything later is recorded in the
+        report.
         """
 
         started = time.perf_counter()
@@ -301,6 +349,7 @@ class CapabilityCompiler:
         chosen: CapabilityProgram | None = None
         block: dict[str, Any] | None = None
         current: dict[str, Any] | None = None
+        shown: EvaluatorManifest | None = evaluator  # the evaluator the report shows
         try:
             for backend in self.backends:
                 current = {"backend": backend.name, "backend_id": backend.backend_id}
@@ -311,14 +360,20 @@ class CapabilityCompiler:
             current = None
 
             if evaluator is None:
-                evaluator, block = self._fresh_evaluator(spec, [p.sha256 for _, p in built])
+                manifests, block = self._assign_blocks(spec, len(built))
             else:
+                manifests = [evaluator] * len(built)
                 block = {"supplied": True, "first_seed": evaluator.heldout_seeds[0],
                          "count": len(evaluator.heldout_seeds)}
+            for (attempt, _), manifest in zip(built, manifests):
+                attempt["evaluator_sha256"] = manifest.sha256
+                attempt["heldout"] = {"first_seed": manifest.heldout_seeds[0], "count": len(manifest.heldout_seeds)}
+            if manifests:
+                shown = manifests[0]
 
-            for position, (attempt, program) in enumerate(built):
-                current = attempt
-                outcome, publication, certificate = self._climb(spec, evaluator, attempt, program)
+            for position, ((attempt, program), manifest) in enumerate(zip(built, manifests)):
+                current, shown = attempt, manifest
+                outcome, publication, certificate = self._climb(spec, manifest, attempt, program)
                 if outcome == "next":  # recorded on the attempt; escalate
                     certificate = None
                     continue
@@ -335,14 +390,14 @@ class CapabilityCompiler:
             publication = None
 
         stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
-        tag = "unfrozen" if evaluator is None else evaluator.sha256[:8]
+        tag = "unfrozen" if shown is None else shown.sha256[:8]
         report_path = self.reports_root / f"{stamp}-{spec.capability_id}-{tag}.json"
         report = CompileReport(
             capability_id=spec.capability_id,
             spec_sha256=spec.sha256,
             functional_model_id=model.model_id,
             functional_model_sha256=model.sha256,
-            evaluator=evaluator,
+            evaluator=shown,
             attempts=tuple(attempts),
             status=status,
             publication=publication,
@@ -471,20 +526,75 @@ def _judge(spec: CapabilitySpec, program: CapabilityProgram, result: Any) -> tup
     return success, f"{message} [proof class {PROOF_CLASS_SIMULATION}, backend {program.backend_id}]"
 
 
-def execute_once(payload: Sequence[Any]) -> tuple[bool, str, dict[str, Any], dict[str, Any], float]:
-    """Run ``(program_json, spec_json, seed | None, perturbations | None)`` once
-    in a fresh lab; top level so a child process can run it."""
+def seeded_perturbations(
+    program: CapabilityProgram,
+    spec: CapabilitySpec,
+    seed: int,
+    *,
+    registry: CapabilityRegistry | None,
+    ledger_path: Path | None,
+) -> Mapping[str, float]:
+    """Check a seeded (development) run and return its perturbations.
 
-    program_json, spec_json, seed, perturbations = payload
+    Raises ``ValueError`` for a seed outside ``[0, HELDOUT_SEED_FLOOR)``
+    (always checked), without a registry or ledger to check against, and for
+    any held-out seed the ledger or registry records for the capability. Perturbations are those of
+    the evaluator that certified ``program`` (registry, by program hash), else
+    :data:`DEFAULT_PERTURBATIONS`.
+    """
+
+    if seed < 0 or seed >= HELDOUT_SEED_FLOOR:
+        raise ValueError(
+            f"seed {seed} lies in the held-out seed space (>= {HELDOUT_SEED_FLOOR}) or below 0; "
+            "seeded runs take development seeds"
+        )
+    if registry is None and ledger_path is None:
+        raise ValueError(
+            "a seeded run needs a registry or certification ledger to check held-out seeds against"
+        )
+    held: set[int] = set()
+    if ledger_path is not None:
+        held |= recorded_heldout_seeds(Path(ledger_path), spec.capability_id)
+    evaluator = None
+    for entry in _registry_entries(registry, spec.capability_id):
+        held |= set(entry.evaluator.heldout_seeds)
+        if entry.program.sha256 == program.sha256:
+            evaluator = entry.evaluator
+    if seed in held:
+        raise ValueError(f"seed {seed} is a held-out certification seed of {spec.capability_id}")
+    return DEFAULT_PERTURBATIONS if evaluator is None else evaluator.perturbations
+
+
+def execute_once(payload: Mapping[str, Any]) -> tuple[bool, str, dict[str, Any], dict[str, Any], float]:
+    """Run a program once in a fresh lab; top level so a child process can run it.
+
+    ``payload``: ``{"program": <program JSON>, "spec": <spec JSON>, "seed":
+    int | None, "ledger_path": str | None, "registry_root": str | None}``. A
+    seeded run passes :func:`seeded_perturbations` here too (it raises
+    ``ValueError`` for held-out or unchecked seeds), whoever calls this.
+    """
+
     started = time.perf_counter()
-    program = CapabilityProgram.from_json(program_json)
-    spec = CapabilitySpec.from_json(spec_json)
+    program = CapabilityProgram.from_json(payload["program"])
+    spec = CapabilitySpec.from_json(payload["spec"])
+    if program.capability_id != spec.capability_id:
+        raise ValueError(f"program is for {program.capability_id}, not {spec.capability_id}")
+    seed = payload.get("seed")
+    perturbations: Mapping[str, float] = {}
+    if seed is not None:
+        seed = int(seed)
+        root, ledger = payload.get("registry_root"), payload.get("ledger_path")
+        perturbations = seeded_perturbations(
+            program, spec, seed,
+            registry=None if root is None else CapabilityRegistry(Path(root)),
+            ledger_path=None if ledger is None else Path(ledger),
+        )
     backend = backend_for_program(program)
     lab = CapabilityLab(arm=str(program.body.get("arm", "left")))
     if seed is None:
         lab.reset()
     else:
-        lab.reset(int(seed), dict(perturbations or {}))
+        lab.reset(seed, dict(perturbations))
     trial_seed = 0 if seed is None else int(seed)
     device = SimArmDevice(lab)
     kinematics = ArmKinematics(lab.model, lab.arm)
@@ -538,30 +648,6 @@ class SimulationExecutor:
         self.memory_limit_bytes = memory_limit_bytes
         self.isolate_all = bool(isolate_all)
 
-    def _seeded_perturbations(
-        self, program: CapabilityProgram, spec: CapabilitySpec, seed: int
-    ) -> Mapping[str, float]:
-        if self.registry is None and self.ledger_path is None:
-            raise ValueError(
-                "a seeded run needs a registry or certification ledger to check held-out seeds against"
-            )
-        if seed < 0 or seed >= HELDOUT_SEED_FLOOR:
-            raise ValueError(
-                f"seed {seed} lies in the held-out seed space (>= {HELDOUT_SEED_FLOOR}); "
-                "seeded runs take development seeds"
-            )
-        held: set[int] = set()
-        if self.ledger_path is not None:
-            held |= recorded_heldout_seeds(self.ledger_path, spec.capability_id)
-        evaluator = None
-        for entry in _registry_entries(self.registry, spec.capability_id):
-            held |= set(entry.evaluator.heldout_seeds)
-            if entry.program.sha256 == program.sha256:
-                evaluator = entry.evaluator
-        if seed in held:
-            raise ValueError(f"seed {seed} is a held-out certification seed of {spec.capability_id}")
-        return DEFAULT_PERTURBATIONS if evaluator is None else evaluator.perturbations
-
     def __call__(
         self,
         program: CapabilityProgram,
@@ -573,11 +659,16 @@ class SimulationExecutor:
         started = time.perf_counter()
         if program.capability_id != spec.capability_id:
             raise ValueError(f"program is for {program.capability_id}, not {spec.capability_id}")
-        perturbations = None
-        if seed is not None:
+        if seed is not None:  # checked here so refusals raise to the caller; execute_once re-checks
             seed = int(seed)
-            perturbations = dict(self._seeded_perturbations(program, spec, seed))
-        payload = (program.to_json(), spec.to_json(), seed, perturbations)
+            seeded_perturbations(program, spec, seed, registry=self.registry, ledger_path=self.ledger_path)
+        payload = {
+            "program": program.to_json(),
+            "spec": spec.to_json(),
+            "seed": seed,
+            "ledger_path": None if self.ledger_path is None else str(self.ledger_path),
+            "registry_root": None if self.registry is None else str(self.registry.root),
+        }
         if not (self.isolate_all or program.backend_id == "agent_program"):
             return execute_once(payload)
         outcome = run_isolated(
@@ -620,4 +711,5 @@ __all__ = [
     "certificate_summary",
     "execute_once",
     "make_executor",
+    "seeded_perturbations",
 ]
