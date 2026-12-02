@@ -139,6 +139,13 @@ def build_parser() -> argparse.ArgumentParser:
     )
     render.add_argument("--scan-overlay", action="store_true")
 
+    registration = subparsers.add_parser("bench-registration", help="audit archived board pitch and static wrist reprojection")
+    registration.add_argument("--evidence-root", type=Path, required=True)
+    registration.add_argument("--output-directory", type=Path, required=True)
+    wrist_grid = subparsers.add_parser("bench-wrist-grid", help="project a December board coordinate into native wrist pixels")
+    wrist_grid.add_argument("--observed", nargs=6, type=float, required=True, help="five encoder angles in degrees and jaw percentage")
+    wrist_grid.add_argument("--grid", nargs=2, type=float, action="append", required=True, metavar=("FILE", "RANK"))
+
     bench_replay = subparsers.add_parser("bench-replay", help="evaluate the December bench against retained local recordings")
     bench_replay.add_argument("--evidence-root", type=Path, required=True)
     bench_replay.add_argument("--output-directory", type=Path, required=True)
@@ -1353,6 +1360,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         return int(report["exit_code"])
     if args.command == "fetch-polycam":
         print(json.dumps(fetch_capture(), indent=2, sort_keys=True))
+        return 0
+    if args.command == "bench-wrist-grid":
+        from .bench_wrist_grid import WristGrid
+
+        pixels = WristGrid.retained().project_grid(args.observed, args.grid)
+        print(json.dumps([{"file_rank": xy, "native_px": uv.tolist(),
+                           "in_frame": bool(0 <= uv[0] < 1280 and 0 <= uv[1] < 720)}
+                          for xy, uv in zip(args.grid, pixels, strict=True)], indent=2))
+        return 0
+    if args.command == "bench-registration":
+        from .bench_registration import evaluate
+
+        result = evaluate(args.evidence_root, args.output_directory)
+        print(json.dumps(result["wrist"]["summary"], indent=2))
         return 0
     if args.command == "bench-replay":
         from .bench_evaluate import check_regression, evaluate

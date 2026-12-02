@@ -8,7 +8,8 @@ import numpy as np
 
 from .bench_evidence import B1, SURVEY, logitech_pads, wrist_landmarks
 from .bench_replay import addresses
-from .bench_scene import PROFILE, pose, project, rotvec_pose
+from .bench_scene import PROFILE, project, rotvec_pose
+from .bench_wrist_grid import WristGrid, survey_wrist_profile
 
 
 class OldBundle:
@@ -17,25 +18,12 @@ class OldBundle:
     def __init__(self, evidence, model):
         self.p = np.array(evidence.json(SURVEY + "bundle.json")["params"])
         self.fixed = evidence.json(B1 + "board-pose-fit.json")
-        self.data = mujoco.MjData(model)
-        self.qadr = addresses(model)[0]
+        self.wrist = WristGrid(model, survey_wrist_profile(self.p))
 
     def features(self, q, board_points_m=None):
         v = self.p
-        deg = np.array(q, dtype=float)
-        deg[1:4] += v[17:20]
-        self.data.qpos[self.qadr] = (
-            deg * np.r_[np.full(5, np.pi / 180), 0.0191986]
-            + np.r_[np.zeros(5), -0.17453]
-        )
-        mujoco.mj_kinematics(self.data.model, self.data)
-        tool = self.data.body("left_gripper")
-        tool_board = rotvec_pose(v[:6]) @ pose(
-            tool.xmat.reshape(3, 3), 1000 * tool.xpos
-        )
-        cv_board = rotvec_pose(v[6:12]) @ np.linalg.inv(tool_board)
-        k = np.array([[v[12], 0, 640], [0, v[12], 360], [0, 0, 1.0]])
-        dist = np.r_[v[13:15], 0.0, 0.0, 0.0]
+        cv_board = self.wrist.camera_from_board(q)
+        k, dist = self.wrist.k, self.wrist.dist
         rays = cv2.undistortPoints(
             np.array([[[407.0, 339.0]], [[413.0, 573.0]]]), k, dist
         )[:, 0]
@@ -53,10 +41,7 @@ class OldBundle:
         if board_points_m is not None:
             # Old source points are millimetres on a 44.45 mm-pitch grid.
             xyz = board_points_m * (44.45 / 0.0405)
-            pts = xyz @ cv_board[:3, :3].T + cv_board[:3, 3]
-            out["bench_wrist"] = cv2.projectPoints(
-                pts, np.zeros(3), np.zeros(3), k, dist
-            )[0][:, 0]
+            out["bench_wrist"] = self.wrist.project_points(cv_board, xyz)
         return out
 
 
