@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import time
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
@@ -250,6 +251,103 @@ def test_slide_on_the_switch_sets_then_resets_lamp_c(rig):
     assert not any(off.channels_after[lamp] for lamp in ("lamp_a", "lamp_b"))
 
 
+class _ProtocolPlanner:
+    """Only the MotionPlanner protocol (what MoveItPlanner offers), backed by
+    the MuJoCo planner; ``hook`` adds the optional ``set_scene_qpos``."""
+
+    def __init__(self, inner: MujocoPlanner) -> None:
+        self._inner = inner
+        self.planner_id = inner.planner_id
+
+    def plan_to_joint(self, *args, **kwargs):
+        return self._inner.plan_to_joint(*args, **kwargs)
+
+    def plan_to_pose(self, *args, **kwargs):
+        return self._inner.plan_to_pose(*args, **kwargs)
+
+    def plan_cartesian(self, *args, **kwargs):
+        return self._inner.plan_cartesian(*args, **kwargs)
+
+
+class _HookedPlanner(_ProtocolPlanner):
+    def __init__(self, inner: MujocoPlanner) -> None:
+        super().__init__(inner)
+        self.scenes: list[np.ndarray] = []
+
+    def set_scene_qpos(self, qpos):
+        self.scenes.append(np.array(qpos, dtype=float))
+        self._inner.set_scene_qpos(qpos)
+
+
+@pytest.mark.parametrize("planner_class", [_ProtocolPlanner, _HookedPlanner], ids=["protocol", "hook"])
+def test_slides_need_only_the_planner_protocol(rig, planner_class):
+    """A slide (approach roll seed, zero-margin lower check) uses checkers the
+    action owns, never a MuJoCo-planner-only method, so the MoveIt rung can
+    run slide programs; the optional hook receives the moved switch."""
+
+    from sim2claw.capability.types import MotionPlanner
+
+    planner = planner_class(MujocoPlanner(rig.lab.model, arms=(rig.lab.arm,), seed=0))
+    assert isinstance(planner, MotionPlanner) and not hasattr(planner, "checker")
+    candidate = rig.candidate("element_4")
+    long_axis = rig.long_axis()
+    on = execute_action(rig.device, planner, rig.kinematics, candidate, slide_action(candidate, long_axis))
+    assert on.success, on.message
+    assert on.channels_after["lamp_c"] and on.disallowed_contacts == ()
+    assert on.stages[0]["slide_roll"]["aligned"]
+    moved = rig.candidate("element_4")
+    off = execute_action(rig.device, planner, rig.kinematics, moved, slide_action(moved, -long_axis))
+    assert off.success, off.message
+    assert not off.channels_after["lamp_c"] and off.disallowed_contacts == ()
+    if planner_class is _HookedPlanner:
+        arm = [rig.lab.model.jnt_qposadr[rig.lab.model.joint(n).id] for n in rig.kinematics.joint_names]
+        others = np.ones(rig.lab.model.nq, dtype=bool)
+        others[arm] = False
+        moved_by = [float(np.max(np.abs(q[others] - planner.scenes[0][others]))) for q in planner.scenes]
+        assert len(planner.scenes) >= 4 and max(moved_by) > 0.01  # the switch slid ~16 mm
+
+
+def test_a_tool_line_first_realigns_a_tilted_axis_in_place(rig, monkeypatch):
+    """A configuration from another planner (MoveIt holds the axis only to
+    0.15 rad in Cartesian moves) starts a tool line with an in-place
+    re-alignment instead of a joint jump in the line's first millimetre."""
+
+    candidate = rig.candidate("element_4")
+    run = primitives_module._ActionRun(
+        rig.device, rig.planner, rig.kinematics, candidate,
+        slide_action(candidate, rig.long_axis()), correction_iterations=2, seed=0,
+    )
+    point = np.asarray(candidate.position) + 0.005 * np.asarray(candidate.normal)
+    tilted_axis = np.array([0.0, math.sin(0.14), -math.cos(0.14)])
+    # The five-joint arm cannot tilt the axis every way; the best attempt holds
+    # the point exactly with a tilted axis, which is all this needs.
+    solved = rig.kinematics.ik(point, approach_axis=tilted_axis, q_seed=run.q_cmd, restarts=8, axis_tol_rad=0.02)
+    assert solved.position_error_m < 1e-6
+    tilt = lambda q: math.acos(float(np.clip(rig.kinematics.tool_axis(q) @ DOWN, -1.0, 1.0)))  # noqa: E731
+    assert tilt(solved.q) > primitives_module.LINE_REALIGN_TOLERANCE_RAD
+    run.q_cmd = solved.q
+    start = rig.kinematics.fk(solved.q)[0]
+    end = start + 0.006 * DOWN
+    trajectory, problem = run.line_trajectory(start, end, DOWN)
+    assert problem == "" and trajectory is not None
+    first = np.asarray(trajectory.points[0].positions)
+    assert np.linalg.norm(rig.kinematics.fk(first)[0] - start) < 2e-4  # the tool point stays put
+    assert tilt(first) < 0.01
+    jump = float(np.max(np.abs(first - solved.q)))
+    assert trajectory.points[0].time_from_start_s >= jump / primitives_module.LINE_MAX_JOINT_SPEED_RAD_S - 1e-9
+    steps = np.abs(np.diff(trajectory.positions_array(), axis=0))
+    assert steps.max() <= primitives_module.LINE_MAX_JOINT_JUMP_RAD
+    # An aligned start gets no extra point.
+    run.q_cmd = first
+    aligned, _ = run.line_trajectory(start, end, DOWN)
+    assert len(aligned.points) == len(trajectory.points) - 1
+    # A re-alignment that needs too large a joint jump is refused.
+    run.q_cmd = solved.q
+    monkeypatch.setattr(primitives_module, "LINE_MAX_REALIGN_JUMP_RAD", 0.01)
+    refused, problem = run.line_trajectory(start, end, DOWN)
+    assert refused is None and "re-aligning the tool axis" in problem
+
+
 def test_rigid_contacts_end_blocked_not_failed(rig):
     switch = rig.candidate("element_4")
     pressed = rig.act(switch, press_action(switch))
@@ -489,6 +587,41 @@ def test_discovery_code_does_not_read_wiring_or_element_types():
         source = Path(module.__file__).read_text()
         found = [token for token in forbidden if token in source]
         assert not found, (module.__name__, found)
+
+
+class _OneElementLab(CapabilityLab):
+    def interface_candidates(self):
+        return tuple(c for c in super().interface_candidates() if c.element_id == "element_3")
+
+
+@dataclass(frozen=True)
+class _HangsInWorkers:
+    """A lab factory that never returns in a worker process (the parent's
+    probe still gets a lab)."""
+
+    parent_pid: int
+
+    def __call__(self) -> CapabilityLab:
+        if os.getpid() != self.parent_pid:
+            time.sleep(300)
+        return _OneElementLab()
+
+
+def test_a_series_that_hangs_is_recorded_as_failed_not_waited_for():
+    started = time.perf_counter()
+    model, report = discover_with_report(
+        _HangsInWorkers(os.getpid()), seed=0, workers=2, series_timeout_s=2.0
+    )
+    wall = time.perf_counter() - started
+    assert wall < 90  # one round of two 2 s series, plus worker start-up
+    assert [(s["element_id"], s["family"]) for s in report.series] == [("element_3", "press"), ("element_3", "slide")]
+    assert all(s["error"].startswith("series timeout: no result within 2 s") for s in report.series)
+    assert [e.action.kind for e in model.elements] == ["press", "slide", "slide"]
+    for element in model.elements:
+        assert element.evidence and not any(trial["success"] for trial in element.evidence)
+        assert all("series timeout" in trial["message"] for trial in element.evidence)
+    with pytest.raises(ValueError, match="series_timeout_s"):
+        discover(CapabilityLab, workers=2, series_timeout_s=0)
 
 
 def test_discover_needs_a_picklable_factory_for_workers():

@@ -20,9 +20,14 @@ fresh lab so state carries from trial to trial:
   (``slides_per_direction`` trials each way), :data:`SLIDE_TRAVEL_M` of
   travel, engaging the element's side at :func:`press_depth_m` below its top.
 
-Different series run in parallel worker processes
-(``concurrent.futures.ProcessPoolExecutor``, spawn context), each with a
-fresh lab from ``lab_factory`` and a seed derived from ``seed``.
+Different series run in parallel ``spawn`` worker processes (the
+evaluator's :func:`~sim2claw.capability.evaluator.run_isolated`), each with
+a fresh lab from ``lab_factory`` and a seed derived from ``seed``. Each
+series has a wall-clock limit (``series_timeout_s``, default
+:data:`SERIES_TIMEOUT_S`); a series that exceeds it, exceeds the worker
+memory limit or loses its worker is recorded as a failed series (every trial
+failed, the reason kept) instead of stalling discovery. With ``workers=1``
+series run in this process, without those limits.
 
 Press-depth rule (:func:`press_depth_m`). Nothing says how far an unknown
 element travels, so presses assume the nominal :data:`NOMINAL_PRESS_TRAVEL_M`
@@ -60,9 +65,7 @@ Proof class: simulation. Nothing here reaches hardware.
 
 from __future__ import annotations
 
-import concurrent.futures
 import math
-import multiprocessing
 import pickle
 import time
 import traceback
@@ -87,6 +90,8 @@ from .spec import (
 NOMINAL_PRESS_TRAVEL_M = 0.006
 PRESS_DEPTH_FRACTION = 0.6
 SLIDE_TRAVEL_M = 0.012
+# Wall-clock limit of one series in a worker process (a series takes seconds).
+SERIES_TIMEOUT_S = 300.0
 ALL_CHANNELS = "*"
 EFFECT_KINDS = ("momentary", "toggle", "set", "reset", "none")
 
@@ -377,6 +382,7 @@ def discover(
     presses: int = 3,
     slides_per_direction: int = 2,
     workers: int = 4,
+    series_timeout_s: float = SERIES_TIMEOUT_S,
 ) -> FunctionalModel:
     """Act on every candidate and build a functional model (module doc).
 
@@ -396,6 +402,7 @@ def discover(
         presses=presses,
         slides_per_direction=slides_per_direction,
         workers=workers,
+        series_timeout_s=series_timeout_s,
     )[0]
 
 
@@ -406,6 +413,7 @@ def discover_with_report(
     presses: int = 3,
     slides_per_direction: int = 2,
     workers: int = 4,
+    series_timeout_s: float = SERIES_TIMEOUT_S,
 ) -> tuple[FunctionalModel, DiscoveryReport]:
     """:func:`discover`, plus a :class:`DiscoveryReport` of wall-clock timings."""
 
@@ -414,6 +422,8 @@ def discover_with_report(
         raise ValueError("presses and slides_per_direction must be at least 1")
     if workers < 1:
         raise ValueError("workers must be at least 1")
+    if not (math.isfinite(series_timeout_s) and series_timeout_s > 0):
+        raise ValueError("series_timeout_s must be finite and positive")
     probe = lab_factory()
     candidates = tuple(probe.interface_candidates())
     channels = tuple(observable_channels(probe.observe()))
@@ -444,11 +454,13 @@ def discover_with_report(
                 "(use a top-level function, a class or functools.partial); "
                 f"or pass workers=1: {exc}"
             ) from None
-        context = multiprocessing.get_context("spawn")
-        with concurrent.futures.ProcessPoolExecutor(
-            max_workers=pool_size, mp_context=context
-        ) as pool:
-            results = list(pool.map(run_series, tasks))
+        from .evaluator import run_isolated  # the evaluator imports this module
+
+        outcomes = run_isolated(run_series, tasks, workers=pool_size, timeout_s=float(series_timeout_s))
+        results = [
+            outcome.value if outcome.status == "ok" else _lost_series(task, outcome.status, outcome.message, outcome.wall_s)
+            for task, outcome in zip(tasks, outcomes)
+        ]
     else:
         results = [run_series(task) for task in tasks]
     results.sort(key=lambda result: result["index"])
@@ -503,6 +515,20 @@ def discover_with_report(
     return model, report
 
 
+def _lost_series(task: SeriesTask, status: str, message: str, wall_s: float) -> dict[str, Any]:
+    """A series whose worker gave no result (timeout, memory, died, error)."""
+
+    return {
+        "index": task.index,
+        "element_id": task.element_id,
+        "family": task.family,
+        "seed": task.seed,
+        "trials": [],
+        "error": f"series {status}: {message}",
+        "wall_s": float(wall_s),
+    }
+
+
 def _failed_trial(trial: int, family: str, error: str) -> dict[str, Any]:
     return {
         "trial": trial,
@@ -527,6 +553,7 @@ __all__ = [
     "EFFECT_KINDS",
     "NOMINAL_PRESS_TRAVEL_M",
     "PRESS_DEPTH_FRACTION",
+    "SERIES_TIMEOUT_S",
     "SLIDE_TRAVEL_M",
     "DiscoveryReport",
     "SeriesTask",

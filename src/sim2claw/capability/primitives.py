@@ -19,7 +19,11 @@ the arm through an :class:`~sim2claw.capability.types.ArmDevice`:
   phase is guarded by the device's disallowed-contact monitor, which only
   tolerates contact with the panel's operable elements. A ``lower`` stage
   ends beside the element and must touch nothing, so its entering part is
-  also checked with the planner's zero-margin collision checker first.
+  also checked first with a zero-margin
+  :class:`~sim2claw.capability.planning.kinematics.CollisionChecker` that
+  the action owns (no exempt bodies), so any
+  :class:`~sim2claw.capability.types.MotionPlanner` works here, MoveIt
+  included.
 
 Self-contact. Neither the planner nor the device treats the arm touching
 itself as a collision (a jammed arm just stops short), so every trajectory is
@@ -65,9 +69,16 @@ solution, whose ``lower`` stage is still checked).
 The gripper is never commanded: every trajectory names the five arm joints
 only, so the device holds the gripper at its current command. When the device
 exposes its simulation (``device.lab``, as :class:`SimArmDevice` does), the
-planner's scene and the self-contact checker are synced from the live state
-before every plan or check, so moved elements and the other arm are where
-they really are.
+action's own checkers (self-contact and zero-margin scene contact) are synced
+from the live state before every check, and a planner that offers the
+optional ``set_scene_qpos(qpos)`` hook (see
+:class:`~sim2claw.capability.types.MotionPlanner`; both
+:class:`~sim2claw.capability.planning.MujocoPlanner` and
+:class:`~sim2claw.capability.planning.moveit_planner.MoveItPlanner` do) gets
+the live state before every plan, so moved elements (a slid switch) and the
+other arm are where they really are. A planner without the hook plans
+against whatever scene it was given. Nothing else is required of the planner
+beyond the protocol.
 
 Authority: simulation tier only; nothing here reaches hardware.
 """
@@ -84,7 +95,7 @@ import mujoco
 import numpy as np
 
 from .constraints import ConstraintStage, SolveResult, slide_direction, solve_stage, stages_for
-from .planning.kinematics import ArmKinematics, arm_body_ids
+from .planning.kinematics import ArmKinematics, CollisionChecker, arm_body_ids
 from .spec import ActionPrimitive, InterfaceCandidate
 from .types import ExecutionResult, ExecutionStatus, JointTrajectory, TrajectoryPoint
 
@@ -93,6 +104,13 @@ LINE_STEP_M = 0.001
 LINE_SPEED_M_S = 0.02
 LINE_MAX_JOINT_SPEED_RAD_S = 0.5
 LINE_MAX_JOINT_JUMP_RAD = 0.1
+# A tool line starts by re-aligning the tool axis in place (tool point fixed)
+# when the commanded configuration's axis is further than this from the
+# line's axis, as a configuration from another planner can be (MoveIt's
+# Cartesian moves hold the axis only to the planner's 0.15 rad tolerance);
+# the line IK would otherwise make that whole correction in its first 1 mm.
+LINE_REALIGN_TOLERANCE_RAD = 0.03
+LINE_MAX_REALIGN_JUMP_RAD = 0.3
 STAGE_SETTLE_S = 0.15
 CONTACT_TRACKING_LIMIT_RAD = 0.008
 FREE_TRACKING_LIMIT_RAD = 0.35
@@ -240,6 +258,23 @@ def _self_checker(kinematics: ArmKinematics) -> SelfContactChecker:
     return checker
 
 
+_SCENE_CHECKERS: "weakref.WeakKeyDictionary[ArmKinematics, CollisionChecker]" = (
+    weakref.WeakKeyDictionary()
+)
+
+
+def _scene_checker(kinematics: ArmKinematics) -> CollisionChecker:
+    """One cached zero-margin arm-versus-scene checker per kinematics object
+    (no exempt bodies; the same check the MuJoCo planner validates goals and
+    Cartesian moves with), owned by the action rather than the planner."""
+
+    checker = _SCENE_CHECKERS.get(kinematics)
+    if checker is None:
+        checker = CollisionChecker(kinematics.model, kinematics.arm)
+        _SCENE_CHECKERS[kinematics] = checker
+    return checker
+
+
 class _ActionRun:
     """Mutable state of one :func:`execute_action` call."""
 
@@ -272,6 +307,7 @@ class _ActionRun:
         self.moved = False  # any trajectory reached the device
         self.channels = tuple(observable_channels(device.observe()))
         self.self_checker = _self_checker(kinematics)
+        self.scene_checker = _scene_checker(kinematics)
 
     # -------------------------------------------------------------- reading
     def measured_q(self) -> np.ndarray:
@@ -291,16 +327,22 @@ class _ActionRun:
     def sim_time(self) -> float:
         return float(self.device.joint_state().stamp_s)
 
-    def sync_scene(self) -> None:
+    def sync_scene(self, *, planner: bool = True) -> None:
+        """Sync the action's checkers (and, with ``planner``, the planner's
+        scene through its optional ``set_scene_qpos`` hook) from the live
+        simulation, when the device exposes one."""
+
         lab = getattr(self.device, "lab", None)
         data = getattr(lab, "data", None)
         if data is None:
             return
         qpos = np.asarray(data.qpos)
-        if hasattr(self.planner, "set_scene_qpos"):
+        if planner and hasattr(self.planner, "set_scene_qpos"):
             self.planner.set_scene_qpos(qpos)
         if self.self_checker.model.nq == qpos.size:
             self.self_checker.set_scene_qpos(qpos)
+        if self.scene_checker.model.nq == qpos.size:
+            self.scene_checker.set_scene_qpos(qpos)
 
     # -------------------------------------------------------------- moving
     def execute(
@@ -371,6 +413,11 @@ class _ActionRun:
         :data:`LINE_STEP_M` at :data:`LINE_SPEED_M_S`, slowed so no joint
         exceeds :data:`LINE_MAX_JOINT_SPEED_RAD_S`; the first sample lies in
         the future, so the device interpolates to it from its current command.
+        When the current command's tool axis is more than
+        :data:`LINE_REALIGN_TOLERANCE_RAD` from ``axis``, the line first
+        re-aligns it at ``start`` (one IK point, at most
+        :data:`LINE_MAX_REALIGN_JUMP_RAD` from the command); the callers'
+        self-contact and scene checks cover that point too.
         """
 
         length = float(np.linalg.norm(end - start))
@@ -379,6 +426,21 @@ class _ActionRun:
         q_prev = self.q_cmd
         points = []
         elapsed = 0.0
+        if axis is not None:
+            unit = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+            tilt = math.acos(float(np.clip(self.kin.tool_axis(q_prev) @ unit, -1.0, 1.0)))
+            if tilt > LINE_REALIGN_TOLERANCE_RAD:
+                aligned = self.kin.ik(
+                    start, approach_axis=axis, q_seed=q_prev, restarts=0, pos_tol=2e-4, axis_tol_rad=0.1
+                )
+                if not aligned.success:
+                    return None, f"IK failed re-aligning the tool axis ({tilt:.3f} rad off) at the line start"
+                jump = float(np.max(np.abs(aligned.q - q_prev)))
+                if jump > LINE_MAX_REALIGN_JUMP_RAD:
+                    return None, f"re-aligning the tool axis ({tilt:.3f} rad off) needs a {jump:.3f} rad joint jump"
+                elapsed += max(nominal_dt, jump / LINE_MAX_JOINT_SPEED_RAD_S)
+                points.append(TrajectoryPoint(tuple(aligned.q), elapsed))
+                q_prev = aligned.q
         for k in range(1, steps + 1):
             target = start + (end - start) * (k / steps)
             result = self.kin.ik(
@@ -401,14 +463,14 @@ class _ActionRun:
         return JointTrajectory(self.kin.joint_names, tuple(points)), ""
 
     def self_contacts(self, trajectory: JointTrajectory) -> list[str]:
-        self.sync_scene()
+        self.sync_scene(planner=False)
         return self.self_checker.path_contacts([self.q_cmd, *trajectory.positions_array()])
 
     def scene_contacts(self, trajectory: JointTrajectory) -> list[str]:
-        """Contacts the planner's zero-margin checker finds along ``trajectory``."""
+        """Contacts the action's zero-margin scene checker finds along ``trajectory``."""
 
-        self.sync_scene()
-        checker = self.planner.checker(self.arm)
+        self.sync_scene(planner=False)
+        checker = self.scene_checker
         previous = self.q_cmd
         for q in trajectory.positions_array():
             if not checker.segment_free(previous, q, 0.005, include_start=False):
@@ -708,8 +770,8 @@ class _ActionRun:
         sign = 1.0 if turn * (nudged[roll_index] - base.q[roll_index]) > 0 else -1.0
         angle = math.atan2(float(np.cross(x_axis, wanted) @ z_axis), float(x_axis @ wanted))
         options = sorted((sign * a for a in (angle, angle - math.pi, angle + math.pi)), key=abs)
-        self.sync_scene()
-        checker = self.planner.checker(self.arm)
+        self.sync_scene(planner=False)
+        checker = self.scene_checker
         rejected = []
         for delta in options:
             roll = base.q[roll_index] + delta

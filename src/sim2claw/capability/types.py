@@ -252,6 +252,12 @@ class MotionPlanner(Protocol):
     Positions are world-frame metres of the arm's tool point; an
     ``approach_axis`` is the unit world direction the tool should point along
     (for a downward press, ``(0, 0, -1)``).
+
+    Optional scene hook (not part of the protocol check): a planner may also
+    define ``set_scene_qpos(qpos)``, taking a full ``model.nq`` state of the
+    workcell it plans in; callers that run a live simulation (the action
+    primitives) call it before every plan so moved objects are where they
+    really are. A planner without it plans against the scene it was given.
     """
 
     planner_id: str

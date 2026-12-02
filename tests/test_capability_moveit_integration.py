@@ -150,16 +150,17 @@ def planner(tmp_path_factory, lab):
     domain = random.SystemRandom().randint(62, 101)  # private, inside the portable 0..101 range
     log_path = tmp_path_factory.mktemp("moveit") / "stack.log"
     env = dict(os.environ, ROS_DOMAIN_ID=str(domain), ROS_AUTOMATIC_DISCOVERY_RANGE="LOCALHOST")
-    out_dir = ROS2 / "generated" / f"{WORKCELL}-{ARM}"
+    # A config directory of this run's own: this run's processes are the ones
+    # running its generated configs, which no other run (or human launch) uses.
+    out_dir = Path(os.path.abspath(tmp_path_factory.mktemp("moveit-config")))
     pid_file = out_dir / "move_group.pid"
-    # This run's processes are the ones running its generated configs.
     markers = tuple(str(out_dir / name) for name in ("move_group.yaml", "robot_state_publisher.yaml", "bridge.json"))
-    pid_file.unlink(missing_ok=True)  # never trust a pid file from an earlier run
     not_before = time.time()
     started = time.monotonic()
     with log_path.open("w") as log:
         proc = subprocess.Popen(
-            [str(ROS2 / "launch_moveit.sh"), "--workcell", WORKCELL, "--arm", ARM, "--port", str(port)],
+            [str(ROS2 / "launch_moveit.sh"), "--workcell", WORKCELL, "--arm", ARM, "--port", str(port),
+             "--out", str(out_dir)],
             stdout=log,
             stderr=subprocess.STDOUT,
             start_new_session=True,

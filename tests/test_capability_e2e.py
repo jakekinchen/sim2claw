@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -266,6 +267,53 @@ def test_teardown_identifies_processes_by_config_and_start_time():
     assert launchers.ours(node, not_before, only_pids=[999], table=table) == []
     assert launchers.ours(node, not_before, only_pids=[104], table=table) == [104]
     assert not launchers.is_ours(None, markers, not_before)
+
+
+def test_moveit_stacks_never_share_a_config_directory(tmp_path, monkeypatch):
+    """Teardown recognises a stack's processes by the config paths on their
+    command lines, so every stack generates into a directory of its own and
+    passes it to the launcher (``--out``)."""
+
+    first = launchers.MoveItStack(tmp_path / "logs" / "a.log", port=1)
+    second = launchers.MoveItStack(tmp_path / "logs" / "a.log", port=1)
+    assert first.out_dir != second.out_dir and first.out_dir.is_absolute()
+    assert first.out_dir.parent == tmp_path / "logs"
+    assert all(marker.startswith(str(first.out_dir) + os.sep) for marker in first._markers())
+    assert not set(first._markers()) & set(second._markers())
+    assert first.pid_file == first.out_dir / "move_group.pid"
+    explicit = launchers.MoveItStack(tmp_path / "c.log", port=1, out_dir=tmp_path / "x" / ".." / "cfg")
+    assert explicit.out_dir == tmp_path / "cfg"
+    # A config path of another run (or of a human launch in the shared
+    # default) is not this run's.
+    table = launchers.parse_process_table(
+        f"  201   201 Wed Dec  2 01:00:00 2026     /opt/pixi/move_group --ros-args --params-file {second.out_dir}/move_group.yaml\n"
+        f"  202   202 Wed Dec  2 01:00:00 2026     /opt/pixi/move_group --ros-args --params-file {first.out_dir}/move_group.yaml\n"
+        "  203   203 Wed Dec  2 01:00:00 2026     /opt/pixi/move_group --ros-args --params-file /r/ros2/generated/lab-left/move_group.yaml\n"
+    )
+    not_before = time.mktime(time.strptime("Wed Dec 2 01:00:00 2026", "%a %b %d %H:%M:%S %Y"))
+    assert launchers.ours(first._markers(), not_before, table=table) == [202]
+
+    seen = {}
+    monkeypatch.setattr(launchers, "pixi_environment_ready", lambda environment="default": (True, ""))
+
+    def spawn(self, argv):
+        seen["argv"] = list(argv)
+        raise RuntimeError("not launching in this test")
+
+    monkeypatch.setattr(launchers.MoveItStack, "_spawn", spawn)
+    with pytest.raises(RuntimeError, match="not launching"):
+        first.start()
+    assert seen["argv"][0].endswith("launch_moveit.sh") and seen["argv"][-2:] == ["--out", str(first.out_dir)]
+
+
+def test_launch_moveit_accepts_an_out_directory():
+    script = (Path(__file__).resolve().parents[1] / "ros2" / "launch_moveit.sh").read_text()
+    assert '--out) OUT="$2"' in script and 'OUT="$(cd "$OUT" && pwd)"' in script
+    help_text = subprocess.run(
+        ["bash", str(Path(__file__).resolve().parents[1] / "ros2" / "launch_moveit.sh"), "--help"],
+        capture_output=True, text=True, check=True,
+    ).stdout
+    assert "[--out DIR]" in help_text and "stops all of them" in help_text
 
 
 def test_private_domains_and_free_ports():

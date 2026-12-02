@@ -24,6 +24,16 @@ SHA-256 of its URDF. :meth:`MoveItPlanner.sync_scene` refuses a model whose
 tool site or URDF differs, and :meth:`MoveItPlanner.available` is False once
 the expected tool site is known and the bridge disagrees, so MoveIt's tool
 point can never silently differ from the MuJoCo planner's.
+
+Live scene. :meth:`MoveItPlanner.set_scene_qpos` is the optional
+``MotionPlanner`` scene hook the action primitives call before every plan:
+it re-sends the planning scene for the model of the last
+:meth:`~MoveItPlanner.sync_scene` at the given ``qpos`` whenever a joint other
+than the planned arm's five moved by more than
+:data:`SCENE_RESYNC_TOLERANCE` since the last sync (a slid switch, a pressed
+button that has not returned), so MoveIt never plans against the reset-time
+scene. A refresh that fails makes every later plan fail with the reason
+until a sync succeeds.
 """
 
 from __future__ import annotations
@@ -42,6 +52,9 @@ import numpy as np
 from ..types import JointTrajectory, PlanResult, TrajectoryPoint
 
 ARM_JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
+# A non-arm joint (rad or m; quaternion components of free joints) that moved
+# less than this since the last scene sync does not trigger a new sync.
+SCENE_RESYNC_TOLERANCE = 5e-4
 _LOOPBACK = {"127.0.0.1", "localhost"}
 # The bridge is loopback-only: never route its requests through a proxy taken
 # from the environment (HTTP_PROXY / ALL_PROXY).
@@ -59,8 +72,10 @@ class MoveItPlanner:
     failures (unreachable goal, no path, bridge down) come back as
     ``PlanResult(success=False, ...)``; malformed inputs raise ``ValueError``.
     Call :meth:`sync_scene` before planning so MoveIt sees the workcell's
-    obstacles; ``allowed_bodies`` names scene objects (MuJoCo body names) the
-    arm may touch, such as a button it is meant to press.
+    obstacles, and :meth:`set_scene_qpos` (the optional ``MotionPlanner``
+    scene hook) whenever the scene may have moved since; ``allowed_bodies``
+    names scene objects (MuJoCo body names) the arm may touch, such as a
+    button it is meant to press.
 
     ``tool_site`` (optional) is the tool site the caller plans with, e.g.
     ``"left_press_tip"``; :meth:`sync_scene` sets it (and the URDF hash) from
@@ -98,6 +113,12 @@ class MoveItPlanner:
         self.joint_names = tuple(f"{arm}_{j}" for j in ARM_JOINTS)
         self.expected_tool_site = tool_site
         self.expected_urdf_sha256: str | None = None
+        # The scene of the last successful sync_scene (see set_scene_qpos).
+        self._scene_model: Any | None = None
+        self._scene_mocap: tuple[np.ndarray, np.ndarray] | None = None
+        self._scene_mask: np.ndarray | None = None
+        self._synced_qpos: np.ndarray | None = None
+        self._scene_error: str | None = None
 
     # -- transport ------------------------------------------------------------
 
@@ -210,7 +231,62 @@ class MoveItPlanner:
         )
         if not response.get("success"):
             raise MoveItBridgeError(f"planning scene not applied: {response}")
+        if self._scene_model is not model:
+            arm_adr = [
+                int(model.jnt_qposadr[mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_JOINT, name)])
+                for name in self.joint_names
+            ]
+            mask = np.ones(int(model.nq), dtype=bool)
+            mask[arm_adr] = False
+            self._scene_model, self._scene_mask = model, mask
+        if data is None:
+            self._synced_qpos, self._scene_mocap = None, None
+        else:
+            self._synced_qpos = np.array(data.qpos, dtype=float)
+            self._scene_mocap = (np.array(data.mocap_pos), np.array(data.mocap_quat))
+        self._scene_error = None
         return response
+
+    def set_scene_qpos(self, qpos: Sequence[float]) -> None:
+        """Optional ``MotionPlanner`` hook: make MoveIt's world match ``qpos``.
+
+        ``qpos`` is a full ``model.nq`` state of the model last given to
+        :meth:`sync_scene`. The scene is re-sent (one ``/health`` and one
+        ``/scene`` request) only when a joint other than this arm's five moved
+        by more than :data:`SCENE_RESYNC_TOLERANCE` since the last sync. When
+        there is no synced model yet, or the refresh fails, every later plan
+        fails with the reason (a stale scene is never planned against) until
+        :meth:`sync_scene` succeeds.
+        """
+
+        import mujoco
+
+        model = self._scene_model
+        if model is None:
+            self._scene_error = (
+                "planning scene not refreshed: call sync_scene(model) before planning in a live scene"
+            )
+            return
+        values = np.asarray(qpos, dtype=float).reshape(-1)
+        if values.size != int(model.nq) or not np.all(np.isfinite(values)):
+            raise ValueError(f"qpos needs {int(model.nq)} finite values")
+        mask = self._scene_mask
+        assert mask is not None
+        if (
+            self._scene_error is None
+            and self._synced_qpos is not None
+            and float(np.max(np.abs(values[mask] - self._synced_qpos[mask]), initial=0.0))
+            <= SCENE_RESYNC_TOLERANCE
+        ):
+            return
+        data = mujoco.MjData(model)
+        data.qpos[:] = values
+        if self._scene_mocap is not None:
+            data.mocap_pos[:], data.mocap_quat[:] = self._scene_mocap
+        try:
+            self.sync_scene(model, data)
+        except MoveItBridgeError as exc:
+            self._scene_error = f"planning scene not refreshed: {exc}"
 
     # -- MotionPlanner --------------------------------------------------------
 
@@ -336,6 +412,13 @@ class MoveItPlanner:
 
     def _plan(self, path: str, payload: dict[str, Any]) -> PlanResult:
         started = time.monotonic()
+        if self._scene_error is not None:
+            return PlanResult(
+                success=False,
+                planner_id=self.planner_id,
+                message=self._scene_error,
+                diagnostics={"proof_class": "simulation", "deterministic": False, "bridge_error": True},
+            )
         try:
             response = self._request(path, payload)
         except MoveItBridgeError as exc:
