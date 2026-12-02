@@ -1,0 +1,322 @@
+# Capability stack implementation plan (2026-12-01)
+
+Spec: the user's 2026-12-01 request ("build this entire project") adopting
+Kinex + ROS 2 + MuJoCo + MoveIt + our capability compiler as the minimum
+viable foundation, with three original components: automatic functional
+modeling, automatic capability compilation, and a capability gateway
+(versioned, permissioned MCP tools). Progress is tracked in the claude.ai doc
+"sim2claw Capability Stack — Build Tracker".
+
+Foundation already on branch `capability-stack` (commit 82107b3c):
+`src/sim2claw/capability/{types,spec,registry,identity}.py` and
+`tests/test_capability_foundation.py`. Read those files first; every task
+builds against their contracts and must not change their public API (adding
+helpers is fine; changing a signature needs a ruling from the controller).
+
+## Global Constraints
+
+- Python 3.12, run everything with `uv run --locked ...` from your worktree.
+  Do not add or upgrade Python dependencies (no `uv add`, no edits to
+  `pyproject.toml` / `uv.lock`) unless your task says so.
+- New code lives under `src/sim2claw/capability/`; tests under
+  `tests/test_capability_*.py`. Do not edit other existing modules unless your
+  task names them. Never touch `src/sim2claw/physical_gateway.py`.
+- Authority: everything runs at the `simulation` tier. No camera, serial,
+  servo or physical-motion access. Do not import `sim2claw.physical_gateway`.
+  Any physical request is refused with a message pointing to the reviewed
+  physical gateway procedures.
+- Proof classes stay separate: simulation results are labelled
+  `proof_class: "simulation"` and are never described as physical success.
+- Held-out seeds are frozen in an `EvaluatorManifest` before certification
+  trials and are used only for certification.
+- Generated output goes under `outputs/` or `runs/` (both git-ignored); never
+  commit generated data, receipts, renders or caches.
+- MuJoCo is 3.10 (`mujoco` package). The canonical workcell comes from
+  `sim2claw.current_workcell.build_current_workcell_spec()`; it compiles to two
+  SO-101 arms with prefixed joints/actuators `left_*` / `right_*`
+  (`shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper`),
+  sites `<arm>_baseframe` / `<arm>_gripperframe`, timestep 0.005 s, tabletop
+  top at z ≈ 0.784 m. Left base at world (−0.0105, 0.922, 0.799); the chess
+  board centre is near (−0.085, 0.491). Use `initialize_robot_poses(model, data)`
+  for the parked pose.
+- Tests must be deterministic (seeded) and each test file should run in under
+  ~90 s on this Mac. Do not run the whole repository suite (it takes ~33 min
+  and has ~220 unrelated failures); run your own test files plus
+  `tests/test_capability_foundation.py`.
+- Record every adopted upstream dependency (name, version, source URL, reason)
+  in your report.
+- Commit on your task branch with a clear message ending with
+  `Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>`. Do not push.
+
+## Task 1: Capability lab workcell, interface panel and simulated arm device
+
+Files: `src/sim2claw/capability/lab.py`, `src/sim2claw/capability/sim_device.py`,
+`tests/test_capability_lab.py`.
+
+Build a simulated "capability lab": the canonical workcell plus an unfamiliar
+interface panel the left arm can reach.
+
+1. `build_capability_lab_spec() -> mujoco.MjSpec`: start from
+   `build_current_workcell_spec()` and add:
+   - A panel body `interface_panel` fixed on the tabletop, within comfortable
+     reach of the LEFT arm and clear of the board, pieces and the right arm
+     (start your search near world (0.22, 0.74); choose and document the final
+     pose; verify reachability of every element's press point from above with
+     a quick damped-least-squares IK of your own in the test helpers, and
+     verify zero contacts at reset).
+   - A housing box (about 12 × 8 × 2.5 cm) and four operable elements on its
+     top face, spaced ≥ 3 cm apart:
+     - three push buttons, each a cylinder cap on a slide joint along the
+       housing normal, spring-returned (joint `stiffness` + `springref` +
+       `damping`), travel about 6 mm, cap radius about 9 mm;
+     - one slide switch, a small block on a slide joint along the panel's
+       long axis, travel ±8 mm, held in place by `frictionloss` so it stays
+       where it is pushed.
+   - Three lamps (`lamp_a`, `lamp_b`, `lamp_c`): visual-only geoms
+     (contype=conaffinity=0) on the housing whose rgba the hidden logic sets
+     (dim grey off, bright colour on).
+   - A tool site `<arm>_press_tip` on each arm's gripper at the tip of the
+     fixed jaw (see `grasp.py::_jaw_tip_point` for where the tip is), with the
+     site's +z axis pointing out of the tip. Document the frame.
+2. Hidden wiring (the thing discovery must find out; keep it in a private
+   `_WIRING` constant, never exported, never in candidate data):
+   - element at index 1 (button) → `lamp_a` **momentary**: on while the
+     button is depressed past 50 % of travel;
+   - index 2 (button) → `lamp_b` **toggle**: flips on each press (rising edge
+     past 50 %, re-armed below 25 %);
+   - index 3 (button) → nothing (decoy);
+   - index 4 (switch) → `lamp_c` on when the switch sits past +40 % of its
+     travel toward +axis, off when past −40 %; unchanged in between.
+3. `class CapabilityLab`:
+   - `__init__(self, *, arm: str = "left")` compiles once and keeps `model`,
+     `data`.
+   - `reset(self, seed: int | None = None, perturbations: Mapping[str, float] | None = None) -> dict`:
+     restores the parked pose (`initialize_robot_poses`), gripper closed
+     (pressing uses the closed jaw tip), lamps per wiring defaults; then, with
+     a seeded `numpy.random.default_rng(seed)`, applies optional
+     perturbations: `panel_xy_m` (uniform offset of the panel body in x and y,
+     via `model.body_pos`), `start_joint_rad` (uniform noise on the 5 arm
+     joints), `initial_lamp_state_random` (if > 0: randomize the toggle state
+     and switch position). Returns the observation after `mj_forward`.
+     Unknown perturbation keys raise `ValueError`.
+   - `step(self, n: int = 1)`: `mj_step` n times, updating the hidden logic and
+     lamp rgba after each step.
+   - `observe(self) -> dict`: `{"lamp_a": bool, "lamp_b": bool, "lamp_c": bool,
+     "joint_state": JointState}` (joint state of the lab's arm: 5 arm joints +
+     gripper, prefixed names, positions and velocities, `stamp_s=data.time`).
+   - `observe_rendered(self, renderer: mujoco.Renderer | None = None) -> dict[str, bool]`:
+     render a fixed camera `panel_cam` (add it to the spec, looking down at
+     the panel) and decide each lamp from mean pixel brightness in its
+     projected region. Must agree with `observe()` in tests.
+   - `interface_candidates(self) -> tuple[InterfaceCandidate, ...]`: the four
+     elements as `element_1` … `element_4` in increasing panel-x order, with
+     world press-surface centre, outward normal, extent, and
+     `source="fixture_geometry"`. Nothing about type or wiring.
+   - `tangent_axes(self) -> tuple[tuple[float,float,float], tuple[float,float,float]]`:
+     the panel's two in-plane unit axes (long axis first), so discovery can
+     try slides without being told which element slides.
+   - `disallowed_contacts(self) -> list[str]`: names of current contacts
+     involving any geom of the lab's arm and anything other than the four
+     element caps/blocks (arm self-contacts excluded). Contacts between the
+     arm and the board, pieces, table, housing or lamps are disallowed.
+   - `tool_position(self) -> np.ndarray`: world position of `<arm>_press_tip`.
+4. `class SimArmDevice` (implements `ArmDevice` from `capability.types`):
+   `SimArmDevice(lab: CapabilityLab)`; `arm`, `joint_names` (5 arm + gripper,
+   prefixed), `tier = AuthorityTier.SIMULATION`.
+   - `joint_state()`, `observe()` delegate to the lab.
+   - `execute(trajectory, *, settle_s=0.3, max_tracking_error_rad=0.35)`:
+     reject (status `REJECTED`) names outside `joint_names` or targets outside
+     joint ranges; otherwise drive the position actuators by sampling the
+     trajectory at every physics step, then settle. Abort with `COLLISION` at
+     the first disallowed contact (report names), `ABORTED` if tracking error
+     exceeds the limit. Joints the trajectory omits hold their current
+     command. Record each step's observation channels into
+     `self.last_trace: list[dict]` (time + lamp booleans) so callers can see
+     transient effects (momentary lamps).
+   - `hold(self, seconds: float)`: keep current commands, step, append to trace.
+   - Measure and report (in your report, and as a test assertion with a
+     generous bound) the steady-state tool-tip error from gravity sag at a
+     typical press pose: the SO-101 position actuators are P-only and sag
+     under gravity. Do not add gravity compensation; downstream primitives
+     correct using measured joint state.
+5. Tests: compile + zero contacts at reset; candidates carry no wiring;
+   rendered lamps agree with logical lamps; reset determinism and
+   perturbation effect; each element is physically operable by direct joint
+   manipulation in a test helper (set the button joint past travel → lamp
+   behaviour matches wiring; momentary returns off after release; toggle flips
+   once per press; switch latches); `SimArmDevice` rejects out-of-range and
+   unknown joints, executes a short joint trajectory within tolerance, and
+   aborts with `COLLISION` when driven into the table.
+
+## Task 2: MuJoCo-native classical motion planner
+
+Files: `src/sim2claw/capability/planning/__init__.py`,
+`src/sim2claw/capability/planning/kinematics.py`,
+`src/sim2claw/capability/planning/mujoco_planner.py`,
+`tests/test_capability_planner.py`.
+
+Implements `MotionPlanner` (see `capability/types.py`) on a compiled
+`mujoco.MjModel`, independent of any panel code (tests use the canonical
+workcell, adding obstacles with `MjSpec` in the test).
+
+1. `ArmKinematics(model, arm, tool_site: str | None = None)`: tool site
+   defaults to `<arm>_press_tip` when the model has it, else
+   `<arm>_gripperframe`. Private `MjData`. `joint_names` (5 prefixed arm
+   joints), `limits` (n×2).
+   - `fk(q) -> (position (3,), rotation (3,3))` of the tool site.
+   - `tool_axis(q) -> (3,)`: the tool site's +z axis in world.
+   - `ik(target_position, *, approach_axis=None, q_seed=None, restarts=8, seed=0, pos_tol=1e-3, axis_tol_rad=0.15) -> IKResult`
+     (dataclass: `success, q, position_error_m, axis_error_rad, iterations`):
+     damped least squares on position with approach-axis alignment as a
+     weighted secondary task, joint-limit clamping, deterministic restarts.
+     The SO-101 arm has 5 joints, so full orientation is not reachable;
+     align only the tool axis.
+2. `CollisionChecker(model, arm, *, allowed_bodies: Iterable[str] = (), margin_m=0.0)`:
+   private `MjData` (and a private model copy when `margin_m > 0`, with
+   inflated `geom_margin` for the arm's geoms). `contacts(q, gripper=None) ->
+   list[str]` (pairs involving the arm and anything except its own geoms and
+   bodies in `allowed_bodies`); `is_free(q, gripper=None) -> bool`;
+   `segment_free(q0, q1, resolution_rad=0.02) -> bool`.
+3. `MujocoPlanner(model, *, arms=("left",), allowed_bodies=(), seed=0, max_joint_velocity=1.0, max_joint_acceleration=3.0, cartesian_speed_m_s=0.03)`
+   with `planner_id = "mujoco_rrtconnect_v1"`:
+   - `plan_to_joint`: validate start/goal are within limits and free; try
+     the straight segment; otherwise RRT-Connect in joint space (step 0.15
+     rad, ≤ 4000 iterations, seeded), then shortcut smoothing; time-
+     parameterize with a synchronized trapezoidal profile under the velocity
+     and acceleration limits; output a `JointTrajectory` over the five
+     prefixed arm joints with points every ≤ 0.02 s.
+   - `plan_to_pose`: IK (try several seeds, keep the collision-free solution
+     closest to `q_start`) then `plan_to_joint`.
+   - `plan_cartesian`: straight tool-point lines through the waypoints with IK
+     every ≤ 2 mm (seeded from the previous solution), rejecting joint jumps
+     > 0.2 rad between consecutive samples; collision-checked except for
+     `allowed_bodies`; timed so the tool point moves at
+     `cartesian_speed_m_s`.
+   - Failures return `PlanResult(success=False, message=...)` with
+     diagnostics; never raise for an unreachable goal.
+4. Tests: FK/IK round trip on random reachable configurations (≥ 95 % within
+   1 mm); IK with `approach_axis=(0,0,-1)` reaches a point 5 cm above the
+   tabletop near (0.15, 0.75) with axis error < 0.15 rad; collision checker
+   flags a configuration that puts the gripper into the table; a plan around a
+   box obstacle placed on the straight-line path is collision-free at
+   0.01 rad resolution and respects velocity limits; cartesian line of 3 cm
+   downward tracks within 1.5 mm; determinism (same seed → identical
+   trajectory); unreachable target → `success=False`.
+
+## Task 3: Capability gateway (MCP stdio, loopback REST, permissions)
+
+Files: `src/sim2claw/capability/gateway/__init__.py`,
+`gateway/policy.py`, `gateway/service.py`, `gateway/mcp_stdio.py`,
+`gateway/rest.py`, `tests/test_capability_gateway.py`.
+
+Publishes registry entries (`capability/registry.py`) as tools. It never
+imports compiler or simulation code: execution goes through an injected
+`ProgramExecutor` (see `capability/spec.py`). Use only the standard library.
+
+1. `GatewayPolicy` (`policy.py`): from JSON
+   `{"clients": {"<client_id>": {"allow": ["panel.*"], "tiers": ["simulation"], "max_calls_per_minute": 30}}}`
+   (fnmatch patterns over capability ids). `GatewayPolicy.local_default()`
+   allows client `local` everything at the simulation tier.
+   `decide(client_id, capability_id, tier) -> Decision(allowed: bool, reason: str)`;
+   rate limiting by a sliding 60 s window (inject a clock for tests).
+2. `CapabilityGatewayService(registry, executor, policy, *, receipts_root, audit_log)`:
+   - `list_tools(client_id) -> list[dict]`: for each active registry entry the
+     client may call: `{"name": publication.tool_name, "title": spec.title,
+     "description": <spec description + one line: version, backend, held-out
+     successes/trials, Wilson lower bound, proof class "simulation">,
+     "inputSchema": <spec.input_schema plus an optional "tier" enum
+     ["simulation", "physical"] defaulting to "simulation">,
+     "annotations": {"readOnlyHint": false, "destructiveHint": false,
+     "idempotentHint": false, "openWorldHint": false}}`. Include
+     `"_meta": {"sim2claw/capability_id", "version", "certificate_sha256"}`.
+   - `call_tool(client_id, tool_name, arguments) -> InvocationOutcome`:
+     resolve the tool name to the latest active version with that major;
+     validate arguments against the input schema (types, required,
+     `additionalProperties: false`; implement the subset you need, no new
+     dependency); apply the policy; a `physical` tier request is always
+     refused with message "physical execution requires the reviewed
+     sim2claw physical gateway procedures; this gateway runs simulation only"
+     and never calls the executor. Otherwise run the executor with
+     `seed=None`, write a receipt JSON to `receipts_root/<utc>-<tool>-<rand>.json`
+     (outcome + publication/spec/certificate/program hashes + client id), and
+     return the outcome with `receipt_path`.
+   - Every call (allowed, refused, failed) appends one JSON line to
+     `audit_log`.
+3. `mcp_stdio.py`: `serve(service, *, client_id="local", stdin=sys.stdin, stdout=sys.stdout)`:
+   MCP over newline-delimited JSON-RPC 2.0. Handle `initialize` (accept
+   protocol versions "2025-06-18" and "2025-03-26"; reply with the client's
+   version if supported, else "2025-06-18"; `serverInfo` name
+   `sim2claw-capabilities`; `capabilities: {"tools": {"listChanged": false}}`),
+   `notifications/initialized` (no reply), `ping`, `tools/list`, `tools/call`
+   (result `{"content": [{"type": "text", "text": <outcome JSON>}],
+   "structuredContent": <outcome>, "isError": not success}`; policy refusals
+   are tool results with `isError: true`, unknown tools are JSON-RPC errors
+   -32602). Parse errors → -32700, unknown methods → -32601. Never write
+   anything but protocol messages to stdout (logs go to stderr).
+4. `rest.py`: `make_server(service, host="127.0.0.1", port=0)` returning a
+   `ThreadingHTTPServer`; refuse non-loopback hosts. `GET /v1/tools`,
+   `POST /v1/tools/<tool_name>` (JSON body = arguments), client id from
+   header `X-Sim2claw-Client` (default `local`). JSON responses; 403 for
+   policy refusals, 404 unknown tool, 400 invalid arguments.
+5. Tests: build a temporary registry with two published capabilities using
+   the same pattern as `tests/test_capability_foundation.py::_chain`, inject a
+   fake executor; cover listing filtered by policy, argument validation,
+   physical refusal without executor call, rate limit, receipt and audit
+   content, revoked capability disappears, full MCP session over in-memory
+   streams (initialize → initialized → tools/list → tools/call → ping),
+   error codes, and REST round trip on an ephemeral port.
+
+## Task 4: Digital-twin synchronizer (Real-is-Sim adaptation)
+
+Files: `src/sim2claw/capability/twin.py`, `tests/test_capability_twin.py`.
+
+Real-is-Sim keeps a simulator continuously synchronized with the robot and
+puts it between policies and hardware. Adapt that idea, read-only.
+
+1. Sources: `class JointStateSource(Protocol)` with `poll() -> JointState | None`.
+   Provide `ReplaySource(states: Sequence[JointState])` (yields in order by
+   `stamp_s`, driven by an injected clock) and
+   `SyntheticSource(names, *, amplitude, frequency_hz, noise_rad, dropout_after_s=None, seed)`
+   for tests.
+2. `TwinSynchronizer(model: mujoco.MjModel, arm: str, *, rate_hz=60.0, mode="kinematic", max_age_s=0.1, max_joint_residual_rad=0.05, max_tool_residual_m=0.01, max_extrapolation_s=0.05)`:
+   - `ingest(state)`: store with a monotonic arrival time.
+   - `tick(now_s) -> TwinSample`: kinematic mode sets the twin's arm qpos to
+     the latest observation, linearly extrapolated by its age (capped at
+     `max_extrapolation_s`) using the two latest samples; dynamic mode drives
+     the twin's position actuators toward the observation and steps physics
+     for `1/rate_hz`. Computes joint residual, tool-point residual (FK of
+     twin vs FK of observation) and observation age.
+   - `health() -> dict`: `in_sync` plus the metrics and the reason when false
+     (stale, joint residual, tool residual, no data).
+   - `gate(trajectory) -> tuple[bool, str]`: whether a trajectory may be
+     forwarded: requires `in_sync` and that the trajectory's first point is
+     within `max_joint_residual_rad` of the twin. The synchronizer never
+     forwards anything itself; physical forwarding is out of scope.
+   - `run(source, duration_s, clock) -> list[TwinSample]`: fixed-rate loop
+     over an injected clock (no wall-clock sleeps in tests).
+3. Tests: kinematic tracking of a synthetic sinusoid stays in sync; dropout →
+   stale → `in_sync` false within `max_age_s + 1/rate_hz`; extrapolation
+   reduces residual against a known-velocity signal; an injected constant
+   joint offset beyond the threshold is flagged; dynamic mode tracks within a
+   looser bound; `gate` refuses when out of sync or when the trajectory starts
+   away from the twin. Use the canonical workcell model.
+
+## Task 5: ROS 2 + MoveIt 2 runtime, SO-101 description and planning bridge
+
+(Defined after the ROS 2 research report; see the ledger.)
+
+## Task 6: Functional modeling (discovery) and action primitives
+
+(Defined once Tasks 1 and 2 merge; see the ledger.)
+
+## Task 7: Capability compiler, ReKep-style constraints, evaluator
+
+(Defined once Task 6 merges; see the ledger.)
+
+## Task 8: CLI and Kinex integration
+
+(Defined once Tasks 3 and 7 merge; see the ledger.)
+
+## Task 9: End-to-end demonstration and documentation
+
+(Defined last.)
