@@ -56,6 +56,20 @@ The first command writes the receipt, three marked RGB-D frames, the December ri
 
 The offline CLI passed its per-pose and per-edge regression. Six focused tests passed, including the archived run, a synthetic metric-depth test and an intentionally perturbed wrist score. The generated receipt SHA-256 is `75c9135f0cb5f20765aa361587d289848de9708a82f8e6086505678cb0e4cf85`.
 
-## One measurement for Jake
+## December 1 user-reported playing span
 
-Please give the distance in millimetres along rank 1 of the current board, from the outer playing edge of a1 to the outer playing edge of h1, across all eight colored squares with both wooden borders excluded, to the nearest millimetre. The three working pitches imply spans of 324, 336 and 355.6 mm. A span reading will resolve the primary scale without relying on board identity across dates.
+Jake reported **33 cm long** in response to the request for the span along
+rank 1, from the outer playing edge of a1 to the outer playing edge of h1,
+excluding both wooden borders. Record the report as a nominal **330 mm**.
+The ruler endpoints and rounding to the nearest millimetre are unverified.
+There is no measurement for the perpendicular axis.
+
+If the report covers all eight playing squares, it implies a nominal
+**41.25 mm pitch along rank 1** (330 ÷ 8). This is the user-measurement
+candidate for a separate offline calibration pass. The approximately 42 mm
+result above is the archival depth estimate, 44.45 mm is the original Kinex
+fit input, and 40.5 mm is the frozen December replay pitch.
+
+Confirm the endpoints and measurement precision before using 330 mm as a
+metric fit constraint. A two-axis metric fit also needs an independent
+perpendicular span.
