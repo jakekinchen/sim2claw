@@ -16,8 +16,9 @@ up), ``+x`` is the long axis, parallel to the table's long edge and pointing
 away from the left arm's base, and ``+y`` points toward the table edge the arms
 are clamped to. Elements sit in one row along ``+x`` (``element_1`` has the
 lowest panel-x and is nearest the left base); lamps sit in a second row nearer
-that table edge, and ``panel_cam`` looks back at them from beyond it so a
-pressing arm (which reaches in from ``-x``) does not hide them.
+that table edge, and ``panel_cam`` looks back at them from beyond it, low
+enough to see under a pressing gripper's camera mount. Rendered lamp readings
+report a lamp the arm does hide as ``None`` rather than guessing.
 
 Tool frame (site ``<arm>_press_tip`` on body ``<arm>_gripper``): the distal
 point of the fixed jaw's collision geometry along the jaw axis: 6.1 mm further
@@ -37,7 +38,7 @@ from __future__ import annotations
 
 import math
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, NamedTuple
 
 import mujoco
 import numpy as np
@@ -140,7 +141,9 @@ LAMP_ON_RGBA = {
     "lamp_b": (0.12, 1.0, 0.18, 1.0),
     "lamp_c": (1.0, 0.78, 0.05, 1.0),
 }
-LAMP_BRIGHTNESS_THRESHOLD = 0.6
+LAMP_BRIGHTNESS_THRESHOLD = 0.6  # measured: off 0.29, on 1.00
+LAMP_GEOM_GROUP = 1  # only the lamps use group 1, so it renders them alone
+LAMP_MIN_VISIBLE_FRACTION = 0.5
 
 PERTURBATION_KEYS = ("panel_xy_m", "start_joint_rad", "initial_lamp_state_random")
 
@@ -283,11 +286,14 @@ def build_capability_lab_spec() -> mujoco.MjSpec:
             pos=[offset * LAMP_PITCH_M, LAMP_ROW_Y_M, top_z + LAMP_HALF_HEIGHT_M],
             rgba=list(LAMP_OFF_RGBA),
             material="panel_lamp_material",
+            group=LAMP_GEOM_GROUP,
             contype=0,
             conaffinity=0,
         )
-    eye = np.array([0.0, 0.17, 0.25])
-    target = np.array([0.0, 0.005, top_z])
+    # Low (36 deg) view from beyond the table edge: a pressing gripper's camera
+    # mount hangs >= 4 cm above the lamp row, and this view looks under it.
+    eye = np.array([0.0, 0.22, 0.18])
+    target = np.array([0.0, 0.01, top_z + 0.002])
     panel.add_camera(
         name=PANEL_CAMERA, pos=eye.tolist(), quat=_look_at_quat(eye, target), fovy=40.0
     )
@@ -299,6 +305,14 @@ def _id(model: mujoco.MjModel, kind: mujoco.mjtObj, name: str) -> int:
     if index < 0:
         raise KeyError(f"capability lab model has no {kind.name} named {name!r}")
     return int(index)
+
+
+class ContactPair(NamedTuple):
+    """One disallowed arm contact pair: deepest distance (negative is
+    penetration) and summed normal force over its contact points."""
+
+    distance_m: float
+    normal_force_n: float
 
 
 def _validated_perturbations(
@@ -484,21 +498,44 @@ class CapabilityLab:
 
     def observe_rendered(
         self, renderer: mujoco.Renderer | None = None
-    ) -> dict[str, bool]:
-        """Decide each lamp from the ``panel_cam`` image alone."""
+    ) -> dict[str, bool | None]:
+        """Read each lamp from the ``panel_cam`` image alone.
+
+        Returns ``True`` / ``False`` per lamp, or ``None`` when the lamp is
+        hidden: fewer than :data:`LAMP_MIN_VISIBLE_FRACTION` of the pixels the
+        lamp covers with nothing else drawn still show that lamp in the full
+        scene (segmentation rendering decides which pixels are lamp). A visible
+        lamp is on when the mean per-pixel max channel over its visible pixels,
+        one-pixel-eroded to drop blended edges, exceeds
+        :data:`LAMP_BRIGHTNESS_THRESHOLD`. Pixels of whatever hides a lamp
+        never count. A caller-supplied renderer is left in colour mode.
+        """
 
         own = renderer is None
         if own:
             renderer = mujoco.Renderer(self.model, 240, 320)
         try:
+            renderer.disable_depth_rendering()
+            renderer.disable_segmentation_rendering()
             renderer.update_scene(self.data, camera=PANEL_CAMERA)
             image = renderer.render()
+            renderer.enable_segmentation_rendering()
+            try:
+                segments = renderer.render()
+                lamps_only = mujoco.MjvOption()
+                lamps_only.geomgroup[:] = 0
+                lamps_only.geomgroup[LAMP_GEOM_GROUP] = 1
+                renderer.update_scene(
+                    self.data, camera=PANEL_CAMERA, scene_option=lamps_only
+                )
+                unoccluded = renderer.render()
+            finally:
+                renderer.disable_segmentation_rendering()
         finally:
             if own:
                 renderer.close()
         return {
-            lamp: self._lamp_brightness(image, lamp) > LAMP_BRIGHTNESS_THRESHOLD
-            for lamp in LAMPS
+            lamp: self._read_lamp(image, segments, unoccluded, lamp) for lamp in LAMPS
         }
 
     def interface_candidates(self) -> tuple[InterfaceCandidate, ...]:
@@ -537,10 +574,21 @@ class CapabilityLab:
         )
 
     def disallowed_contacts(self) -> list[str]:
-        """Contacts between the lab arm and anything but an operable element."""
+        """Contacts between the lab arm and anything but an operable element.
+
+        Each is named ``"<arm geom>|<other geom>"``; unnamed geoms appear as
+        ``"<body>/geom<id>"``. Arm self-contacts are not included.
+        """
+
+        return list(self.disallowed_contact_pairs())
+
+    def disallowed_contact_pairs(self) -> dict[str, ContactPair]:
+        """:meth:`disallowed_contacts` mapped to each pair's deepest contact
+        distance and total normal force."""
 
         model, data = self.model, self.data
-        names: list[str] = []
+        pairs: dict[str, ContactPair] = {}
+        wrench = np.zeros(6)
         for index in range(data.ncon):
             contact = data.contact[index]
             in_arm_1 = int(model.geom_bodyid[contact.geom1]) in self._arm_bodies
@@ -553,9 +601,13 @@ class CapabilityLab:
             if other in self._element_geoms:
                 continue
             name = f"{_geom_label(model, arm_geom)}|{_geom_label(model, other)}"
-            if name not in names:
-                names.append(name)
-        return names
+            mujoco.mj_contactForce(model, data, index, wrench)
+            previous = pairs.get(name, ContactPair(math.inf, 0.0))
+            pairs[name] = ContactPair(
+                min(previous.distance_m, float(contact.dist)),
+                previous.normal_force_n + float(wrench[0]),
+            )
+        return pairs
 
     def tool_position(self) -> np.ndarray:
         return np.array(self.data.site_xpos[self._tool_site_id])
@@ -597,24 +649,34 @@ class CapabilityLab:
             return float(size[1]), float(size[0])
         return float(size[2]), float(max(size[0], size[1]))
 
-    def _lamp_brightness(self, image: np.ndarray, lamp: str) -> float:
-        """Mean per-pixel max channel (0..1) inside the lamp's projected disc."""
-
-        model, data = self.model, self.data
-        height, width = image.shape[:2]
+    def _read_lamp(
+        self,
+        image: np.ndarray,
+        segments: np.ndarray,
+        unoccluded: np.ndarray,
+        lamp: str,
+    ) -> bool | None:
         geom = self._lamp_geoms[lamp]
-        rotation = data.cam_xmat[self._camera_id].reshape(3, 3)
-        local = rotation.T @ (data.geom_xpos[geom] - data.cam_xpos[self._camera_id])
-        depth = -local[2]
-        focal = 0.5 * height / math.tan(math.radians(model.cam_fovy[self._camera_id]) / 2.0)
-        u = 0.5 * width + focal * local[0] / depth
-        v = 0.5 * height - focal * local[1] / depth
-        radius = max(1.5, 0.6 * focal * LAMP_RADIUS_M / depth)
-        rows, cols = np.ogrid[:height, :width]
-        mask = (cols + 0.5 - u) ** 2 + (rows + 0.5 - v) ** 2 <= radius**2
-        if not mask.any():
-            return 0.0
-        return float(image[mask].max(axis=1).mean() / 255.0)
+        expected = _segment_mask(unoccluded, geom)
+        visible = _segment_mask(segments, geom)
+        if not expected.any() or visible.sum() < LAMP_MIN_VISIBLE_FRACTION * expected.sum():
+            return None
+        core = _erode(visible)
+        pixels = image[core if core.sum() >= 4 else visible]
+        return bool(pixels.max(axis=1).mean() / 255.0 > LAMP_BRIGHTNESS_THRESHOLD)
+
+
+def _segment_mask(segments: np.ndarray, geom: int) -> np.ndarray:
+    return (segments[..., 0] == geom) & (segments[..., 1] == mujoco.mjtObj.mjOBJ_GEOM)
+
+
+def _erode(mask: np.ndarray) -> np.ndarray:
+    core = mask.copy()
+    core[1:, :] &= mask[:-1, :]
+    core[:-1, :] &= mask[1:, :]
+    core[:, 1:] &= mask[:, :-1]
+    core[:, :-1] &= mask[:, 1:]
+    return core
 
 
 def _is_descendant(model: mujoco.MjModel, body: int, ancestor: int) -> bool:
@@ -636,6 +698,7 @@ def _geom_label(model: mujoco.MjModel, geom: int) -> str:
 __all__ = [
     "CAPABILITY_LAB_ID",
     "CapabilityLab",
+    "ContactPair",
     "GRIPPER_CLOSED_RAD",
     "LAMPS",
     "PANEL_BODY",

@@ -359,6 +359,79 @@ def test_rendered_lamps_agree_with_logical_lamps(lab):
     assert lab.observe_rendered() == _lamps(lab)
 
 
+def test_rendered_lamp_hidden_by_the_arm_reads_none(lab):
+    lab.reset()
+    _drive_element(lab, 2, -BUTTON_TRAVEL_M, 10)
+    lab.step(40)
+    assert _lamps(lab) == {"lamp_a": False, "lamp_b": True, "lamp_c": False}
+    lamp_b = mujoco.mj_name2id(lab.model, mujoco.mjtObj.mjOBJ_GEOM, "lamp_b")
+    _, short_axis = (np.asarray(a) for a in lab.tangent_axes())
+    target = lab.data.geom_xpos[lamp_b] + 0.03 * short_axis + np.array([0.0, 0.0, 0.02])
+    q, _, _ = _press_ik(lab, target)
+    _set_arm(lab, q)  # gripper between panel_cam and lamp_b
+    assert lab.disallowed_contacts() == []
+    renderer = mujoco.Renderer(lab.model, 240, 320)
+    try:
+        assert lab.observe_rendered(renderer) == {
+            "lamp_a": False,
+            "lamp_b": None,
+            "lamp_c": False,
+        }
+        _drive_element(lab, 2, -BUTTON_TRAVEL_M, 10)  # lamp_b off, still hidden
+        lab.step(40)
+        _set_arm(lab, q)
+        assert not lab.observe()["lamp_b"]
+        assert lab.observe_rendered(renderer)["lamp_b"] is None
+    finally:
+        renderer.close()
+
+
+def _press_and_hold(lab, device, index, depth):
+    """Move over an element and press it, leaving the arm pressing."""
+
+    candidate = lab.interface_candidates()[index - 1]
+    surface = np.asarray(candidate.position)
+    normal = np.asarray(candidate.normal)
+    hover, _, _ = _press_ik(lab, surface + 0.03 * normal)
+    pressed, _, _ = _press_ik(lab, surface - depth * normal)
+    assert device.execute(_arm_trajectory(lab, (hover, 1.5))).ok
+    assert device.execute(_arm_trajectory(lab, (pressed, 0.8)), settle_s=0.3).ok
+    return hover
+
+
+def test_rendered_lamps_agree_while_each_element_is_actuated(lab):
+    renderer = mujoco.Renderer(lab.model, 240, 320)
+    device = SimArmDevice(lab)
+    try:
+        for index, depth in ((1, 0.007), (2, 0.007), (3, 0.007), (3, 0.003)):
+            lab.reset()
+            hover = _press_and_hold(lab, device, index, depth)
+            assert lab.observe_rendered(renderer) == _lamps(lab), (index, depth)
+            if index == 1:
+                assert _lamps(lab)["lamp_a"]  # momentary, seen while held
+            assert device.execute(_arm_trajectory(lab, (hover, 0.8))).ok
+            assert lab.observe_rendered(renderer) == _lamps(lab), (index, "released")
+
+        lab.reset()
+        candidate = lab.interface_candidates()[3]
+        surface = np.asarray(candidate.position)
+        normal = np.asarray(candidate.normal)
+        long_axis = np.asarray(lab.tangent_axes()[0])
+        hover, _, _ = _press_ik(lab, surface + 0.03 * normal)
+        assert device.execute(_arm_trajectory(lab, (hover, 1.5))).ok
+        path = []
+        for step, fraction in enumerate(np.linspace(0.0, 1.0, 9)):
+            q, _, _ = _press_ik(lab, surface - 0.001 * normal + 0.018 * fraction * long_axis)
+            path.append((q, 0.8 + 0.25 * step))
+            if step in (0, 4, 8):
+                assert device.execute(_arm_trajectory(lab, *path), settle_s=0.1).ok
+                path = []
+                assert lab.observe_rendered(renderer) == _lamps(lab), ("slide", fraction)
+        assert _lamps(lab)["lamp_c"]
+    finally:
+        renderer.close()
+
+
 # ------------------------------------------------------- reset and perturbation
 def test_reset_is_deterministic_for_a_seed(lab):
     perturbations = {"panel_xy_m": 0.01, "start_joint_rad": 0.05, "initial_lamp_state_random": 1.0}
@@ -510,6 +583,9 @@ def test_device_satisfies_protocol_and_rejects_bad_goals(lab):
     out_of_range = JointTrajectory(("left_elbow_flex",), (TrajectoryPoint((2.0,), 1.0),))
     result = device.execute(out_of_range)
     assert result.status is ExecutionStatus.REJECTED and "range" in result.message
+    empty = JointTrajectory((), (TrajectoryPoint((), 1.0),))
+    result = device.execute(empty)
+    assert result.status is ExecutionStatus.REJECTED and "no joints" in result.message
     assert lab.data.time == 0.0 and device.last_trace == []
     assert result.final_state == device.joint_state()
 
@@ -540,9 +616,9 @@ def test_device_aborts_on_tracking_error(lab):
     assert result.max_tracking_error_rad > 1e-5
 
 
-def test_device_reports_collision_when_driven_into_table(lab):
-    lab.reset()
-    device = SimArmDevice(lab)
+def _drive_into_table(lab: CapabilityLab, device: SimArmDevice):
+    """Hover over element_2, move over bare tabletop, then aim 2 cm into it."""
+
     candidate = lab.interface_candidates()[1]
     surface = np.asarray(candidate.position)
     hover, _, _ = _press_ik(lab, surface + 0.03 * np.asarray(candidate.normal))
@@ -553,6 +629,13 @@ def test_device_reports_collision_when_driven_into_table(lab):
     below, position_error, _ = _press_ik(lab, spot + np.array([0.0, 0.0, -0.02]))
     assert position_error < 1e-3
     result = device.execute(_arm_trajectory(lab, (hover, 1.5), (above, 2.5), (below, 3.5)))
+    return result, spot, above, below
+
+
+def test_device_reports_collision_when_driven_into_table(lab):
+    lab.reset()
+    device = SimArmDevice(lab)
+    result, spot, _, _ = _drive_into_table(lab, device)
     assert result.status is ExecutionStatus.COLLISION
     assert any(name.endswith("|tabletop") for name in result.disallowed_contacts)
     assert 2.5 < lab.data.time < 3.5
@@ -560,6 +643,40 @@ def test_device_reports_collision_when_driven_into_table(lab):
     # The arm stops where it hit instead of pushing on to the goal.
     lab.step(100)
     assert lab.tool_position()[2] > spot[2] - 0.003
+
+
+def test_device_recovers_from_a_collision_by_retreating(lab):
+    lab.reset()
+    device = SimArmDevice(lab)
+    result, _, above, below = _drive_into_table(lab, device)
+    assert result.status is ExecutionStatus.COLLISION
+    assert lab.disallowed_contacts()  # still touching the table
+    # Pushing further into a tolerated contact is still a collision ...
+    deeper = device.execute(_arm_trajectory(lab, (below, 1.0)))
+    assert deeper.status is ExecutionStatus.COLLISION
+    assert any(name.endswith("|tabletop") for name in deeper.disallowed_contacts)
+    # ... but a retreat out of it succeeds and the contact clears.
+    retreat = device.execute(_arm_trajectory(lab, (above, 1.0)))
+    assert retreat.ok, (retreat.message, retreat.disallowed_contacts)
+    assert lab.disallowed_contacts() == []
+    # Touching the table again after separating is a new collision.
+    again = device.execute(_arm_trajectory(lab, (below, 1.0)))
+    assert again.status is ExecutionStatus.COLLISION
+
+
+def test_hold_reports_a_new_disallowed_contact(lab):
+    lab.reset()
+    device = SimArmDevice(lab)
+    result, _, above, below = _drive_into_table(lab, device)
+    assert device.execute(_arm_trajectory(lab, (above, 1.0))).ok
+    command = lab.command()
+    command[:5] = below
+    lab.set_command(command)  # a stale command that drives into the table
+    before = len(device.last_trace)
+    held = device.hold(1.0)
+    assert held.status is ExecutionStatus.COLLISION
+    assert any(name.endswith("|tabletop") for name in held.disallowed_contacts)
+    assert 0 < len(device.last_trace) - before < 200  # stopped early
 
 
 def _press(lab, device, index, depth):
@@ -629,10 +746,10 @@ def test_hold_keeps_commands_and_appends_to_trace(lab):
     assert device.execute(_arm_trajectory(lab, (here, 0.1)), settle_s=0.0).ok
     before = len(device.last_trace)
     command = lab.command()
-    observation = device.hold(0.25)
+    held = device.hold(0.25)
+    assert held.ok and held.final_state == device.joint_state()
     assert len(device.last_trace) == before + 50
     assert lab.command() == pytest.approx(command)
-    assert set(observation) == {*LAMPS, "joint_state"}
 
 
 def test_right_arm_lab_and_invalid_arm():
