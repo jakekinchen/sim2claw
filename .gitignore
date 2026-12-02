@@ -31,3 +31,7 @@ tmp/
 *.pth
 MUJOCO_LOG.TXT
 .idea
+
+# ROS 2 / MoveIt pixi runtime and generated MoveIt config
+ros2/.pixi/
+ros2/generated/
