@@ -22,7 +22,7 @@ from typing import Any, Mapping, Sequence
 
 from ..paths import REPO_ROOT
 from .registry import CapabilityRegistry, default_registry_root
-from .spec import CapabilitySpec, FunctionalModel
+from .spec import CapabilitySpec, FunctionalModel, PhysicalTierRefused
 
 DEFAULT_MODEL_PATH = REPO_ROOT / "outputs" / "capability-model" / "functional-model.json"
 DEFAULT_STATE_DIR = REPO_ROOT / "runs" / "capability-gateway"
@@ -296,6 +296,9 @@ def cmd_compile(args: argparse.Namespace) -> int:
     _progress(f"compiling {spec.capability_id} into {registry.root}")
     try:
         report = compiler.compile(spec, model)
+    except PhysicalTierRefused as exc:
+        _emit({"capability_id": spec.capability_id, "error": str(exc), "published": False})
+        return EXIT_REFUSED
     except ValueError as exc:
         raise UsageError(str(exc)) from None
     _emit(summarize_report(report))
@@ -312,7 +315,7 @@ def cmd_list(args: argparse.Namespace) -> int:
 
 
 def cmd_invoke(args: argparse.Namespace) -> int:
-    from .gateway import InvalidArgumentsError, UnknownToolError
+    from .gateway import InvalidArgumentsError, ToolUnavailableError, UnknownToolError
 
     try:
         arguments = json.loads(args.args)
@@ -323,6 +326,9 @@ def cmd_invoke(args: argparse.Namespace) -> int:
     service = _service(args, _registry(args))
     try:
         result = service.call(args.client, args.tool_name, arguments)
+    except ToolUnavailableError as exc:  # fails closed (see the gateway)
+        _emit({"error": str(exc)})
+        return EXIT_REFUSED
     except UnknownToolError:
         raise UsageError(f"unknown tool: {args.tool_name}") from None
     except InvalidArgumentsError as exc:
@@ -346,10 +352,13 @@ def cmd_serve_rest(args: argparse.Namespace) -> int:
     from .gateway.rest import make_server
 
     service = _service(args, _registry(args))
-    server = make_server(service, "127.0.0.1", args.port)
+    server = make_server(service, "127.0.0.1", args.port, client_id=args.client)
     host, port = server.server_address[:2]
-    _emit({"url": f"http://{host}:{port}", "port": port, "client_header": "X-Sim2claw-Client"})
-    _progress("REST gateway listening on loopback; Ctrl-C to stop")
+    _emit({"url": f"http://{host}:{port}", "port": port, "client": args.client})
+    _progress(
+        f"REST gateway listening on loopback for client {args.client!r} only "
+        "(an X-Sim2claw-Client header naming another client is refused); Ctrl-C to stop"
+    )
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -410,16 +419,24 @@ def _add_discovery(parser: argparse.ArgumentParser) -> None:
 
 
 def _add_compile_options(parser: argparse.ArgumentParser) -> None:
+    # The certification bar is for humans: the Kinex compile tool does not pass
+    # it, and within a major the registry refuses a bar weaker than the latest
+    # active version's (fewer held-out seeds or a lower threshold).
     parser.add_argument("--development", type=int, default=None, help="development seeds (default 5)")
-    parser.add_argument("--heldout", type=int, default=None, help="held-out certification seeds (default 20)")
-    parser.add_argument("--threshold", type=float, default=None, help="minimum Wilson lower bound (default 0.8)")
+    parser.add_argument(
+        "--heldout", type=int, default=None,
+        help="held-out certification seeds (default 20; not below the published version's in its major)",
+    )
+    parser.add_argument(
+        "--threshold", type=float, default=None,
+        help="minimum Wilson lower bound (default 0.8; not below the published version's in its major)",
+    )
     parser.add_argument("--reports-root", type=Path, default=None, help="where compile reports are written")
 
 
-def _add_gateway(parser: argparse.ArgumentParser, *, client: bool = True) -> None:
+def _add_gateway(parser: argparse.ArgumentParser) -> None:
     _add_registry(parser)
-    if client:
-        parser.add_argument("--client", default="local", help="gateway client id (default local)")
+    parser.add_argument("--client", default="local", help="gateway client id (default local)")
     parser.add_argument("--policy", type=Path, default=None, help="gateway policy JSON (default: local client, all, simulation)")
     parser.add_argument("--state-dir", type=Path, default=None, help="receipts and audit log (default runs/capability-gateway)")
 
@@ -459,8 +476,8 @@ def build_parser() -> argparse.ArgumentParser:
     _add_gateway(p)
     p.set_defaults(func=cmd_serve_mcp)
 
-    p = sub.add_parser("serve-rest", help="serve the gateway on loopback HTTP")
-    _add_gateway(p, client=False)
+    p = sub.add_parser("serve-rest", help="serve the gateway on loopback HTTP for one client")
+    _add_gateway(p)
     p.add_argument("--port", type=int, default=0, help="port (default: any free port)")
     p.set_defaults(func=cmd_serve_rest)
 

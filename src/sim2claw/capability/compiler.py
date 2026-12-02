@@ -87,15 +87,18 @@ from .planning import ArmKinematics
 from .registry import CapabilityRegistry, RegistryEntry, RegistryError
 from .sim_device import SimArmDevice
 from .spec import (
+    PHYSICAL_REFUSAL,
     PROOF_CLASS_SIMULATION,
     CapabilityProgram,
     CapabilitySpec,
     Certificate,
     EvaluatorManifest,
     FunctionalModel,
+    PhysicalTierRefused,
     Publication,
     TrialResult,
 )
+from .types import AuthorityTier
 
 DEFAULT_REPORTS_ROOT = REPO_ROOT / "runs" / "capability-compile"
 REPORT_SCHEMA = "sim2claw.capability_compile_report.v2"
@@ -280,6 +283,22 @@ class CapabilityCompiler:
                 f"{spec.capability_id} version(s) {published}; freeze it on an unconsumed block"
             )
 
+    def _check_bar(self, spec: CapabilitySpec, evaluator: EvaluatorManifest | None) -> None:
+        """Refuse, before any held-out seed is consumed, a bar the registry
+        would refuse to publish (see :meth:`CapabilityRegistry.bar_problem`)."""
+
+        if evaluator is None:
+            heldout = int(self.evaluator_options.get("heldout", 20))
+            bound = float(self.evaluator_options.get("min_success_lower_bound", 0.8))
+        else:
+            heldout, bound = len(evaluator.heldout_seeds), evaluator.min_success_lower_bound
+        try:
+            problem = self.registry.bar_problem(spec, heldout, bound)
+        except RegistryError as exc:
+            problem = f"the registry's versions of {spec.capability_id} cannot be checked: {exc}"
+        if problem:
+            raise ValueError(problem)
+
     def _consumed(self, capability_id: str) -> list[tuple[frozenset[int], str]]:
         consumed = list(consumed_heldout(self.ledger_path, capability_id))
         consumed += [
@@ -340,21 +359,31 @@ class CapabilityCompiler:
     ) -> CompileReport:
         """Compile ``spec`` against ``model`` (see the module doc).
 
-        Raises only for caller errors found before anything runs: a workcell
-        mismatch, or a supplied evaluator that does not fit the spec or the
-        current code (``ValueError`` / :class:`CertificationRefused`) or whose
-        held-out seeds are already consumed or lie below the held-out floor
+        Raises only for caller errors found before anything runs: a spec
+        that requires the physical tier
+        (:class:`~sim2claw.capability.spec.PhysicalTierRefused`, a
+        ``ValueError`` carrying the gateway's physical refusal), a workcell
+        mismatch, a certification bar weaker than the latest active version's
+        in the major this compile would publish into (``ValueError``; see
+        :meth:`CapabilityRegistry.bar_problem`, which the registry enforces
+        again at publication), or a supplied evaluator that does not fit the
+        spec or the current code (``ValueError`` /
+        :class:`CertificationRefused`) or whose held-out seeds are already
+        consumed or lie below the held-out floor
         (:class:`CertificationRefused`). Everything later is recorded in the
         report.
         """
 
         started = time.perf_counter()
+        if spec.required_tier is not AuthorityTier.SIMULATION:
+            raise PhysicalTierRefused(PHYSICAL_REFUSAL)
         if spec.workcell_id not in ("", CAPABILITY_LAB_ID):
             raise ValueError(f"spec targets workcell {spec.workcell_id!r}; trials run in {CAPABILITY_LAB_ID}")
         if model.workcell_id != CAPABILITY_LAB_ID:
             raise ValueError(f"functional model is for {model.workcell_id!r}, not {CAPABILITY_LAB_ID}")
         if evaluator is not None:
             self._check_supplied(evaluator, spec)
+        self._check_bar(spec, evaluator)
 
         attempts: list[dict[str, Any]] = []
         built: list[tuple[dict[str, Any], CapabilityProgram]] = []

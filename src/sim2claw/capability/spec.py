@@ -31,6 +31,15 @@ FUNCTIONAL_MODEL_SCHEMA = "sim2claw.functional_model.v1"
 PROGRAM_SCHEMA = "sim2claw.capability_program.v1"
 
 PROOF_CLASS_SIMULATION = "simulation"
+# What every refusal of physical execution says (gateway, compiler, registry).
+PHYSICAL_REFUSAL = (
+    "physical execution requires the reviewed sim2claw physical gateway procedures; "
+    "this gateway runs simulation only"
+)
+
+
+class PhysicalTierRefused(ValueError):
+    """A spec or publication requires the physical tier; only simulation runs here."""
 
 _CAPABILITY_ID = re.compile(r"^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)*$")
 _SEMVER = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
@@ -484,7 +493,9 @@ __all__ = [
     "FunctionalModel",
     "InterfaceCandidate",
     "InvocationOutcome",
+    "PHYSICAL_REFUSAL",
     "PROOF_CLASS_SIMULATION",
+    "PhysicalTierRefused",
     "ProgramExecutor",
     "Publication",
     "TrialResult",

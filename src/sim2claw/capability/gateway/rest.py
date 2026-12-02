@@ -1,4 +1,14 @@
-"""Loopback REST mirror of the MCP tools."""
+"""Loopback REST mirror of the MCP tools.
+
+Identity boundary. A server serves exactly one gateway client, fixed when it
+is made (``make_server(..., client_id=...)``, ``serve-rest --client ID``);
+the policy for that client decides every request. An
+``X-Sim2claw-Client`` header is optional and must name that same client (a
+different one is refused with 403), so a caller cannot pick another client's
+permissions. The server cannot tell local callers apart: anything that can
+reach the loopback port acts as that one client, so run one server per
+client and keep the port to that client.
+"""
 
 from __future__ import annotations
 
@@ -9,7 +19,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
 from urllib.parse import unquote
 
-from .service import CapabilityGatewayService, InvalidArgumentsError, UnknownToolError, UnsupportedSchemaError
+from .service import (
+    CapabilityGatewayService,
+    InvalidArgumentsError,
+    ToolUnavailableError,
+    UnknownToolError,
+    UnsupportedSchemaError,
+)
 
 CLIENT_HEADER = "X-Sim2claw-Client"
 MAX_BODY_BYTES = 1 << 20
@@ -28,16 +44,27 @@ class _V6Server(ThreadingHTTPServer):
     address_family = socket.AF_INET6
 
 
-def make_server(service: CapabilityGatewayService, host: str = "127.0.0.1", port: int = 0) -> ThreadingHTTPServer:
+def make_server(
+    service: CapabilityGatewayService,
+    host: str = "127.0.0.1",
+    port: int = 0,
+    *,
+    client_id: str = "local",
+) -> ThreadingHTTPServer:
+    """A loopback server acting for the gateway client ``client_id`` only
+    (see the module doc)."""
+
     if not _is_loopback(host):
         raise ValueError(f"the gateway REST server binds loopback only, not {host!r}")
+    if not isinstance(client_id, str) or not client_id:
+        raise ValueError("client_id must be a non-empty string")
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             return
 
         def _client(self) -> str:
-            return self.headers.get(CLIENT_HEADER) or "local"
+            return client_id
 
         def _send(self, status: int, payload: Any) -> None:
             body = json.dumps(payload).encode("utf-8")
@@ -57,6 +84,10 @@ def make_server(service: CapabilityGatewayService, host: str = "127.0.0.1", port
             allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
             if (self.headers.get("Host") or "").lower() not in allowed:
                 self._send(403, {"error": "Host header must be a loopback name with the server port"})
+                return False
+            claimed = self.headers.get(CLIENT_HEADER)
+            if claimed is not None and claimed != client_id:
+                self._send(403, {"error": f"this server serves gateway client {client_id!r} only"})
                 return False
             if post:
                 media = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
@@ -96,7 +127,7 @@ def make_server(service: CapabilityGatewayService, host: str = "127.0.0.1", port
                 return
             try:
                 result = service.call(self._client(), tool_name, arguments)
-            except UnsupportedSchemaError as exc:
+            except (UnsupportedSchemaError, ToolUnavailableError) as exc:
                 self._send(404, {"error": str(exc)})
             except UnknownToolError:
                 self._send(404, {"error": f"unknown tool: {tool_name}"})

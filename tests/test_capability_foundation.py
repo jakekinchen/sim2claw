@@ -19,12 +19,13 @@ from sim2claw.capability.spec import (
     FunctionalEffect,
     FunctionalModel,
     InterfaceCandidate,
+    PHYSICAL_REFUSAL,
     Publication,
     TrialResult,
     heldout_and_development_seeds,
     wilson_lower_bound,
 )
-from sim2claw.capability.types import JointState, JointTrajectory, TrajectoryPoint
+from sim2claw.capability.types import AuthorityTier, JointState, JointTrajectory, TrajectoryPoint
 
 
 def _spec(**overrides) -> CapabilitySpec:
@@ -38,7 +39,13 @@ def _spec(**overrides) -> CapabilitySpec:
     return replace(base, **overrides)
 
 
-def _chain(spec: CapabilitySpec, successes: int = 20, trials: int = 20, heldout_start: int = 10100):
+def _chain(
+    spec: CapabilitySpec,
+    successes: int = 20,
+    trials: int = 20,
+    heldout_start: int = 10100,
+    min_success_lower_bound: float = 0.8,
+):
     dev, held = heldout_and_development_seeds(100, 5, trials)
     held = tuple(range(heldout_start, heldout_start + trials))
     evaluator = EvaluatorManifest(
@@ -49,7 +56,7 @@ def _chain(spec: CapabilitySpec, successes: int = 20, trials: int = 20, heldout_
         development_seeds=dev,
         heldout_seeds=held,
         perturbations={"panel_xy_m": 0.004},
-        min_success_lower_bound=0.8,
+        min_success_lower_bound=min_success_lower_bound,
     )
     program = CapabilityProgram(spec.capability_id, "classical", {"steps": [{"op": "press", "element": "button_2"}]})
     results = tuple(
@@ -88,9 +95,18 @@ def _record(registry: CapabilityRegistry, evaluator, certificate, program) -> No
     )
 
 
-def _certified(registry: CapabilityRegistry, spec: CapabilitySpec, successes: int = 20, trials: int = 20):
+def _certified(
+    registry: CapabilityRegistry,
+    spec: CapabilitySpec,
+    successes: int | None = None,
+    trials: int = 20,
+    min_success_lower_bound: float = 0.8,
+):
     """A chain whose certification the registry's ledger records, on held-out
-    seeds never consumed for the capability."""
+    seeds never consumed for the capability (every trial succeeds unless
+    ``successes`` says otherwise)."""
+
+    successes = trials if successes is None else successes
 
     used = {
         int(seed) for row in read_rows(registry.ledger_path)
@@ -99,7 +115,9 @@ def _certified(registry: CapabilityRegistry, spec: CapabilitySpec, successes: in
     start = 10100
     while used & set(range(start, start + trials)):
         start += 10_000
-    evaluator, certificate, program = _chain(spec, successes, trials, heldout_start=start)
+    evaluator, certificate, program = _chain(
+        spec, successes, trials, heldout_start=start, min_success_lower_bound=min_success_lower_bound
+    )
     _record(registry, evaluator, certificate, program)
     return evaluator, certificate, program
 
@@ -235,6 +253,66 @@ def test_registry_publishes_only_certifications_its_own_ledger_records(tmp_path)
     with pytest.raises(RegistryError, match="consumed by an earlier certification"):
         registry.publish(spec, second[0], second_cert, second[2])
     assert registry.versions(spec.capability_id) == []
+
+
+def test_registry_refuses_physical_tier_specs(tmp_path):
+    """A simulation certificate never backs a physical-tier publication."""
+
+    registry = CapabilityRegistry(tmp_path)
+    spec = _spec(required_tier=AuthorityTier.PHYSICAL)
+    with pytest.raises(RegistryError) as refused:
+        registry.publish(spec, *_certified(registry, spec))
+    assert str(refused.value) == PHYSICAL_REFUSAL
+    assert registry.versions(spec.capability_id) == []
+
+
+def test_registry_refuses_a_weaker_bar_within_a_major(tmp_path):
+    registry = CapabilityRegistry(tmp_path)
+    spec = _spec()
+    assert registry.bar_problem(spec, 1, 0.1) is None  # nothing published yet
+    assert registry.publish(spec, *_certified(registry, spec)).version == "1.0.0"
+    # The same bar re-certifies: a minor bump.
+    assert registry.publish(spec, *_certified(registry, spec)).version == "1.1.0"
+    # Fewer held-out trials, a lower minimum bound, or both, cannot replace it,
+    # though each of these certificates passed its own (weaker) bar.
+    for trials, bound, why in (
+        (19, 0.8, "19 held-out trials < 20"),
+        (20, 0.6, "minimum Wilson lower bound 0.600 < 0.800"),
+        (10, 0.7, "10 held-out trials < 20; minimum Wilson lower bound 0.700 < 0.800"),
+    ):
+        chain = _certified(registry, spec, trials=trials, min_success_lower_bound=bound)
+        assert chain[1].passed
+        with pytest.raises(RegistryError, match="weaker certification bar") as refused:
+            registry.publish(spec, *chain)
+        assert why in str(refused.value)
+        with pytest.raises(RegistryError, match="weaker"):
+            registry.publish(spec, *chain, version="1.7.0")  # an explicit version in the major too
+    assert registry.versions(spec.capability_id) == ["1.0.0", "1.1.0"]
+    assert registry.resolve(spec.capability_id).publication.version == "1.1.0"
+    # A higher bar publishes, and then becomes the bar.
+    higher = _certified(registry, spec, trials=30, min_success_lower_bound=0.85)
+    assert registry.publish(spec, *higher).version == "1.2.0"
+    assert "30 held-out trials" in registry.bar_problem(spec, 20, 0.8)
+    # Revoked versions do not count: the latest active one (1.1.0) sets the bar.
+    registry.revoke(spec.capability_id, "1.2.0")
+    assert registry.publish(spec, *_certified(registry, spec)).version == "1.3.0"
+    # A changed spec starts a new major (a new tool name), with its own bar.
+    spec2 = _spec(description="Make lamp B read on, a new contract.")
+    lower = _certified(registry, spec2, trials=10, min_success_lower_bound=0.7)
+    assert registry.publish(spec2, *lower).version == "2.0.0"
+
+
+def test_registry_refuses_tool_name_collisions(tmp_path):
+    registry = CapabilityRegistry(tmp_path)
+    first = _spec(capability_id="panel.lamp_b_turn_on")
+    assert registry.publish(first, *_certified(registry, first)).tool_name == "panel_lamp_b_turn_on_v1"
+    second = _spec()  # panel.lamp_b.turn_on: the same tool name
+    with pytest.raises(RegistryError, match="share its tool name"):
+        registry.publish(second, *_certified(registry, second))
+    assert registry.capability_ids() == ["panel.lamp_b_turn_on"]
+    assert registry.tool_name_collision("panel_lamp.b_turn_on") is not None
+    assert registry.tool_name_collision("panel.lamp_b_turn_on") is None  # its own id
+    assert registry.publish(first, *_certified(registry, first)).version == "1.1.0"
 
 
 def test_registry_detects_tampering_on_load(tmp_path):

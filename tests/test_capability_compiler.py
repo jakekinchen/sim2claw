@@ -533,6 +533,49 @@ def test_certification_ledger_refuses_a_repeat(compiled):
     assert compiled["registry"].versions("panel.lamp_b.turn_on") == ["1.0.0"]
 
 
+def test_compile_refuses_a_physical_tier_spec_before_anything_runs(tmp_path):
+    from sim2claw.capability.spec import PHYSICAL_REFUSAL, PhysicalTierRefused
+    from sim2claw.capability.types import AuthorityTier
+
+    registry = CapabilityRegistry(tmp_path / "registry")
+    compiler = CapabilityCompiler(registry, workers=1, reports_root=tmp_path / "reports")
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True, required_tier=AuthorityTier.PHYSICAL)
+    with pytest.raises(PhysicalTierRefused) as refused:
+        compiler.compile(spec, lab_model())
+    assert str(refused.value) == PHYSICAL_REFUSAL
+    assert not (tmp_path / "reports").exists() and not registry.ledger_path.exists()
+
+
+def test_compile_matches_or_raises_the_published_bar_and_refuses_a_weaker_one(tmp_path):
+    """Within a major, the same bar re-certifies (minor bump) and a weaker bar
+    is refused before any held-out seed is consumed."""
+
+    from test_capability_foundation import _certified
+
+    registry = CapabilityRegistry(tmp_path / "registry")
+    spec = _spec("panel.lamp_b.turn_on", "lamp_b", True)
+    # 1.0.0 certified at the SMALL bar (6 held-out trials, lower bound >= 0.5).
+    registry.publish(spec, *_certified(registry, spec, trials=6, min_success_lower_bound=0.5))
+    rows = len(read_ledger(registry.ledger_path))
+    weaker = CapabilityCompiler(
+        registry, workers=1, reports_root=tmp_path / "reports",
+        evaluator_options={**SMALL, "heldout": 4},
+    )
+    with pytest.raises(ValueError, match="weaker certification bar"):
+        weaker.compile(spec, lab_model())
+    lower = CapabilityCompiler(
+        registry, workers=1, reports_root=tmp_path / "reports",
+        evaluator_options={**SMALL, "min_success_lower_bound": 0.4},
+    )
+    with pytest.raises(ValueError, match="minimum Wilson lower bound 0.400 < 0.500"):
+        lower.compile(spec, lab_model(), evaluator=freeze_evaluator(spec, **{**SMALL, "min_success_lower_bound": 0.4}))
+    assert len(read_ledger(registry.ledger_path)) == rows and not (tmp_path / "reports").exists()
+    same = CapabilityCompiler(registry, workers=4, reports_root=tmp_path / "reports", evaluator_options=SMALL)
+    report = same.compile(spec, lab_model())
+    assert report.published, report.to_json()["attempts"]
+    assert report.publication.version == "1.1.0"
+
+
 def test_unknown_channel_fails_with_every_backend_reason(tmp_path):
     registry = CapabilityRegistry(tmp_path / "registry")
     compiler = CapabilityCompiler(registry, workers=1, reports_root=tmp_path / "reports")
@@ -747,8 +790,13 @@ def test_compile_gives_every_certification_unconsumed_heldout_seeds(tmp_path):
     # 4. More held-out seeds: every block overlapping a consumed seed is skipped.
     fourth = compile_with([ClassicalBackend()], **{**SMALL, "heldout": 7})
     assert fourth.heldout_block["blocks"] == [3] and fourth.evaluator.heldout_seeds == tuple(range(41000, 41007))
+    assert fourth.published and fourth.publication.version == "1.2.0"
+    # 4b. 1.2.0 raised the bar to 7 held-out trials: the 6-trial bar can no
+    # longer publish in this major, and is refused before any seed is consumed.
+    with pytest.raises(ValueError, match="weaker certification bar"):
+        compile_with([ClassicalBackend()], **SMALL)
     # 5. Every built rung gets its own fresh block, frozen before any trial.
-    ladder = compile_with([ClassicalBackend(), AgentProgramBackend()], **SMALL)
+    ladder = compile_with([ClassicalBackend(), AgentProgramBackend()], **{**SMALL, "heldout": 7})
     assert ladder.published and ladder.heldout_block["blocks"] == [4, 5]
     assert [a["heldout"]["first_seed"] for a in ladder.attempts] == [51000, 61000]
     assert ladder.attempts[1]["outcome"].startswith("not tried")
