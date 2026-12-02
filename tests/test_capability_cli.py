@@ -229,3 +229,93 @@ def test_kinex_zod_resolves_from_the_launcher(tmp_path):
         env={**os.environ, "NODE_DISABLE_COMPILE_CACHE": "1"}, cwd=tmp_path,
     )
     assert done.returncode == 0 and done.stdout.split() == ["function", "true"], done.stderr
+
+
+# -- demo error handling, process groups, MCP stdio ------------------------------
+
+
+def test_demo_records_a_compile_error_and_exits_nonzero(tmp_path, capsys, monkeypatch):
+    from types import SimpleNamespace
+
+    from sim2claw.capability.compiler import CapabilityCompiler
+    from sim2claw.capability.spec import FunctionalModel
+
+    model = FunctionalModel(model_id="m", workcell_id="capability_lab_v1", observable_channels=(), elements=())
+    monkeypatch.setattr(cli, "_discover", lambda args: (model, SimpleNamespace(wall_time_s=0.0, workers=1)))
+
+    def boom(self, spec, model, **kwargs):
+        raise ValueError("spec targets another workcell")
+
+    monkeypatch.setattr(CapabilityCompiler, "compile", boom)
+    code, out, _ = run(
+        capsys, "demo", "--registry", str(tmp_path / "reg"), "--out", str(tmp_path / "m.json"),
+        "--reports-root", str(tmp_path / "reports"),
+    )
+    payload = json.loads(out)
+    assert code == 2
+    assert len(payload["errors"]) == 5 and payload["published"] == []
+    assert all(r["status"] == "error" and "another workcell" in r["error"] for r in payload["compiled"])
+
+
+@pytest.mark.skipif(node is None, reason="node is not installed")
+def test_kinex_abort_kills_the_whole_process_group(tmp_path):
+    child = tmp_path / "child.py"
+    child.write_text(
+        "import subprocess, sys, time\n"
+        "grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(300)'])\n"
+        "print(grand.pid, flush=True)\n"
+        "time.sleep(300)\n"
+    )
+    probe = tmp_path / "probe.mjs"
+    probe.write_text(
+        f"import {{ runGrouped }} from {json.dumps((REPO / '.kinex/lib/capability_cli.js').as_uri())}\n"
+        "const ac = new AbortController()\n"
+        "const done = runGrouped(process.argv[2], [process.argv[3]], { cwd: process.argv[4], signal: ac.signal, timeoutMs: 120000 })\n"
+        "  .then(() => 'finished', e => e.name)\n"
+        "await new Promise(r => setTimeout(r, 1500))\n"
+        "ac.abort()\n"
+        "console.log(await done)\n"
+    )
+    # The helper keeps stdout; read the grandchild pid through a file the child also writes.
+    child.write_text(child.read_text().replace("print(grand.pid, flush=True)", f"open({str(tmp_path / 'pid')!r}, 'w').write(str(grand.pid))"))
+    done = subprocess.run(
+        [node, str(probe), "python3", str(child), str(tmp_path)],
+        capture_output=True, text=True, env={**os.environ, "NODE_DISABLE_COMPILE_CACHE": "1"}, timeout=60,
+    )
+    assert done.stdout.strip() == "AbortError", done.stderr
+    pid = int((tmp_path / "pid").read_text())
+    import time as _time
+
+    for _ in range(50):
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            break
+        _time.sleep(0.1)
+    else:
+        os.kill(pid, 9)
+        pytest.fail("the grandchild survived the abort")
+
+
+def test_serve_mcp_stdout_is_only_json_rpc(tmp_path):
+    registry = CapabilityRegistry(tmp_path / "reg")
+    publication = _publish(registry)
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-06-18"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": publication.tool_name, "arguments": {}}},
+    ]
+    done = subprocess.run(
+        ["python", "-m", "sim2claw.capability", "serve-mcp",
+         "--registry", str(tmp_path / "reg"), "--state-dir", str(tmp_path / "state")],
+        input="".join(json.dumps(r) + "\n" for r in requests),
+        capture_output=True, text=True, cwd=REPO, timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    lines = [line for line in done.stdout.splitlines() if line.strip()]
+    messages = [json.loads(line) for line in lines]  # any stray print fails here
+    assert all(m.get("jsonrpc") == "2.0" for m in messages)
+    assert [m["id"] for m in messages] == [1, 2, 3]
+    assert [t["name"] for t in messages[1]["result"]["tools"]] == [publication.tool_name]
+    assert "result" in messages[2] or "error" in messages[2]

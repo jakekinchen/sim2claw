@@ -1,7 +1,7 @@
 import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
-import { capability, defaultModel, failureResult, loadZod, modelExists, present } from '../lib/capability_cli.js'
+import { capability, defaultModel, project, failureResult, loadZod, modelExists, present } from '../lib/capability_cli.js'
 
 const z = loadZod()
 
@@ -13,11 +13,11 @@ export default {
     description: z.string().min(1).describe('What the capability achieves'),
     goal_kind: z.enum(['observable_equals', 'observable_pulse']).describe('observable_equals: the channel ends at value; observable_pulse: the channel becomes true at some point'),
     channel: z.string().min(1).describe('Observable channel, e.g. lamp_b'),
-    value: z.boolean().optional().describe('Required for observable_equals: the final channel value'),
+    value: z.boolean().optional().describe('Required for observable_equals: the final channel value; ignored for observable_pulse'),
     development: z.number().int().min(0).max(50).optional().describe('Development seeds (default 5)'),
     heldout: z.number().int().min(1).max(100).optional().describe('Held-out certification seeds (default 20)'),
     threshold: z.number().min(0).max(1).optional().describe('Minimum Wilson lower bound on held-out success (default 0.8)'),
-    model: z.string().optional().describe('Functional model path (default outputs/capability-model/functional-model.json)'),
+    model: z.string().optional().describe('Functional model path (relative paths resolve against the repository root; default outputs/capability-model/functional-model.json)'),
   }),
   async execute(args, context) {
     const goal = { kind: args.goal_kind, channel: args.channel }
@@ -27,7 +27,7 @@ export default {
       }
       goal.value = args.value
     }
-    const model = args.model ?? defaultModel
+    const model = args.model ? path.resolve(project, args.model) : defaultModel
     if (!modelExists(model)) {
       return present('Capability compile blocked', `No functional model at ${model}. Run capability_discover first.`, true)
     }

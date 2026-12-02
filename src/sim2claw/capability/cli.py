@@ -370,7 +370,13 @@ def cmd_demo(args: argparse.Namespace) -> int:
     specs = example_specs()
     for index, spec in enumerate(specs, 1):
         _progress(f"demo 2/3: compiling {spec.capability_id} ({index}/{len(specs)})")
-        results.append(summarize_report(compiler.compile(spec, model)))
+        try:
+            results.append(summarize_report(compiler.compile(spec, model)))
+        except ValueError as exc:  # a caller error for this spec: record it and go on
+            _progress(f"demo: {spec.capability_id} was not compiled: {exc}")
+            results.append(
+                {"capability_id": spec.capability_id, "status": "error", "published": False, "error": str(exc)}
+            )
     _progress("demo 3/3: listing published capabilities")
     _emit(
         {
@@ -380,9 +386,10 @@ def cmd_demo(args: argparse.Namespace) -> int:
             "compiled": results,
             "published": list_rows(registry),
             "failed": [r["capability_id"] for r in results if not r["published"]],
+            "errors": [r["capability_id"] for r in results if r["status"] == "error"],
         }
     )
-    return EXIT_OK
+    return EXIT_USAGE if any(r["status"] == "error" for r in results) else EXIT_OK
 
 
 # -- parser ---------------------------------------------------------------------
