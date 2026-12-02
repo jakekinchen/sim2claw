@@ -20,17 +20,17 @@ floor and the manifest's held-out seeds; only :func:`certify` runs them, and
 the exported pool entry point :func:`trial_worker` runs a held-out seed only
 with the one-time token :func:`certify` hands its own worker pool.
 
-Re-roll protection. The certification ledger (JSONL) keys each certification
-on its *evaluation content* (:func:`evaluation_key`: capability, spec hash,
-canonical success predicate, sorted held-out seeds, perturbations and program
-hash), not on the manifest hash, so renaming or re-freezing an evaluator, or
-editing evaluation code, does not let the same program be certified again on
-the same seeds. :func:`certify` appends an ``intent`` row *before* the first
-held-out trial and a ``result`` row after the last, so an aborted
-certification still consumes its evaluation. The rows also record which
-held-out seeds each program consumed per capability
-(:func:`consumed_heldout`), which the compiler uses to give a different
-program a fresh block, and the executor uses to refuse held-out seeds.
+Re-roll protection. **A held-out seed, once consumed for a capability, is
+never used again for that capability** -- by any program, evaluator setting,
+spec text or backend. :func:`certify` appends an ``intent`` row recording the
+held-out seeds *before* the first held-out trial (so an aborted certification
+still consumes them) and a ``result`` row after the last, and refuses, under
+the ledger lock and before any trial, a manifest whose held-out seeds overlap
+the seeds the ledger records as consumed for the capability
+(:func:`consumed_heldout`). Rows also carry an :func:`evaluation_key`
+(capability, spec hash, canonical predicate, held-out seeds, perturbations,
+program hash) for audit. The compiler picks fully unconsumed blocks, and the
+executor refuses consumed seeds.
 
 Isolation. Every :func:`run_trials` / :func:`certify` trial runs in a
 ``spawn`` worker process (:func:`run_isolated`): the worker receives the
@@ -41,8 +41,13 @@ it (Linux; macOS refuses lowering ``RLIMIT_AS`` below what a MuJoCo process
 already maps), ``RLIMIT_AS`` is set too. A trial that times out, exceeds
 memory or loses its worker is a *failed* trial with a failure category, and
 the pool is killed and recreated; every trial of one run executes the same
-program, so a crash fails all trials in flight. :func:`run_trial` runs in
-this process without those limits.
+program, so a crash fails all trials in flight. A worker can never outlive
+its job: each job arms ``ITIMER_REAL`` with the default ``SIGALRM`` action
+(the kernel terminates the process, even inside C code holding the GIL) at
+the job's timeout plus :data:`WORKER_DEADLINE_GRACE_S`, and a watcher thread
+exits the worker as soon as its parent process is gone (for example a stdio
+gateway stopped with ``SIGTERM``). :func:`run_trial` runs in this process
+without those limits.
 
 Judging. A trial builds a fresh :class:`CapabilityLab`, resets it with the
 seed and the manifest's perturbations, runs the program once through its
@@ -65,8 +70,10 @@ import math
 import multiprocessing
 import os
 import secrets
+import signal
 import subprocess
 import sys
+import threading
 import time
 import traceback
 from collections import Counter, deque
@@ -115,6 +122,9 @@ STARTUP_TIMEOUT_S = 120.0
 MEMORY_LIMIT_BYTES = 4 << 30
 ADDRESS_SPACE_LIMIT_BYTES = 32 << 30
 LEDGER_LOCK_TIMEOUT_S = 30.0
+RESULT_LOCK_TIMEOUT_S = 300.0
+WORKER_DEADLINE_GRACE_S = 10.0
+PARENT_POLL_S = 0.5
 POLL_S = 0.25
 MEMORY_POLL_S = 0.5
 
@@ -350,20 +360,42 @@ def _apply_address_space_limit(limit_bytes: int | None) -> bool:
     return True
 
 
+def _watch_parent(parent_pid: int) -> None:
+    while True:
+        time.sleep(PARENT_POLL_S)
+        if os.getppid() != parent_pid:  # reparented: the pool's parent is gone
+            os._exit(70)
+
+
 def _worker_init(token: str | None, address_space_limit: int | None) -> None:
     """Worker initializer: remember the certify token, keep stdout free (a
-    stdio MCP server's stdout carries protocol only) and cap the address
-    space where the OS allows it."""
+    stdio MCP server's stdout carries protocol only), cap the address space
+    where the OS allows it and exit as soon as the parent process dies."""
 
     global _CERTIFY_TOKEN
     _CERTIFY_TOKEN = token
     with contextlib.suppress(OSError):
         os.dup2(2, 1)
     _apply_address_space_limit(address_space_limit)
+    threading.Thread(target=_watch_parent, args=(os.getppid(),), daemon=True, name="parent-watch").start()
 
 
 def _ping() -> int:
     return os.getpid()
+
+
+def _deadline_call(job: tuple[Callable[[Any], Any], Any, float]) -> Any:
+    """Run one job under a hard deadline: when ``ITIMER_REAL`` expires, the
+    default ``SIGALRM`` action terminates this worker (no Python handler, so
+    it works even inside long C calls)."""
+
+    fn, payload, deadline_s = job
+    signal.signal(signal.SIGALRM, signal.SIG_DFL)
+    signal.setitimer(signal.ITIMER_REAL, float(deadline_s))
+    try:
+        return fn(payload)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0.0)
 
 
 def trial_worker(payload: Sequence[Any]) -> TrialResult:
@@ -439,7 +471,6 @@ def run_isolated(
     workers: int,
     timeout_s: float,
     memory_limit_bytes: int | None = MEMORY_LIMIT_BYTES,
-    token: str | None = None,
     startup_timeout_s: float = STARTUP_TIMEOUT_S,
 ) -> list[JobOutcome]:
     """Run ``fn(payload)`` for every payload in ``spawn`` worker processes.
@@ -450,8 +481,29 @@ def run_isolated(
     resident memory exceeds ``memory_limit_bytes`` every job in flight is a
     ``memory`` failure; a dead worker makes every job in flight ``died``. In
     each case the pool is killed and recreated, and jobs that were merely in
-    flight beside a timed-out one run again. Outcomes are in payload order.
+    flight beside a timed-out one run again. Workers also enforce their own
+    deadline and exit when this process dies (see the module doc). Outcomes
+    are in payload order.
     """
+
+    return _run_isolated(
+        fn, payloads, workers=workers, timeout_s=timeout_s,
+        memory_limit_bytes=memory_limit_bytes, startup_timeout_s=startup_timeout_s,
+    )
+
+
+def _run_isolated(
+    fn: Callable[[Any], Any],
+    payloads: Sequence[Any],
+    *,
+    workers: int,
+    timeout_s: float,
+    memory_limit_bytes: int | None = MEMORY_LIMIT_BYTES,
+    startup_timeout_s: float = STARTUP_TIMEOUT_S,
+    token: str | None = None,
+) -> list[JobOutcome]:
+    """:func:`run_isolated`, plus the certify token for the workers (private:
+    only :func:`certify` passes one)."""
 
     if workers < 1:
         raise ValueError("workers must be at least 1")
@@ -480,7 +532,8 @@ def run_isolated(
             while queue or in_flight:
                 while queue and len(in_flight) < size:
                     index = queue.popleft()
-                    in_flight[pool.submit(fn, payloads[index])] = (index, time.monotonic())
+                    job = (fn, payloads[index], timeout_s + WORKER_DEADLINE_GRACE_S)
+                    in_flight[pool.submit(_deadline_call, job)] = (index, time.monotonic())
                 earliest = min(start for _, start in in_flight.values()) + timeout_s
                 done, _ = concurrent.futures.wait(
                     list(in_flight),
@@ -587,7 +640,7 @@ def _run_trials(
     if not seeds:
         return []
     manifest_json, program_json = manifest.to_json(), program.to_json()
-    outcomes = run_isolated(
+    outcomes = _run_isolated(
         _trial_entry,
         [(manifest_json, program_json, seed, token) for seed in seeds],
         workers=trial_workers_for(program, workers),
@@ -635,9 +688,17 @@ def evaluation_key(manifest: EvaluatorManifest, program: CapabilityProgram) -> s
     )
 
 
+class LedgerWriteError(RuntimeError):
+    """A certification ran but its result row could not be written in time;
+    its held-out seeds stay consumed by its intent row."""
+
+
 @contextlib.contextmanager
-def _locked(ledger_path: Path, timeout_s: float) -> Iterator[None]:
-    """Exclusive lock beside the ledger, waiting at most ``timeout_s``."""
+def _locked(ledger_path: Path, timeout_s: float, *, refusing: bool = True) -> Iterator[None]:
+    """Exclusive lock beside the ledger, waiting at most ``timeout_s``.
+
+    On timeout, raises :class:`CertificationRefused` (``refusing``: before any
+    trial) or :class:`LedgerWriteError` (after the trials)."""
 
     ledger_path.parent.mkdir(parents=True, exist_ok=True)
     lock_path = ledger_path.with_name(ledger_path.name + ".lock")
@@ -649,8 +710,12 @@ def _locked(ledger_path: Path, timeout_s: float) -> Iterator[None]:
                 break
             except BlockingIOError:
                 if time.monotonic() >= deadline:
-                    raise CertificationRefused(
-                        f"the certification ledger {ledger_path} stayed locked for {timeout_s:g} s; try again"
+                    message = f"the certification ledger {ledger_path} stayed locked for {timeout_s:g} s"
+                    if refusing:
+                        raise CertificationRefused(message + "; nothing ran, try again") from None
+                    raise LedgerWriteError(
+                        message + "; the certificate's result row was not written and its held-out "
+                        "seeds stay consumed"
                     ) from None
                 time.sleep(0.05)
         try:
@@ -692,6 +757,55 @@ def consumed_heldout(ledger_path: Path, capability_id: str) -> list[tuple[frozen
 
 def recorded_heldout_seeds(ledger_path: Path, capability_id: str) -> set[int]:
     return {seed for seeds, _ in consumed_heldout(ledger_path, capability_id) for seed in seeds}
+
+
+def check_heldout_space(manifest: EvaluatorManifest) -> None:
+    """Refuse held-out seeds below :data:`HELDOUT_SEED_FLOOR` (development space)."""
+
+    low = sorted(int(s) for s in manifest.heldout_seeds if int(s) < HELDOUT_SEED_FLOOR)
+    if low:
+        raise CertificationRefused(
+            f"held-out seeds {low[:5]}{'...' if len(low) > 5 else ''} lie below {HELDOUT_SEED_FLOOR}, "
+            "in the development seed space"
+        )
+
+
+def consumed_overlap(rows: Sequence[Mapping[str, Any]], manifest: EvaluatorManifest) -> list[Mapping[str, Any]]:
+    """Ledger rows whose held-out seeds for the manifest's capability overlap
+    the manifest's held-out seeds."""
+
+    held = {int(s) for s in manifest.heldout_seeds}
+    return [
+        row for row in rows
+        if row.get("capability_id") == manifest.capability_id
+        and held & {int(s) for s in row.get("heldout_seeds") or ()}
+    ]
+
+
+def describe_consumption(rows: Sequence[Mapping[str, Any]], manifest: EvaluatorManifest) -> str:
+    held = {int(s) for s in manifest.heldout_seeds}
+    overlap = sorted(held & {int(s) for row in rows for s in row.get("heldout_seeds") or ()})
+    by_key: dict[str, list[Mapping[str, Any]]] = {}
+    for row in rows:
+        by_key.setdefault(str(row.get("evaluation_key")), []).append(row)
+    parts = []
+    for evaluation in by_key.values():
+        results = [r for r in evaluation if r.get("kind", "result") == "result"]
+        program = str(evaluation[0].get("program_sha256"))[:12]
+        if results:
+            last = results[-1]
+            parts.append(
+                f"program {program} certified at {last.get('issued_at')} "
+                f"({last.get('successes')}/{last.get('trials')})"
+            )
+        else:
+            parts.append(f"program {program}, started at {evaluation[-1].get('started_at')} and never finished")
+    shown = f"{overlap[:5]}{'...' if len(overlap) > 5 else ''}"
+    return (
+        f"held-out seeds {shown} ({len(overlap)}) of {manifest.capability_id} were already consumed by "
+        + "; ".join(parts)
+        + "; every certification needs held-out seeds never used for this capability"
+    )
 
 
 def _append(ledger_path: Path, row: Mapping[str, Any]) -> None:
@@ -738,11 +852,15 @@ def certify(
 
     Refuses (:class:`CertificationRefused`, before any trial) when the program
     belongs to another capability, the evaluation code differs from the
-    manifest's ``code_identity``, the ledger already records this evaluation
-    (:func:`evaluation_key`, finished or not) or the ledger stays locked for
-    ``lock_timeout_s``. Appends an ``intent`` row before the first trial and a
-    ``result`` row (``evaluator_sha256, program_sha256, successes, trials,
-    issued_at, ...``) after the last. Development seeds are never used here.
+    manifest's ``code_identity``, a held-out seed lies below
+    :data:`HELDOUT_SEED_FLOOR`, any held-out seed was already consumed for
+    this capability (by any earlier certification, finished or not), or the
+    ledger stays locked for ``lock_timeout_s`` before the trials. Appends an
+    ``intent`` row before the first trial and a ``result`` row
+    (``evaluator_sha256, program_sha256, successes, trials, issued_at, ...``)
+    after the last; if the ledger then stays locked for
+    :data:`RESULT_LOCK_TIMEOUT_S`, :class:`LedgerWriteError` is raised and the
+    seeds stay consumed. Development seeds are never used here.
     """
 
     if program.capability_id != manifest.capability_id:
@@ -750,6 +868,7 @@ def certify(
             f"program is for {program.capability_id}, the evaluator for {manifest.capability_id}"
         )
     check_code_identity(manifest)
+    check_heldout_space(manifest)
     ledger_path = Path(ledger_path)
     key = evaluation_key(manifest, program)
     evaluator_sha, program_sha = manifest.sha256, program.sha256
@@ -764,22 +883,19 @@ def certify(
         "proof_class": PROOF_CLASS_SIMULATION,
     }
     with _locked(ledger_path, lock_timeout_s):
-        previous = [
-            r for r in read_ledger(ledger_path)
-            if r.get("evaluation_key") == key
-            or ("evaluation_key" not in r
-                and r.get("evaluator_sha256") == evaluator_sha and r.get("program_sha256") == program_sha)
+        rows = read_ledger(ledger_path)
+        consumed = consumed_overlap(rows, manifest)
+        if consumed:
+            raise CertificationRefused(describe_consumption(consumed, manifest))
+        legacy = [
+            r for r in rows
+            if "heldout_seeds" not in r
+            and r.get("evaluator_sha256") == evaluator_sha and r.get("program_sha256") == program_sha
         ]
-        if previous:
-            results = [r for r in previous if r.get("kind", "result") == "result"]
-            if results:
-                last = results[-1]
-                detail = f"at {last.get('issued_at')} ({last.get('successes')}/{last.get('trials')})"
-            else:
-                detail = f"started at {previous[-1].get('started_at')} and never finished"
+        if legacy:
             raise CertificationRefused(
-                f"program {program_sha[:12]} was already certified on these held-out seeds "
-                f"(evaluation {key[:12]}) {detail}; held-out trials are not repeated"
+                f"evaluator {evaluator_sha[:12]} already certified program {program_sha[:12]}; "
+                "held-out trials are not repeated"
             )
         _append(ledger_path, {**row, "kind": "intent", "started_at": utc_now_iso(),
                               "trial_timeout_s": float(trial_timeout_s)})
@@ -798,7 +914,7 @@ def certify(
         proof_class=PROOF_CLASS_SIMULATION,
         issued_at=utc_now_iso(),
     )
-    with _locked(ledger_path, lock_timeout_s):
+    with _locked(ledger_path, max(lock_timeout_s, RESULT_LOCK_TIMEOUT_S), refusing=False):
         _append(
             ledger_path,
             {
@@ -824,12 +940,16 @@ __all__ = [
     "HELDOUT_SEED_FLOOR",
     "JobOutcome",
     "LEDGER_LOCK_TIMEOUT_S",
+    "LedgerWriteError",
     "MEMORY_LIMIT_BYTES",
     "TRIAL_TIMEOUT_S",
     "canonical_predicate",
     "certify",
     "check_code_identity",
+    "check_heldout_space",
     "consumed_heldout",
+    "consumed_overlap",
+    "describe_consumption",
     "evaluation_key",
     "evaluator_code_identity",
     "failure_categories",
