@@ -1,0 +1,64 @@
+# Kinex 1.1.4 device profile for the sim2claw ROS 2 simulation node.
+# Rendered by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles --write-profiles
+# The URDF it names is generated next to it (git-ignored) by: uv run --locked python -m sim2claw.capability.ros.kinex_profiles
+name: "so101_left"
+type: "joint"
+description: "Simulated SO-101 left arm in the sim2claw MuJoCo capability lab, served by ros2/sim2claw_sim_node.py in real time (simulation only, no hardware). Five revolute joints driven by P-only position actuators, so the arm sags slightly under gravity; correct from joint_state. tool_link is the lab's press tip (+z points out of the fixed jaw). The jaw is the separate so101_left_gripper device."
+source: "introspected"
+calibrated_at: null
+method: "introspection"
+loaded: false
+runtime:
+  domain_id: 61
+  nodes: []
+  observation: "joint_state"
+operations:
+  joint_state:
+    description: "Measured positions (rad) and velocities (rad/s) of left_shoulder_pan, left_shoulder_lift, left_elbow_flex, left_wrist_flex, left_wrist_roll, stamped with simulation time, 50 Hz."
+    transport: "topic"
+    direction: "output"
+    endpoint: "/kinex/so101_left/joint_state"
+    type: "sensor_msgs/msg/JointState"
+    qos:
+      depth: 1
+      reliability: "reliable"
+      durability: "transient_local"
+  joint_target:
+    description: "Joint trajectory over any of the five arm joints (rad), timed from receipt and interpolated linearly at every 5 ms physics step; it replaces the active command. A first point after t=0 is reached from the current command; omitted joints hold. Rejected with a logged warning (the active command keeps running): unknown or repeated joints, left_gripper, no points, non-finite values, times not strictly increasing, targets outside the URDF limits. A new contact of the arm with anything but a panel element, or tracking error above 0.35 rad, aborts it and holds the measured posture."
+    transport: "topic"
+    direction: "input"
+    endpoint: "/kinex/so101_left/joint_target"
+    type: "trajectory_msgs/msg/JointTrajectory"
+    qos:
+      depth: 1
+      reliability: "reliable"
+      durability: "volatile"
+  stop:
+    description: "End the active trajectory and hold the measured posture."
+    transport: "service"
+    direction: "input"
+    endpoint: "/kinex/so101_left/stop"
+    type: "std_srvs/srv/Trigger"
+model:
+  format: "urdf"
+  path: "so101_left.urdf"
+  base_link: "left_base"
+  tip_links: ["tool_link"]
+home:
+  left_shoulder_pan: -1.5
+  left_shoulder_lift: -0.5
+  left_elbow_flex: 0.4
+  left_wrist_flex: 1.2
+  left_wrist_roll: 0.8
+limits: "strict"
+stop:
+  behavior: "hold"
+  affected_devices: ["so101_left"]
+frames:
+  base:
+    parent: "sim_world:base"
+    translation_m: [-0.010477594, 0.921993745, 0.799]
+    rotation_xyzw: [0.0, 0.0, -0.811005488, 0.585038544]
+meta:
+  created_at: "2026-12-01T00:00:00.000Z"
+  updated_at: "2026-12-01T00:00:00.000Z"

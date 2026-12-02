@@ -35,3 +35,6 @@ MUJOCO_LOG.TXT
 # ROS 2 / MoveIt pixi runtime and generated MoveIt config
 ros2/.pixi/
 ros2/generated/
+
+# Kinex device URDFs generated from the MuJoCo model (sim2claw.capability.ros.kinex_profiles)
+/.kinex/devices/*/*.urdf
