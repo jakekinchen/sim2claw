@@ -405,7 +405,7 @@ docstrings and tests before starting.
    - `ConstraintStage`: `name`, `motion` (`"free"` = planned collision-free
      motion, `"linear"` = straight tool-point line), `subgoal:
      tuple[Constraint, ...]`, `path: tuple[Constraint, ...]`.
-   - `stages_for(candidate: InterfaceCandidate, action: ActionPrimitive, *, clearance_m=0.04) -> tuple[ConstraintStage, ...]`:
+   - `stages_for(candidate: InterfaceCandidate, action: ActionPrimitive, *, clearance_m=0.03) -> tuple[ConstraintStage, ...]`:
      press → `approach` (free: tool_at surface+normal·clearance, tool axis
      along −normal), `contact` (linear: tool_at surface − normal·depth),
      `retract` (linear: back to the approach point). Slide → `approach`
@@ -425,7 +425,7 @@ docstrings and tests before starting.
      `channels_seen_true: dict[str, bool]` (true at any time during the
      contact/push stages), `stages: tuple[dict, ...]` (name, planned,
      executed, status, tool error), `disallowed_contacts: tuple[str, ...]`.
-   - `execute_action(device, planner, kinematics, candidate, action, *, clearance_m=0.04, settle_s=0.4, correction_iterations=2) -> PrimitiveOutcome`:
+   - `execute_action(device, planner, kinematics, candidate, action, *, clearance_m=0.03, settle_s=0.4, correction_iterations=2) -> PrimitiveOutcome`:
      for each stage, solve it, then move: `free` stages through
      `planner.plan_to_joint`; `linear` stages through
      `planner.plan_cartesian` for the approach-side part and, for the part
