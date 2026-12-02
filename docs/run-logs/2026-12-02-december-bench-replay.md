@@ -2,6 +2,8 @@
 
 The December profile reduces pooled arm-position RMS error from 0.492° to 0.185° on six reserved recordings. Absolute wrist registration still favors the earlier survey bundle. Use the new profile for offline, slow free-space motion in the sampled poses. The evidence leaves contact timing, grasp success and absolute millimetre placement open.
 
+A subsequent archive audit measured about 42 mm per square from July RGB-D and retained the earlier Kinex wrist projector for board features. It supplies one measurement request for the current board. [Board scale and wrist registration](2026-12-02-bench-board-scale-and-wrist.md)
+
 ## Reproduce on Kelly's Mac
 
 Run in the isolated checkout. The render needs the tracked profile and vendored meshes only. The regression additionally reads the hash-bound local survey and motion recordings.

@@ -36,3 +36,7 @@ The parallel method branch's SimTrajectory at eaec64b3 uses six absolute joint t
 | source_sha256, profile_sha256 | Identities of original telemetry bytes and the fitted scene/encoder model |
 
 The five development exports are available under development/ with --export-development. Keep the six held_out files out of method fitting. No task-goal position was observed in these no-contact traces. No synthetic goal, fixed 20 Hz clock, or measured action-ack time is supplied. See the December bench replay run log for exact reproduction and scores.
+
+## Wrist grid projection v1
+
+For December planar wrist observations, use `sim2claw bench-wrist-grid` or `WristGrid.retained().project_grid(observation_native, file_rank)`. Supply the same five observed angles in degrees and jaw percentage as the native replay interface. Grid coordinates count squares from the a1 outside playing corner towards h1 and a8. The centre of b1 is (1.5, 0.5). Image coordinates are native 1280 × 720 pixels, increasing right and down on Innomaker 312. This projection accepts a measured or explicitly labeled simulated pose without a timestamp. The caller supplies the corresponding observation time for a sequence. Use `bench-registration --check` for the four-pose static comparison. The projector, its unit convention and its retained FK are bound together. Its physical metric mount remains unresolved. [Archival calibration and held-out errors](../run-logs/2026-12-02-bench-board-scale-and-wrist.md)
