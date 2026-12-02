@@ -120,8 +120,8 @@ def build_parser() -> argparse.ArgumentParser:
     render.add_argument(
         "--output", type=Path, default=DEFAULT_OUTPUT_ROOT / "render.png"
     )
-    render.add_argument("--width", type=int, default=768)
-    render.add_argument("--height", type=int, default=1152)
+    render.add_argument("--width", type=int)
+    render.add_argument("--height", type=int)
     render.add_argument("--settle-steps", type=int, default=500)
     render.add_argument(
         "--camera",
@@ -133,10 +133,15 @@ def build_parser() -> argparse.ArgumentParser:
             "studio_left",
             "studio_right",
             "studio_mug",
+            "bench_c922", "bench_pi", "bench_wrist",
         ),
         default="photo_reference",
     )
     render.add_argument("--scan-overlay", action="store_true")
+
+    bench_replay = subparsers.add_parser("bench-replay", help="evaluate the December bench against retained local recordings")
+    bench_replay.add_argument("--evidence-root", type=Path, required=True)
+    bench_replay.add_argument("--output-directory", type=Path, required=True)
 
     compare = subparsers.add_parser(
         "compare-alignment",
@@ -1347,11 +1352,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "fetch-polycam":
         print(json.dumps(fetch_capture(), indent=2, sort_keys=True))
         return 0
+    if args.command == "bench-replay":
+        from .bench_evaluate import evaluate
+
+        result = evaluate(args.evidence_root, args.output_directory)
+        print(json.dumps(result["summary"], indent=2))
+        return 0
+    if args.command == "render" and args.camera.startswith("bench_"):
+        from .bench_visual import render_bench
+
+        if args.scan_overlay:
+            raise ValueError("the December bench has no registered scan overlay")
+        print(json.dumps(render_bench(args.output, args.camera, args.width, args.height, args.settle_steps), indent=2))
+        return 0
     if args.command == "render":
         report = render_scene(
             output_path=args.output,
-            width=args.width,
-            height=args.height,
+            width=768 if args.width is None else args.width,
+            height=1152 if args.height is None else args.height,
             settle_steps=args.settle_steps,
             camera=args.camera,
             scan_overlay=args.scan_overlay,

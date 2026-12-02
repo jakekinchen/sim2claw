@@ -75,6 +75,8 @@
     "runs/kinex-physical-b1-bdz_jfzu/b1-vision-wrist-1/measured-step.json": "153dd1cb44619caa19796eae1b68c134b6bfc97ba4bd7bd9831645753649b7c0",
     "runs/kinex-physical-b1-bdz_jfzu/b1-vision-wrist-1/motion.jsonl": "14866c1905cce5a4b6164726ecc0bcfd9adb3aea09eee5a8aa479c5ae298e7c0",
     "runs/kinex-physical-b1-bdz_jfzu/board-pose-fit.json": "a839cad556287ef2b079cc3d1d8212e81d19b3eb066e91c8ca5d77685805af1d",
-    "runs/physical_excitation/20260725-follower-only-v1/simulation-canary-v1/candidate_manifest.json": "f4110c4be9712aa14df9682ce0e28f4d7f0d6d00bc8bc2561290cc49de18f170"
+    "runs/physical_excitation/20260725-follower-only-v1/simulation-canary-v1/candidate_manifest.json": "f4110c4be9712aa14df9682ce0e28f4d7f0d6d00bc8bc2561290cc49de18f170",
+    "runs/kinex-board-calibration-dec01/physical-02/home/pi.jpg": "0204ad4f8d981039c1b2773c5136636f7916310af6ce6be4e8bafed080136df0",
+    "runs/kinex-board-calibration-dec01/physical-02/home/logitech.jpg": "ab91f3e696e5a534e372470116dbff060c0739fbd96cf7d01b7bcc69d7cf2d3c"
   }
 }
