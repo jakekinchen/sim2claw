@@ -125,10 +125,14 @@ class RookCapture:
         for label, body in enumerate((env.piece_body, self.fixed, self.moving), 1):
             self.geom_labels[m.geom_bodyid == body] = label
         focal = s["height"] / (2 * math.tan(math.radians(m.cam_fovy[self.camera]) / 2))
-        if (
-            m.cam_mode[self.camera] != mujoco.mjtCamLight.mjCAMLIGHT_FIXED
-            or m.cam_bodyid[self.camera] != 0
-        ):
+        target = m.cam_targetbodyid[self.camera]
+        fixed_axes = m.cam_mode[self.camera] == mujoco.mjtCamLight.mjCAMLIGHT_FIXED
+        static_target = (
+            m.cam_mode[self.camera] == mujoco.mjtCamLight.mjCAMLIGHT_TARGETBODY
+            and target >= 0
+            and m.body_weldid[target] == 0
+        )
+        if m.cam_bodyid[self.camera] != 0 or not (fixed_axes or static_target):
             raise ValueError("capture requires a world-fixed calibrated camera")
         self.calibration = {
             "camera": s["camera"],
