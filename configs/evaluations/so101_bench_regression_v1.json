@@ -1,0 +1,382 @@
+{
+  "schema": "sim2claw.bench_regression_baseline.v1",
+  "freeze_commit": "5b490c14",
+  "profile_sha256": "6ce3a4521b5e671567e6537075026789fd18eeec47d5ce5d4b0b71a037b4a5d6",
+  "evidence_manifest_sha256": "fb71a18a7ea81e7830f6a5c11583ef74c1327b79c525e237c03b1c3a0815247a",
+  "abs_tolerance_deg_pct": 0.005,
+  "abs_tolerance_px": 0.1,
+  "runs": {
+    "b1-vision-pan-1": {
+      "stock": {
+        "samples": 324,
+        "axis_rmse_native": [
+          0.388542,
+          0.010636,
+          0.641923,
+          0.01113,
+          0.002784,
+          0.001161
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 3.0529,
+          "bench_pi": 1.17726
+        }
+      },
+      "july_timing": {
+        "samples": 324,
+        "axis_rmse_native": [
+          0.323994,
+          0.019241,
+          0.087517,
+          0.023658,
+          0.003443,
+          0.00121
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 3.05761,
+          "bench_pi": 1.28921
+        }
+      },
+      "bench": {
+        "samples": 324,
+        "axis_rmse_native": [
+          0.136393,
+          0.077703,
+          0.360942,
+          0.146767,
+          0.009191,
+          0.001148
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 3.38773,
+          "bench_pi": 4.53585
+        }
+      }
+    },
+    "b1-vision-lift-1": {
+      "stock": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.000109,
+          0.499319,
+          0.641757,
+          0.012659,
+          0.000903,
+          0.000168
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 1.97816,
+          "bench_pi": 1.71972
+        }
+      },
+      "july_timing": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.000109,
+          0.441035,
+          0.089683,
+          0.025436,
+          0.001645,
+          0.000141
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 1.81015,
+          "bench_pi": 1.48561
+        }
+      },
+      "bench": {
+        "samples": 322,
+        "axis_rmse_native": [
+          2.4e-05,
+          0.091636,
+          0.359973,
+          0.148396,
+          0.008414,
+          0.000621
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 3.20156,
+          "bench_pi": 2.06418
+        }
+      }
+    },
+    "b1-vision-elbow-1": {
+      "stock": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.000145,
+          0.009974,
+          1.800851,
+          0.012811,
+          0.000905,
+          0.000168
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 16.22062,
+          "bench_pi": 16.41194
+        }
+      },
+      "july_timing": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.000145,
+          0.019336,
+          1.731362,
+          0.025548,
+          0.001647,
+          0.000141
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 20.99317,
+          "bench_pi": 21.19384
+        }
+      },
+      "bench": {
+        "samples": 322,
+        "axis_rmse_native": [
+          3.3e-05,
+          0.081757,
+          0.418568,
+          0.149898,
+          0.008456,
+          0.00062
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 7.06661,
+          "bench_pi": 7.2343
+        }
+      }
+    },
+    "b1-vision-wrist-1": {
+      "stock": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.000109,
+          0.009407,
+          0.641795,
+          0.601705,
+          0.000906,
+          0.000168
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 1.70874,
+          "bench_pi": 3.43945
+        }
+      },
+      "july_timing": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.000109,
+          0.01831,
+          0.090137,
+          0.546506,
+          0.00165,
+          0.000141
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 1.64395,
+          "bench_pi": 3.36577
+        }
+      },
+      "bench": {
+        "samples": 322,
+        "axis_rmse_native": [
+          2.4e-05,
+          0.079369,
+          0.360538,
+          0.097855,
+          0.008439,
+          0.00062
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 3.98922,
+          "bench_pi": 3.19383
+        }
+      }
+    },
+    "b1-vision-approach-test": {
+      "stock": {
+        "samples": 284,
+        "axis_rmse_native": [
+          0.383473,
+          0.42939,
+          0.641775,
+          0.537298,
+          0.000911,
+          0.000172
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 2.68763,
+          "bench_pi": 1.70763
+        }
+      },
+      "july_timing": {
+        "samples": 284,
+        "axis_rmse_native": [
+          0.34056,
+          0.384988,
+          0.090006,
+          0.497991,
+          0.001658,
+          0.000146
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 2.54277,
+          "bench_pi": 1.87405
+        }
+      },
+      "bench": {
+        "samples": 284,
+        "axis_rmse_native": [
+          0.145225,
+          0.095563,
+          0.34406,
+          0.131293,
+          0.007803,
+          0.00057
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 4.22596,
+          "bench_pi": 0.80425
+        }
+      }
+    },
+    "b1-vision-depth-test": {
+      "stock": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.158683,
+          0.548745,
+          0.554003,
+          0.585606,
+          0.000909,
+          0.000168
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 6.61542,
+          "bench_pi": 8.02421
+        }
+      },
+      "july_timing": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.158616,
+          0.498306,
+          0.090604,
+          0.528489,
+          0.001656,
+          0.000141
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 6.51932,
+          "bench_pi": 7.9262
+        }
+      },
+      "bench": {
+        "samples": 322,
+        "axis_rmse_native": [
+          0.036662,
+          0.097012,
+          0.394913,
+          0.077716,
+          0.008489,
+          0.000621
+        ],
+        "pad_displacement_error_px": {
+          "bench_c922": 3.0175,
+          "bench_pi": 3.50606
+        }
+      }
+    }
+  },
+  "poses": {
+    "held_a": {
+      "previous_bundle": {
+        "bench_wrist": {
+          "points": 8,
+          "rms_px": 3.2286165761751757
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 3.0463711737540855
+        }
+      },
+      "bench": {
+        "bench_wrist": {
+          "points": 8,
+          "rms_px": 5.42630366736145
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 3.545695040096802
+        }
+      }
+    },
+    "held_b": {
+      "previous_bundle": {
+        "bench_wrist": {
+          "points": 13,
+          "rms_px": 11.996510314438847
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 4.197560508578205
+        }
+      },
+      "bench": {
+        "bench_wrist": {
+          "points": 13,
+          "rms_px": 20.037012163247223
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 4.549335074873804
+        }
+      }
+    },
+    "repeat": {
+      "previous_bundle": {
+        "bench_wrist": {
+          "points": 11,
+          "rms_px": 3.843532953484423
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 3.7564752134261608
+        }
+      },
+      "bench": {
+        "bench_wrist": {
+          "points": 11,
+          "rms_px": 5.431350875872566
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 2.719466277414645
+        }
+      }
+    },
+    "unloaded_probe_middle": {
+      "previous_bundle": {
+        "bench_wrist": {
+          "points": 10,
+          "rms_px": 12.587441460847803
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 5.252377905861989
+        }
+      },
+      "bench": {
+        "bench_wrist": {
+          "points": 10,
+          "rms_px": 24.456425507430385
+        },
+        "bench_c922": {
+          "points": 2,
+          "rms_px": 6.057578816959925
+        }
+      }
+    }
+  }
+}

@@ -142,6 +142,8 @@ def build_parser() -> argparse.ArgumentParser:
     bench_replay = subparsers.add_parser("bench-replay", help="evaluate the December bench against retained local recordings")
     bench_replay.add_argument("--evidence-root", type=Path, required=True)
     bench_replay.add_argument("--output-directory", type=Path, required=True)
+    bench_replay.add_argument("--export-development", action="store_true", help="export the five separate development episodes")
+    bench_replay.add_argument("--check", action="store_true", help="check each result against the frozen regression")
 
     compare = subparsers.add_parser(
         "compare-alignment",
@@ -1353,9 +1355,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(fetch_capture(), indent=2, sort_keys=True))
         return 0
     if args.command == "bench-replay":
-        from .bench_evaluate import evaluate
+        from .bench_evaluate import check_regression, evaluate
 
-        result = evaluate(args.evidence_root, args.output_directory)
+        result = evaluate(args.evidence_root, args.output_directory, export_development=args.export_development)
+        if args.check:
+            check_regression(result)
         print(json.dumps(result["summary"], indent=2))
         return 0
     if args.command == "render" and args.camera.startswith("bench_"):

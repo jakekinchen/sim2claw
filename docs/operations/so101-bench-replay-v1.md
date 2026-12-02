@@ -20,3 +20,19 @@ Read time is a host proxy. Servo acknowledgment, exposure and device-synchronize
 - Use physical-01, physical-04 and the three jaw correspondence/bracket runs for actuator development. Allow the earlier July timing prior and the earlier gravity analysis as literature within the project. Exclude the whole physical-02 trace from new actuator fitting. The previous gravity analysis used physical-02, so exclude that run from the primary held-out dynamic result.
 - Primary held-out dynamic tests are the five individual b1-vision pan/lift/elbow/wrist/approach runs plus b1-vision-depth-test. Compare stock MuJoCo, the historical timing candidate and the frozen new model. Report body RMS degrees, per-axis RMS in native units, run breakdown and image-space C922/Pi hold-minus-baseline pad movement. Camera evidence is associated by retained host observation windows. The board-relative crown cancels for this displacement metric.
 - Geometry and actuator candidates freeze before evaluating holdouts. Pixel, angle and metric evidence stay separate. Missing observations have no score. The regression compares deterministic results to the frozen model's output and retains negative results.
+
+## Method handoff
+
+The parallel method branch's SimTrajectory at eaec64b3 uses six absolute joint targets and positions in radians. Its historical 20 Hz timestamps and world-space goal belong to its original scene. The bench export uses the same joint order and radian field names. One NPZ file contains one complete run. Read with numpy.load and allow_pickle=False.
+
+| NPZ field | Units or convention |
+| --- | --- |
+| schema, partition | sim2claw.bench_trajectory.v1 and development or held_out |
+| joint_names | Left-prefixed MuJoCo joint names in the order above |
+| joint_target_rad, joint_position_rad | N × 6 absolute calibrated model angles on command_s and read_s, respectively |
+| action_native, observation_native | Original native-degree/percentage values |
+| predicted_joint_position_rad | December open-loop result on read_s, exported for evaluation runs |
+| board_to_world_m | 4 × 4 rigid transform. Multiply a board point in homogeneous metres to obtain its simulation-world position. |
+| source_sha256, profile_sha256 | Identities of original telemetry bytes and the fitted scene/encoder model |
+
+The five development exports are available under development/ with --export-development. Keep the six held_out files out of method fitting. No task-goal position was observed in these no-contact traces. No synthetic goal, fixed 20 Hz clock, or measured action-ack time is supplied. See the December bench replay run log for exact reproduction and scores.
