@@ -16,12 +16,15 @@ from sim2claw.groot_chess import (
 )
 from sim2claw.groot_execution import physics_targets_from_waypoints, sample_phase
 from sim2claw.offline_waypoints import (
+    UnreachablePlacement,
     load_training_trajectories,
     translate_placement_waypoints,
 )
+from sim2claw.rook_observations import PROTOCOL, development_contract, jaw_pose_labels
+from sim2claw.scene import board_square_center, registered_board_center
 
 
-def paired_replay(task, index, donor, goal, adapter, actions):
+def paired_replay(task, index, donor, goal, adapter, actions, *, record_grasp=False):
     snapshots = {}
     donor_goal = np.asarray(donor.goal_world_m)
 
@@ -48,6 +51,20 @@ def paired_replay(task, index, donor, goal, adapter, actions):
                         np.linalg.norm(position[:2] - donor_goal[:2]) * 1000
                     ),
                 }
+                if record_grasp:
+                    scratch = mujoco.MjData(env.model)
+                    scratch.qpos[:] = env.data.qpos
+                    mujoco.mj_fwdPosition(env.model, scratch)
+                    grasp = jaw_pose_labels(env, scratch)
+                    snapshots[phase].update(
+                        piece_in_jaw_m=grasp["piece_in_jaw_m"].tolist(),
+                        touching_jaw_bodies=int(grasp["fixed_contact"])
+                        + int(grasp["moving_contact"]),
+                        rise_m=float(
+                            scratch.xpos[env.piece_body, 2] - env.initial_piece_height_m
+                        ),
+                        upright_cosine=float(grasp["upright_cosine"]),
+                    )
 
     verdict = _evaluate_groot_sampled_controls(
         task, split="training", episode_index=index, controls=controls
@@ -56,6 +73,35 @@ def paired_replay(task, index, donor, goal, adapter, actions):
         "placed": verdict["success"],
         "lifted": verdict["gates"]["minimum_piece_rise"]["passed"],
         "phases": snapshots,
+        **({"gates": verdict["gates"]} if record_grasp else {}),
+    }
+
+
+def frozen_rook_replay(task, bank):
+    dev, _ = development_contract(json.loads(PROTOCOL.read_text()))
+    donor = next(row for row in bank if row.seed == 1301)
+    center = registered_board_center(task["scene"]["scene_id"])
+    results = []
+    for i, row in enumerate(dev["training_episodes"]):
+        goal = board_square_center(
+            row["target_square"], board_center_in_table_frame_xy_m=center
+        )
+        try:
+            actions = translate_placement_waypoints(task, donor, goal)
+        except UnreachablePlacement as exc:
+            outcome = {"placed": False, "rollout_executed": False, "reason": str(exc)}
+        else:
+            outcome = paired_replay(
+                dev, i, donor, goal, "linear_same_phase", actions, record_grasp=True
+            )
+            outcome["rollout_executed"] = True
+        results.append({**row, **outcome})
+    return {
+        "reference": "post_lift_world_goal_translation",
+        "source_seed": donor.seed,
+        "donor_parquet_sha256": donor.parquet_sha256,
+        "reserved_runs": 0,
+        "results": results,
     }
 
 
@@ -63,9 +109,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--training-dataset", type=Path, required=True)
     parser.add_argument("--translate-goal", action="store_true")
+    parser.add_argument(
+        "--rook-development",
+        action="store_true",
+        help="Run the frozen translated donor on the new rook development protocol",
+    )
     args = parser.parse_args()
     task = load_groot_task_contract()
     bank = load_training_trajectories(args.training_dataset)
+    if args.rook_development:
+        print(json.dumps(frozen_rook_replay(task, bank), indent=2))
+        return
     donors = [row for row in bank if row.seed in (1301, 1311, 1321)]
     results = []
     for i, episode in enumerate(bank):

@@ -23,7 +23,6 @@ from .groot_chess import (
 from .paths import REPO_ROOT
 from .scene import ROBOT_JOINTS, board_square_center, registered_board_center
 
-
 PROTOCOL = REPO_ROOT / "configs/data/rook_grasp_observations_v1.json"
 
 
@@ -60,14 +59,15 @@ def development_contract(protocol):
         for split in ("development", "reserved")
     ]
     historical = task["training_episodes"] + task["held_out_episodes"]
+
+    def identities(rows, key):
+        return {tuple(r[key]) if isinstance(r[key], list) else r[key] for r in rows}
+
     for key in ("seed", "piece_planar_offset_m"):
-
-        def identities(rows):
-            return {tuple(r[key]) if isinstance(r[key], list) else r[key] for r in rows}
-
-        if identities(development) & identities(reserved) or (
-            identities(development + reserved) & identities(historical)
-        ):
+        dev, hold, past = (
+            identities(rows, key) for rows in (development, reserved, historical)
+        )
+        if dev & hold or (dev | hold) & past:
             raise ValueError(f"overlapping reset {key}")
     past_rook_gate = {
         c["target_square"]
@@ -89,6 +89,35 @@ def development_contract(protocol):
     ]
     task["training_episodes"] = development
     return task, reserved
+
+
+def jaw_pose_labels(env, d):
+    """Geometric evaluator labels from kinematics forwarded at a single qpos."""
+    m = env.model
+    fixed = int(m.geom_bodyid[m.geom(f"{env.arm}_fixed_jaw_sph_tip2").id])
+    moving = m.body(f"{env.arm}_moving_jaw_so101_v1").id
+    pinch = _pinch_point(m, d, env.arm, env.pinch_local)
+    rotation = d.xmat[fixed].reshape(3, 3)
+    piece = d.xpos[env.piece_body].copy()
+    piece_rot = d.xmat[env.piece_body].reshape(3, 3)
+    touching = set()
+    for contact in d.contact:
+        bodies = {
+            int(m.geom_bodyid[contact.geom1]),
+            int(m.geom_bodyid[contact.geom2]),
+        }
+        if env.piece_body in bodies and contact.dist <= 0:
+            touching.update(bodies & env.jaw_bodies)
+    return {
+        "pinch_world_m": pinch,
+        "world_from_jaw_rotation": rotation.copy(),
+        "piece_world_m": piece,
+        "piece_in_jaw_m": rotation.T @ (piece - pinch),
+        "jaw_from_piece_rotation": rotation.T @ piece_rot,
+        "upright_cosine": piece_rot[2, 2],
+        "fixed_contact": fixed in touching,
+        "moving_contact": moving in touching,
+    }
 
 
 class RookCapture:
@@ -162,18 +191,6 @@ class RookCapture:
         d.qvel[:] = env.data.qvel
         d.time = env.data.time
         mujoco.mj_fwdPosition(m, d)
-        pinch = _pinch_point(m, d, env.arm, env.pinch_local)
-        rotation = d.xmat[self.fixed].reshape(3, 3)
-        piece = d.xpos[env.piece_body].copy()
-        piece_rot = d.xmat[env.piece_body].reshape(3, 3)
-        touching = set()
-        for contact in d.contact:
-            bodies = {
-                int(m.geom_bodyid[contact.geom1]),
-                int(m.geom_bodyid[contact.geom2]),
-            }
-            if env.piece_body in bodies and contact.dist <= 0:
-                touching.update(bodies & env.jaw_bodies)
         row = len(self.observations["step"])
         for k, v in {
             "step": step,
@@ -184,14 +201,7 @@ class RookCapture:
         for k, v in {
             "step": step,
             "phase": phase,
-            "pinch_world_m": pinch,
-            "world_from_jaw_rotation": rotation.copy(),
-            "piece_world_m": piece,
-            "piece_in_jaw_m": rotation.T @ (piece - pinch),
-            "jaw_from_piece_rotation": rotation.T @ piece_rot,
-            "upright_cosine": piece_rot[2, 2],
-            "fixed_contact": self.fixed in touching,
-            "moving_contact": self.moving in touching,
+            **jaw_pose_labels(env, d),
         }.items():
             self.labels[k].append(v)
         if row % self.sampling["image_every_n_samples"] == 0 or step in self.boundaries:
