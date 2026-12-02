@@ -38,3 +38,6 @@ ros2/generated/
 
 # Kinex device URDFs generated from the MuJoCo model (sim2claw.capability.ros.kinex_profiles)
 /.kinex/devices/*/*.urdf
+
+# Superpowers SDD working files (plans, findings, reports)
+.superpowers/
