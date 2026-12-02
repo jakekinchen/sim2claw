@@ -16,6 +16,7 @@ from sim2claw.capability.planning import (
     arm_body_ids,
     arm_joint_names,
 )
+from sim2claw.capability.planning import mujoco_planner
 from sim2claw.capability.planning.kinematics import _coarse_to_fine
 from sim2claw.capability.types import MotionPlanner
 from sim2claw.current_workcell import build_current_workcell_spec, initialize_robot_poses
@@ -260,6 +261,50 @@ def test_plan_is_deterministic_for_a_seed(box_scene) -> None:
         np.testing.assert_array_equal(
             first.trajectory.times_array(), other.trajectory.times_array()
         )
+
+
+def test_smoothing_never_lengthens_the_timed_trajectory(box_scene, monkeypatch) -> None:
+    """Every waypoint is a full stop, so shortcuts must lower the timed duration."""
+
+    model, scene, start, goal = box_scene
+    seeds = range(6)
+
+    def durations() -> dict[int, float]:
+        out = {}
+        for seed in seeds:
+            result = MujocoPlanner(model, scene_qpos=scene, seed=seed).plan_to_joint(
+                "left", start, goal
+            )
+            assert result.success and result.diagnostics["method"] == "rrt_connect"
+            out[seed] = result.trajectory.duration_s
+        return out
+
+    splice_checks = []
+    segment_free = CollisionChecker.segment_free
+
+    def spy(self, q0, q1, resolution_rad=0.02, *, gripper=None, include_start=True):
+        if include_start:
+            splice_checks.append(np.asarray(q0, dtype=float).copy())
+        return segment_free(
+            self, q0, q1, resolution_rad, gripper=gripper, include_start=include_start
+        )
+
+    with monkeypatch.context() as patch:
+        patch.setattr(CollisionChecker, "segment_free", spy)
+        smoothed = durations()
+    with monkeypatch.context() as patch:
+        patch.setattr(mujoco_planner, "SHORTCUT_ATTEMPTS", 0)
+        greedy_only = durations()
+    with monkeypatch.context() as patch:
+        patch.setattr(MujocoPlanner, "_shortcut", lambda self, path, edge_free, rng: path)
+        unsmoothed = durations()
+
+    for seed in seeds:
+        assert smoothed[seed] <= greedy_only[seed] + 1e-9
+        assert greedy_only[seed] <= unsmoothed[seed] + 1e-9
+        assert smoothed[seed] < unsmoothed[seed]
+    # Partial shortcuts that pass the duration test check their splice point.
+    assert splice_checks
 
 
 def test_plan_respects_per_joint_limits(box_scene) -> None:

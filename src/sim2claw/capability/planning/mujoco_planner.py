@@ -357,8 +357,8 @@ class MujocoPlanner:
             "edge_resolution_rad": resolution,
         }
 
-        def edge_free(q0: np.ndarray, q1: np.ndarray) -> bool:
-            return checker.segment_free(q0, q1, resolution, include_start=False)
+        def edge_free(q0: np.ndarray, q1: np.ndarray, include_start: bool = False) -> bool:
+            return checker.segment_free(q0, q1, resolution, include_start=include_start)
 
         if edge_free(start, goal):
             diagnostics.update(method="straight", rrt_iterations=0, raw_waypoints=2)
@@ -422,16 +422,33 @@ class MujocoPlanner:
             tree_a, tree_b = tree_b, tree_a
         return None, RRT_MAX_ITERATIONS, [start_tree.size, goal_tree.size]
 
-    @staticmethod
-    def _shortcut(path: list[np.ndarray], edge_free, rng: np.random.Generator) -> list[np.ndarray]:
-        """Greedy vertex shortcutting, then seeded random partial shortcuts."""
+    def _shortcut(
+        self, path: list[np.ndarray], edge_free, rng: np.random.Generator
+    ) -> list[np.ndarray]:
+        """Shorten the executed (rest-to-rest timed) duration of ``path``.
 
-        # Greedy: from each kept vertex jump to the farthest visible vertex.
+        Every waypoint is a full stop under :meth:`_time_parameterize`, so the
+        objective is the timed duration, not joint-path length: a shortcut is
+        accepted only when it is collision-free *and* strictly lowers the
+        duration. Greedy pass first (from each kept vertex, jump to the
+        farthest vertex that is visible and faster to reach directly), then
+        seeded random partial shortcuts between points on two different
+        segments; these add a stop at each splice point, so most are rejected
+        unless they cut a corner worth the extra stops. The result is never
+        slower than the input path.
+        """
+
+        duration = self._segment_duration
+        segment = [duration(b - a) for a, b in zip(path[:-1], path[1:])]
+        elapsed = np.concatenate([[0.0], np.cumsum(segment)])
         out = [path[0]]
         i = 0
         while i < len(path) - 1:
             j = len(path) - 1
-            while j > i + 1 and not edge_free(path[i], path[j]):
+            while j > i + 1 and not (
+                duration(path[j] - path[i]) < elapsed[j] - elapsed[i] - 1e-9
+                and edge_free(path[i], path[j])
+            ):
                 j -= 1
             out.append(path[j])
             i = j
@@ -451,7 +468,11 @@ class MujocoPlanner:
                 continue
             qa = nodes[ia] + (nodes[ia + 1] - nodes[ia]) * ((a - cumulative[ia]) / lengths[ia])
             qb = nodes[ib] + (nodes[ib + 1] - nodes[ib]) * ((b - cumulative[ib]) / lengths[ib])
-            if edge_free(qa, qb):
+            before = sum(duration(nodes[k + 1] - nodes[k]) for k in range(ia, ib + 1))
+            after = duration(qa - nodes[ia]) + duration(qb - qa) + duration(nodes[ib + 1] - qb)
+            # The splice point qa lies between the parent edge's check points,
+            # so it is checked explicitly (include_start=True).
+            if after < before - 1e-9 and edge_free(qa, qb, include_start=True):
                 path = path[: ia + 1] + [qa, qb] + path[ib + 1 :]
 
         cleaned = [path[0]]
@@ -607,19 +628,10 @@ class MujocoPlanner:
         offset = 0.0
         for a, b in zip(path[:-1], path[1:]):
             delta = b - a
-            magnitude = np.abs(delta)
-            moving = magnitude > 1e-12
-            if not moving.any():
+            profile = self._segment_profile(delta)
+            if profile is None:
                 continue
-            speed = float(np.min(self.max_joint_velocity[moving] / magnitude[moving]))
-            accel = float(np.min(self.max_joint_acceleration[moving] / magnitude[moving]))
-            if speed * speed / accel >= 1.0:  # triangular: cruise speed never reached
-                t_acc = math.sqrt(1.0 / accel)
-                duration = 2.0 * t_acc
-            else:
-                t_acc = speed / accel
-                duration = 2.0 * t_acc + (1.0 - speed * t_acc) / speed
-            peak = accel * t_acc
+            duration, t_acc, accel, peak = profile
             count = max(1, int(math.ceil(duration / SAMPLE_DT_S)))
             times = np.linspace(0.0, duration, count + 1)[1:]
             s = np.where(
@@ -644,6 +656,30 @@ class MujocoPlanner:
                 )
             offset += duration
         return JointTrajectory(names, tuple(points))
+
+    def _segment_profile(self, delta: np.ndarray) -> tuple[float, float, float, float] | None:
+        """``(duration, t_acc, accel, peak)`` of the normalized rest-to-rest
+        trapezoid ``s: 0 -> 1`` moving every joint by ``delta`` (``None`` if
+        nothing moves). Speed and acceleration of ``s`` are bounded by the most
+        limiting joint."""
+
+        magnitude = np.abs(delta)
+        moving = magnitude > 1e-12
+        if not moving.any():
+            return None
+        speed = float(np.min(self.max_joint_velocity[moving] / magnitude[moving]))
+        accel = float(np.min(self.max_joint_acceleration[moving] / magnitude[moving]))
+        if speed * speed / accel >= 1.0:  # triangular: cruise speed never reached
+            t_acc = math.sqrt(1.0 / accel)
+            duration = 2.0 * t_acc
+        else:
+            t_acc = speed / accel
+            duration = 2.0 * t_acc + (1.0 - speed * t_acc) / speed
+        return duration, t_acc, accel, accel * t_acc
+
+    def _segment_duration(self, delta: np.ndarray) -> float:
+        profile = self._segment_profile(delta)
+        return 0.0 if profile is None else profile[0]
 
     def _time_cartesian(
         self, arm: str, configurations: list[np.ndarray], arc_lengths: list[float]
