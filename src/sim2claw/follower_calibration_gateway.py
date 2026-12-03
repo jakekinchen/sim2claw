@@ -1,0 +1,276 @@
+"""Install a measured follower profile without writing torque or position goals."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+
+from .physical_gateway import PhysicalGatewayError, ROBOT_JOINTS
+
+
+CALIBRATION_FIELDS = {"range_min": 9, "range_max": 11, "homing_offset": 31}
+CALIBRATABLE_JOINTS = {"shoulder_lift", "elbow_flex", "wrist_flex"}
+SERVO_IDS = tuple(range(1, len(ROBOT_JOINTS) + 1))
+
+
+def _load_profile(path: Path, expected_sha256: str) -> tuple[bytes, dict]:
+    data = path.read_bytes()
+    if hashlib.sha256(data).hexdigest() != expected_sha256:
+        raise PhysicalGatewayError(f"Profile does not match the expected SHA-256: {path}")
+    profile = json.loads(data)
+    if not isinstance(profile, dict) or set(profile) != set(ROBOT_JOINTS):
+        raise PhysicalGatewayError("Expected the complete SO-101 joint mapping.")
+    for motor_id, joint in enumerate(ROBOT_JOINTS, 1):
+        row = profile[joint]
+        if (
+            not isinstance(row, dict)
+            or set(row) != {"id", "drive_mode", *CALIBRATION_FIELDS}
+            or any(type(value) is not int for value in row.values())
+            or row["id"] != motor_id
+            or row["drive_mode"] != 0
+            or not -2047 <= row["homing_offset"] <= 2047
+            or not 0 <= row["range_min"] < row["range_max"] <= 4095
+        ):
+            raise PhysicalGatewayError(f"Invalid calibration row: {joint}.")
+    return data, profile
+
+
+def _words(row: dict) -> dict[int, int]:
+    words = {address: row[field] for field, address in CALIBRATION_FIELDS.items()}
+    if words[31] < 0:
+        words[31] = 0x800 | abs(words[31])
+    return words
+
+
+@contextmanager
+def _owned_follower_port(port: str, serial_number: str, session_lock: Path):
+    import fcntl
+    import termios
+
+    import scservo_sdk as scs
+    from serial.tools import list_ports
+
+    matches = [
+        row for row in list_ports.comports()
+        if row.device == port and row.serial_number == serial_number
+        and row.vid == 0x1A86 and row.pid == 0x55D3
+    ]
+    if not serial_number or len(matches) != 1 or not port.startswith("/dev/cu."):
+        raise PhysicalGatewayError("Follower adapter USB identity does not match.")
+    alias = port.replace("/cu.", "/tty.", 1)
+    with session_lock.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        owned = subprocess.run(
+            ["/usr/sbin/lsof", "-nP", "-t", port, alias],
+            capture_output=True, timeout=3,
+        )
+        if owned.returncode != 1 or owned.stdout.strip() or owned.stderr.strip():
+            raise PhysicalGatewayError("Could not establish exclusive follower bus access.")
+        handler = scs.PortHandler(port)
+        try:
+            if not handler.setBaudRate(1_000_000):
+                raise PhysicalGatewayError("Could not open the follower adapter at 1 Mbps.")
+            fcntl.ioctl(handler.ser.fileno(), termios.TIOCEXCL)
+            yield handler, scs.PacketHandler(0)
+        finally:
+            if handler.is_open:
+                handler.closePort()
+
+
+class _CalibrationBus:
+    def __init__(self, handler, protocol, writes: list):
+        self.handler, self.protocol, self.writes = handler, protocol, writes
+        self.pending_write = None
+        self.transmit = handler.writePort
+        handler.writePort = self._guarded_transmit
+
+    def _guarded_transmit(self, packet):
+        frame = list(packet)
+        if (
+            len(frame) < 6 or frame[:2] != [255, 255] or frame[2] not in SERVO_IDS
+            or frame[3] != len(frame) - 4 or sum(frame[2:]) & 255 != 255
+        ):
+            raise PhysicalGatewayError("Invalid calibration packet.")
+        operation = frame[4]
+        if operation == 3 and tuple(frame[2:-1]) == self.pending_write:
+            self.pending_write = None
+            self.writes.append(frame)
+        elif not (
+            (operation == 1 and len(frame) == 6)
+            or (operation == 2 and len(frame) == 8 and tuple(frame[5:7]) in {
+                (3, 2), (0, 40), (40, 1), (55, 1), (56, 15), (9, 2), (11, 2), (31, 2),
+            })
+        ):
+            raise PhysicalGatewayError("Calibration gateway rejected an unapproved packet.")
+        return self.transmit(packet)
+
+    def read(self, servo_id: int, address: int, size: int) -> bytes:
+        data, status, error = self.protocol.readTxRx(self.handler, servo_id, address, size)
+        if status != 0 or error or len(data) != size:
+            raise PhysicalGatewayError(f"Servo {servo_id} register {address} did not read back.")
+        return bytes(data)
+
+    def torque_off(self):
+        if any(self.read(servo_id, 40, 1) != b"\x00" for servo_id in SERVO_IDS):
+            raise PhysicalGatewayError("Every follower servo must report torque off.")
+
+    def snapshot(self, servo_id: int) -> dict:
+        if self.protocol.ping(self.handler, servo_id) != (777, 0, 0):
+            raise PhysicalGatewayError(f"Servo {servo_id} identity check failed.")
+        config = self.read(servo_id, 0, 40)
+        torque = self.read(servo_id, 40, 1)[0]
+        lock = self.read(servo_id, 55, 1)[0]
+        feedback = self.read(servo_id, 56, 15)
+        position = int.from_bytes(feedback[:2], "little")
+        if (
+            config[5] != servo_id or config[33] != 0 or torque != 0
+            or lock not in (0, 1) or feedback[9:11] != b"\x00\x00"
+            or position > 4095
+        ):
+            raise PhysicalGatewayError(f"Servo {servo_id} must be stationary, healthy and torque off in position mode.")
+        return {
+            "words": {address: int.from_bytes(config[address:address + 2], "little")
+                      for address in CALIBRATION_FIELDS.values()},
+            "lock": lock, "position": position,
+        }
+
+    def write_verified(self, servo_id: int, address: int, value: int):
+        self.torque_off()
+        size = 1 if address == 55 and value in (0, 1) else 2
+        if size == 2 and address not in CALIBRATION_FIELDS.values():
+            raise PhysicalGatewayError("Invalid calibration register.")
+        data = value.to_bytes(size, "little")
+        self.pending_write = (servo_id, size + 3, 3, address, *data)
+        try:
+            _, device_error = self.protocol.writeTxRx(
+                self.handler, servo_id, address, size, list(data)
+            )
+        finally:
+            self.pending_write = None
+        if device_error:
+            raise PhysicalGatewayError(f"Servo {servo_id} reported an error writing register {address}.")
+        # The readback resolves even a missing acknowledgement without retrying the write.
+        if self.read(servo_id, address, size) != data:
+            raise PhysicalGatewayError(f"Servo {servo_id} register {address} write did not verify.")
+
+
+def _update_servo(bus, servo_id: int, current: dict, words: dict, final_lock: int):
+    if current["words"] != words:
+        if current["lock"]:
+            bus.write_verified(servo_id, 55, 0)
+        for address, value in words.items():
+            if current["words"][address] != value:
+                bus.write_verified(servo_id, address, value)
+        if final_lock:
+            bus.write_verified(servo_id, 55, final_lock)
+    elif current["lock"] != final_lock:
+        bus.write_verified(servo_id, 55, final_lock)
+
+
+def install_follower_calibration(
+    port: str, serial_number: str, *, saved_path: Path, candidate_path: Path,
+    baseline_sha256: str, candidate_sha256: str, session_lock: Path, receipt_dir: Path,
+) -> dict:
+    """Verify and apply a measured profile to three follower joints with torque off."""
+    baseline_bytes, baseline = _load_profile(saved_path, baseline_sha256)
+    candidate_bytes, candidate = _load_profile(candidate_path, candidate_sha256)
+    changed = [joint for joint in ROBOT_JOINTS if baseline[joint] != candidate[joint]]
+    if not changed or set(changed) - CALIBRATABLE_JOINTS:
+        raise PhysicalGatewayError("Expected changes to shoulder lift, elbow flex or wrist flex only.")
+    for joint in changed:
+        old, new = baseline[joint], candidate[joint]
+        if max(old["range_min"], new["range_min"]) >= min(old["range_max"], new["range_max"]):
+            raise PhysicalGatewayError(f"Non-overlapping encoder intervals for {joint}.")
+
+    receipt_dir.mkdir()
+    (receipt_dir / "baseline.json").write_bytes(baseline_bytes)
+    (receipt_dir / "candidate.json").write_bytes(candidate_bytes)
+    report = {
+        "status": "failed", "port": port, "serial_number": serial_number,
+        "baseline_sha256": baseline_sha256, "candidate_sha256": candidate_sha256,
+        "changed_joints": changed, "writes": [], "restoration_errors": {},
+        "motion_commands_sent": 0, "torque_writes_sent": 0,
+    }
+    receipt_path = receipt_dir / "installation.json"
+    receipt_path.write_text(json.dumps(report, indent=2) + "\n")
+    try:
+        with _owned_follower_port(port, serial_number, session_lock) as (handler, protocol):
+            bus = _CalibrationBus(handler, protocol, report["writes"])
+            before = {joint: bus.snapshot(row["id"]) for joint, row in baseline.items()}
+            report["before"] = before
+            expected_positions = {}
+            for joint in ROBOT_JOINTS:
+                old, new = baseline[joint], candidate[joint]
+                if before[joint]["words"] != _words(old):
+                    raise PhysicalGatewayError(f"Live calibration does not match {joint} baseline.")
+                position = (before[joint]["position"] + old["homing_offset"] - new["homing_offset"]) % 4096
+                if not new["range_min"] <= position <= new["range_max"]:
+                    raise PhysicalGatewayError(f"Current {joint} pose falls outside the candidate range.")
+                expected_positions[joint] = position
+            report["expected_positions"] = expected_positions
+            receipt_path.write_text(json.dumps(report, indent=2) + "\n")
+            attempted = report["attempted_joints"] = []
+            commit_started = False
+            try:
+                for joint in changed:
+                    original = before[joint]
+                    servo_id = baseline[joint]["id"]
+                    current = bus.snapshot(servo_id)
+                    if current != original:
+                        raise PhysicalGatewayError(f"{joint} changed before its calibration update.")
+                    attempted.append(joint)
+                    receipt_path.write_text(json.dumps(report, indent=2) + "\n")
+                    _update_servo(bus, servo_id, current, _words(candidate[joint]), original["lock"])
+                time.sleep(0.10)
+                after = {joint: bus.snapshot(row["id"]) for joint, row in candidate.items()}
+                report["after"] = after
+                for joint, snapshot in after.items():
+                    if (snapshot["words"] != _words(candidate[joint])
+                        or snapshot["lock"] != before[joint]["lock"]
+                        or abs(snapshot["position"] - expected_positions[joint]) > 8
+                        or not candidate[joint]["range_min"] <= snapshot["position"] <= candidate[joint]["range_max"]):
+                        raise PhysicalGatewayError(f"Post-installation verification failed for {joint}.")
+                if saved_path.read_bytes() != baseline_bytes:
+                    raise PhysicalGatewayError("Saved calibration changed during installation.")
+                with tempfile.NamedTemporaryFile(dir=saved_path.parent, delete=False) as stage:
+                    staged = Path(stage.name)
+                    try:
+                        stage.write(candidate_bytes)
+                        stage.flush()
+                        os.fsync(stage.fileno())
+                        commit_started = True
+                        os.replace(staged, saved_path)
+                    finally:
+                        staged.unlink(missing_ok=True)
+                report["status"] = "installed_and_verified_torque_off"
+            except BaseException:
+                # After publishing a fully verified profile, hardware and file
+                # must stay together even if interrupted during cleanup.
+                if commit_started and saved_path.read_bytes() == candidate_bytes:
+                    report["status"] = "installed_and_verified_torque_off"
+                    raise
+                for joint in reversed(attempted):
+                    servo_id = baseline[joint]["id"]
+                    original = before[joint]
+                    try:
+                        current = bus.snapshot(servo_id)
+                        _update_servo(bus, servo_id, current, original["words"], original["lock"])
+                        restored = bus.snapshot(servo_id)
+                        if (restored["words"], restored["lock"]) != (original["words"], original["lock"]):
+                            raise PhysicalGatewayError("Original calibration or lock did not verify.")
+                    except Exception as error:
+                        report["restoration_errors"][joint] = str(error)
+                raise
+    except Exception as error:
+        if report["status"] == "installed_and_verified_torque_off":
+            report["status"] = "installed_cleanup_failed"
+        report["error"] = str(error)
+    finally:
+        receipt_path.write_text(json.dumps(report, indent=2) + "\n")
+    return report

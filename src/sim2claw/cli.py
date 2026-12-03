@@ -358,6 +358,18 @@ def build_parser() -> argparse.ArgumentParser:
         "physical-gateway-preflight",
         help="open both identified buses torque-off and verify physical gateway state",
     )
+    install_calibration = subparsers.add_parser(
+        "physical-install-follower-calibration",
+        help="install an exact measured follower calibration with all follower torque off",
+    )
+    install_calibration.add_argument("--port", required=True)
+    install_calibration.add_argument("--serial-number", required=True)
+    install_calibration.add_argument("--saved-path", type=Path, required=True)
+    install_calibration.add_argument("--candidate-path", type=Path, required=True)
+    install_calibration.add_argument("--baseline-sha256", required=True)
+    install_calibration.add_argument("--candidate-sha256", required=True)
+    install_calibration.add_argument("--session-lock", type=Path, required=True)
+    install_calibration.add_argument("--receipt-dir", type=Path, required=True)
     physical_measurement = subparsers.add_parser(
         "physical-measurement-baseline",
         help="capture one preregistered torque-off camera and actuator baseline",
@@ -1579,6 +1591,18 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         print(json.dumps(physical_gateway_preflight(), indent=2, sort_keys=True))
         return 0
+    if args.command == "physical-install-follower-calibration":
+        from .follower_calibration_gateway import install_follower_calibration
+        from .physical_gateway import PhysicalGatewayError
+
+        inputs = vars(args).copy()
+        del inputs["command"]
+        try:
+            report = install_follower_calibration(**inputs)
+        except (PhysicalGatewayError, OSError, ValueError) as error:
+            report = {"status": "failed", "error": str(error)}
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0 if report["status"] == "installed_and_verified_torque_off" else 1
     if args.command == "inspect-robots-offline":
         try:
             from .inspect_robots_adapter import (
