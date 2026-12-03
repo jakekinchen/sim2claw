@@ -17,6 +17,7 @@ from .physical_gateway import PhysicalGatewayError, ROBOT_JOINTS
 CALIBRATION_FIELDS = {"range_min": 9, "range_max": 11, "homing_offset": 31}
 CALIBRATABLE_JOINTS = {"shoulder_lift", "elbow_flex", "wrist_flex"}
 SERVO_IDS = tuple(range(1, len(ROBOT_JOINTS) + 1))
+EEPROM_SETTLE_SECONDS = 0.08
 
 
 def _load_profile(path: Path, expected_sha256: str) -> tuple[bytes, dict]:
@@ -156,6 +157,7 @@ class _CalibrationBus:
         if device_error:
             raise PhysicalGatewayError(f"Servo {servo_id} reported an error writing register {address}.")
         # The readback resolves even a missing acknowledgement without retrying the write.
+        time.sleep(EEPROM_SETTLE_SECONDS)
         if self.read(servo_id, address, size) != data:
             raise PhysicalGatewayError(f"Servo {servo_id} register {address} write did not verify.")
 
@@ -173,9 +175,43 @@ def _update_servo(bus, servo_id: int, current: dict, words: dict, final_lock: in
         bus.write_verified(servo_id, 55, final_lock)
 
 
+def _resume_install_state(receipt, report, baseline, candidate, before):
+    """Admit only previously recorded transitions from the same two profiles."""
+    identity_fields = ("port", "serial_number", "baseline_sha256", "candidate_sha256")
+    if (
+        receipt["status"] != "failed"
+        or any(receipt[key] != report[key] for key in identity_fields)
+        or set(receipt["before"]) != set(ROBOT_JOINTS)
+    ):
+        raise PhysicalGatewayError("Resume receipt does not identify this failed installation.")
+    transmitted = {
+        (frame[2], frame[5], int.from_bytes(bytes(frame[6:-1]), "little"))
+        for frame in receipt["writes"]
+        if len(frame) in (8, 9) and frame[4] == 3
+    }
+    original = {}
+    for joint in ROBOT_JOINTS:
+        prior = receipt["before"][joint]
+        current = before[joint]
+        motor = baseline[joint]["id"]
+        old = _words(baseline[joint])
+        new = _words(candidate[joint])
+        if {int(address): value for address, value in prior["words"].items()} != old:
+            raise PhysicalGatewayError("Resume receipt has a different original calibration.")
+        for address, value in current["words"].items():
+            if value != old[address] and (value != new[address] or (motor, address, value) not in transmitted):
+                raise PhysicalGatewayError(f"Unexpected live calibration during resume: {joint}.")
+        lock = prior["lock"]
+        if lock not in (0, 1) or (lock != current["lock"] and (motor, 55, current["lock"]) not in transmitted):
+            raise PhysicalGatewayError(f"Unexpected EEPROM lock during resume: {joint}.")
+        original[joint] = {"words": old, "lock": lock}
+    return original
+
+
 def install_follower_calibration(
     port: str, serial_number: str, *, saved_path: Path, candidate_path: Path,
     baseline_sha256: str, candidate_sha256: str, session_lock: Path, receipt_dir: Path,
+    resume_receipt: Path | None = None,
 ) -> dict:
     """Verify and apply a measured profile to three follower joints with torque off."""
     baseline_bytes, baseline = _load_profile(saved_path, baseline_sha256)
@@ -197,42 +233,56 @@ def install_follower_calibration(
         "changed_joints": changed, "writes": [], "restoration_errors": {},
         "motion_commands_sent": 0, "torque_writes_sent": 0,
     }
+    previous = json.loads(resume_receipt.read_bytes()) if resume_receipt is not None else None
+    if previous is not None:
+        report["resumed_from"] = str(resume_receipt)
     receipt_path = receipt_dir / "installation.json"
     receipt_path.write_text(json.dumps(report, indent=2) + "\n")
     try:
         with _owned_follower_port(port, serial_number, session_lock) as (handler, protocol):
             bus = _CalibrationBus(handler, protocol, report["writes"])
             before = {joint: bus.snapshot(row["id"]) for joint, row in baseline.items()}
-            report["before"] = before
+            report["live_before"] = before
+            originals = before
+            if previous is not None:
+                originals = _resume_install_state(previous, report, baseline, candidate, before)
+                report["writes"].extend(previous["writes"])
+            report["before"] = originals
             expected_positions = {}
             for joint in ROBOT_JOINTS:
                 old, new = baseline[joint], candidate[joint]
-                if before[joint]["words"] != _words(old):
+                live = before[joint]
+                if previous is None and live["words"] != _words(old):
                     raise PhysicalGatewayError(f"Live calibration does not match {joint} baseline.")
-                position = (before[joint]["position"] + old["homing_offset"] - new["homing_offset"]) % 4096
+                offset = new["homing_offset"] if live["words"][31] == _words(new)[31] else old["homing_offset"]
+                position = (live["position"] + offset - new["homing_offset"]) % 4096
                 if not new["range_min"] <= position <= new["range_max"]:
                     raise PhysicalGatewayError(f"Current {joint} pose falls outside the candidate range.")
                 expected_positions[joint] = position
             report["expected_positions"] = expected_positions
             receipt_path.write_text(json.dumps(report, indent=2) + "\n")
-            attempted = report["attempted_joints"] = []
+            attempted = report["attempted_joints"] = [
+                joint for joint in changed
+                if (before[joint]["words"], before[joint]["lock"])
+                != (originals[joint]["words"], originals[joint]["lock"])
+            ]
             commit_started = False
             try:
                 for joint in changed:
-                    original = before[joint]
                     servo_id = baseline[joint]["id"]
                     current = bus.snapshot(servo_id)
-                    if current != original:
+                    if current != before[joint]:
                         raise PhysicalGatewayError(f"{joint} changed before its calibration update.")
-                    attempted.append(joint)
+                    if joint not in attempted:
+                        attempted.append(joint)
                     receipt_path.write_text(json.dumps(report, indent=2) + "\n")
-                    _update_servo(bus, servo_id, current, _words(candidate[joint]), original["lock"])
+                    _update_servo(bus, servo_id, current, _words(candidate[joint]), originals[joint]["lock"])
                 time.sleep(0.10)
                 after = {joint: bus.snapshot(row["id"]) for joint, row in candidate.items()}
                 report["after"] = after
                 for joint, snapshot in after.items():
                     if (snapshot["words"] != _words(candidate[joint])
-                        or snapshot["lock"] != before[joint]["lock"]
+                        or snapshot["lock"] != originals[joint]["lock"]
                         or abs(snapshot["position"] - expected_positions[joint]) > 8
                         or not candidate[joint]["range_min"] <= snapshot["position"] <= candidate[joint]["range_max"]):
                         raise PhysicalGatewayError(f"Post-installation verification failed for {joint}.")
@@ -257,7 +307,7 @@ def install_follower_calibration(
                     raise
                 for joint in reversed(attempted):
                     servo_id = baseline[joint]["id"]
-                    original = before[joint]
+                    original = originals[joint]
                     try:
                         current = bus.snapshot(servo_id)
                         _update_servo(bus, servo_id, current, original["words"], original["lock"])

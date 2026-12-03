@@ -77,6 +77,7 @@ def bench(tmp_path, monkeypatch):
 
     @contextmanager
     def owned(*_args):
+        port.writePort = FakePort.writePort.__get__(port, FakePort)
         port.setBaudRate(1_000_000)
         try:
             yield port, scs.PacketHandler(0)
@@ -84,6 +85,7 @@ def bench(tmp_path, monkeypatch):
             port.closePort()
 
     monkeypatch.setattr(installer, "_owned_follower_port", owned)
+    monkeypatch.setattr(installer, "EEPROM_SETTLE_SECONDS", 0)
     options = {
         "saved_path": saved, "candidate_path": candidate,
         "baseline_sha256": hashlib.sha256(saved.read_bytes()).hexdigest(),
@@ -193,3 +195,31 @@ def test_packet_guard_rejects_a_goal_write(bench):
     with pytest.raises(PhysicalGatewayError, match="unapproved packet"):
         protocol.writeTxRx(port, 2, 42, 2, [0, 0])
     assert port.ser.frames == []
+
+
+@pytest.mark.parametrize("was_recorded", [True, False])
+def test_resume_requires_recorded_partial_state(bench, was_recorded):
+    port, options = bench
+    port.ser.fail = (2, 11)
+    initial = installer.install_follower_calibration("/dev/test", "known", **options)
+    assert initial["status"] == "failed"
+    baseline_receipt = options["receipt_dir"] / "installation.json"
+    # Recreate the verified state of an interrupted attempt in which the
+    # shoulder minimum was changed and its restoration never reached the bus.
+    shoulder = port.ser.motors[2]
+    shoulder[9:11] = (950).to_bytes(2, "little")
+    if not was_recorded:
+        shoulder[9:11] = (952).to_bytes(2, "little")
+    port.ser.fail = None
+    port.ser.frames.clear()
+    options["receipt_dir"] = options["receipt_dir"].parent / "resume"
+    report = installer.install_follower_calibration(
+        "/dev/test", "known", resume_receipt=baseline_receipt, **options
+    )
+    new_writes = [packet for packet in port.ser.frames if packet[4] == 3]
+    if was_recorded:
+        assert report["status"] == "installed_and_verified_torque_off"
+        assert not any(packet[2] == 2 and packet[5] == 9 for packet in new_writes)
+    else:
+        assert report["status"] == "failed"
+        assert new_writes == []

@@ -370,6 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     install_calibration.add_argument("--candidate-sha256", required=True)
     install_calibration.add_argument("--session-lock", type=Path, required=True)
     install_calibration.add_argument("--receipt-dir", type=Path, required=True)
+    install_calibration.add_argument("--resume-receipt", type=Path)
     physical_measurement = subparsers.add_parser(
         "physical-measurement-baseline",
         help="capture one preregistered torque-off camera and actuator baseline",
