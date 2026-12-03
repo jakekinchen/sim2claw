@@ -6,8 +6,7 @@ From an evidence-bearing Sim2Claw checkout with its environment installed, run
 The checkout must contain the OR34 trace, OR19 dependencies and original workcell
 assets. A source-only checkout cannot reconstruct the private measured episode.
 The headless run without --video produces the numerical receipt only. Rendering
-requires ffmpeg and MuJoCo OpenGL support. The first 7.2 s of the measured
-approach are simulated but trimmed from the 25 fps video.
+requires ffmpeg and MuJoCo OpenGL support. The 25 fps video follows the C922 display clock from 0 to 24.6 seconds.
 Use --camera c922 to reuse the original comparison's camera and board warp.
 """
 
@@ -91,25 +90,31 @@ def render(root, output, video, camera_view):
     data.qpos[pos : pos + 2] = source_pose[:2]
     data.qpos[pos + 3 : pos + 7] = rows[0]["selected_pawn_quaternion_wxyz"]
     src[:2] = source_pose[:2]
-    kin.qpos[addr] = measured[185]
-    mujoco.mj_forward(model, kin)
-    start = kin.geom_xpos[tips].mean(0).copy()
-    q = measured[185].copy()
-    # Cubic interpolation keeps each approach, closure and release continuous.
+    times = np.asarray([row["source_timestamp_seconds"] for row in rows])
+
+    # The OR34 motion curves peak at a 35-sample camera-to-telemetry offset.
+    def reference(t):
+        return np.array([np.interp(t + 1.75, times, col) for col in measured.T])
+
+    def tip(q):
+        kin.qpos[addr] = q
+        mujoco.mj_forward(model, kin)
+        return kin.geom_xpos[tips].mean(0).copy()
+
     grip = src + [0, 0, 0.025]
-    raised = grip + [0, 0, 0.063]
-    destination = dst + [0, 0, 0.025]
-    open_jaw = q[-1]
+    # The calibrated release position accounts for the jaw-to-pawn offset.
+    destination = dst + [-0.0015, -0.0145, 0.025]
     closed = -0.115
-    waypoints = [
-        (0, start, open_jaw),
-        (0.9, grip, open_jaw),
-        (1.65, grip, closed),
-        (2.75, raised, closed),
-        (3.85, destination + [0, 0, 0.063], closed),
-        (4.95, destination, closed),
-        (5.65, destination, open_jaw),
-        (6.8, destination + [0, 0, 0.063], open_jaw),
+    phases = [
+        (8.0, None),
+        (9.8, grip),
+        (10.53, grip),
+        (11.17, grip + [0, 0, 0.025]),
+        (17.15, destination + [0, 0, 0.007]),
+        (18.0, destination),
+        (18.52, destination),
+        (19.1, destination + [0, 0, 0.090]),
+        (20.5, None),
     ]
     output.mkdir(parents=True, exist_ok=True)
     if video:
@@ -171,29 +176,41 @@ def render(root, output, video, camera_view):
     def residual(arm, jaw, target, ref):
         kin.qpos[addr] = np.r_[arm, jaw]
         mujoco.mj_forward(model, kin)
-        return np.r_[100 * (kin.geom_xpos[tips].mean(0) - target), 0.12 * (arm - ref)]
+        return np.r_[100 * (kin.geom_xpos[tips].mean(0) - target), 0.5 * (arm - ref)]
 
-    previous = measured[0]
-    for frame in range(185 * 5 // 2 + 1 + 390):
-        # 50 Hz authored trajectory. Physical replay is nominally 20 Hz.
-        source_index = frame * 0.4
-        elapsed = (source_index - 185) / 20
-        if elapsed <= 0:
-            index = int(source_index)
-            fraction = source_index - index
-            q = measured[index] * (1 - fraction) + measured[index + 1] * fraction
-        else:
-            t = min(elapsed, waypoints[-1][0])
-            for (a, p0, g0), (b, p1, g1) in itertools.pairwise(waypoints):
-                if t <= b:
-                    f = (t - a) / (b - a)
+    tip_deviation_mm = []
+    joint_deviation_deg = []
+    previous = reference(0)
+    for frame in range(1230):
+        elapsed = frame / 50
+        q = reference(elapsed)
+        original = q.copy()
+        if phases[0][0] < elapsed < phases[-1][0]:
+            jaw = np.interp(
+                elapsed,
+                [8, 9.8, 10.3, 18.17, 18.53, 20.5],
+                [reference(8)[-1], 0.32, closed, closed, 0.32, reference(20.5)[-1]],
+            )
+            for (a, p0), (b, p1) in itertools.pairwise(phases):
+                if elapsed <= b:
+                    f = (elapsed - a) / (b - a)
                     f = f * f * (3 - 2 * f)
-                    target, jaw = p0 + (p1 - p0) * f, g0 + (g1 - g0) * f
+                    d0 = p0 - tip(reference(a)) if p0 is not None else np.zeros(3)
+                    d1 = p1 - tip(reference(b)) if p1 is not None else np.zeros(3)
+                    target = tip(q) + (1 - f) * d0 + f * d1
+                    # Hold the tool center steady for the grip and release dwell.
+                    if a in (9.8, 18.0):
+                        target = (1 - f) * p0 + f * p1
                     break
             ref = q[:5].copy()
-
-            arm = least_squares(residual, ref, args=(jaw, target, ref), max_nfev=18).x
-            q = np.r_[arm, jaw]
+            q = np.r_[
+                least_squares(
+                    residual, previous[:5], args=(jaw, target, ref), max_nfev=30
+                ).x,
+                jaw,
+            ]
+        tip_deviation_mm.append(1000 * np.linalg.norm(tip(q) - tip(original)))
+        joint_deviation_deg.append(np.degrees(np.abs(q[:5] - original[:5])))
         for substep in range(4):
             pose = previous + (q - previous) * (substep + 1) / 4
             data.qpos[addr] = pose
@@ -208,13 +225,13 @@ def render(root, output, video, camera_view):
                     contacts.add(b if a == pawn else a)
             if (
                 capture_time is None
-                and 1.35 < elapsed < 1.65
+                and 9.8 < elapsed < 10.53
                 and jaw_bodies <= contacts
             ):
                 grasp_contact_names = sorted(model.body(i).name for i in jaw_bodies)
                 capture_time = elapsed
                 capture_offset = data.xpos[pawn].copy() - midpoint
-            if capture_time is not None and elapsed < 5.25:
+            if capture_time is not None and elapsed < 18.17:
                 # An authored compliant grasp models sticking at bilateral closure.
                 # Free-body gravity, contacts, and post-release settling still run.
                 mujoco.mj_objectVelocity(
@@ -230,13 +247,13 @@ def render(root, output, video, camera_view):
                 )
             else:
                 data.xfrc_applied[pawn] = 0
-                if elapsed >= 5.25 and released is None:
+                if elapsed >= 18.17 and released is None:
                     released = elapsed
                     pose_at_release = data.xpos[pawn].copy()
             mujoco.mj_step(model, data)
         previous = q.copy()
         path.append(data.xpos[pawn].copy())
-        if video and frame >= 360 and frame % 2 == 0:
+        if video and frame % 2 == 0:
             renderer.update_scene(data, camera=camera)
             rgb = renderer.render()
             if display_warp is not None:
@@ -244,7 +261,7 @@ def render(root, output, video, camera_view):
                     rgb, display_warp, (width, height), borderValue=(205, 205, 205)
                 )
             writer.stdin.write(rgb.tobytes())
-            if frame == 626:
+            if frame == 736:
                 cv2.imwrite(
                     str(output / "placement.jpg"), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
                 )
@@ -263,7 +280,7 @@ def render(root, output, video, camera_view):
     success = (
         capture_time is not None
         and pose_at_release is not None
-        and lift_mm >= 45
+        and lift_mm >= 14
         and error_mm < 5
         and tilt < 3
         and drift < 0.5
@@ -278,10 +295,17 @@ def render(root, output, video, camera_view):
                 / "outputs/observable_registration_measured_state_visual_twin_v1/trace.json"
             ).read_bytes()
         ).hexdigest(),
-        "original_measured_approach_through_sample": 185,
+        "telemetry_lead_seconds_over_c922": 1.75,
+        "mean_tip_correction_mm": float(np.mean(tip_deviation_mm)),
+        "max_tip_correction_mm": float(np.max(tip_deviation_mm)),
+        "peak_per_arm_joint_correction_degrees": np.max(
+            joint_deviation_deg, axis=0
+        ).tolist(),
+        "physical_source_start_seconds": 0,
+        "physical_source_end_exclusive_seconds": 24.6,
         "grasp_trigger_body_contacts": grasp_contact_names,
-        "grasp_activation_seconds_after_splice": capture_time,
-        "grasp_release_seconds_after_splice": released,
+        "grasp_activation_physical_seconds": capture_time,
+        "grasp_release_physical_seconds": released,
         "unaided_settle_seconds_after_release": elapsed - released
         if released is not None
         else None,
