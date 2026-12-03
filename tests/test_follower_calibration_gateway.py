@@ -197,6 +197,35 @@ def test_packet_guard_rejects_a_goal_write(bench):
     assert port.ser.frames == []
 
 
+@pytest.mark.parametrize("address,size", [(9, 2), (55, 1)])
+def test_verification_retries_reads_only_after_a_short_reply(bench, monkeypatch, address, size):
+    port, options = bench
+    original = port.ser.write
+    short_reply_pending = False
+    injected = False
+
+    def delayed_reply(packet):
+        nonlocal short_reply_pending, injected
+        result = original(packet)
+        if packet[2] == 2 and packet[4] == 3 and packet[5] == address and not injected:
+            short_reply_pending = True
+        elif short_reply_pending and list(packet[2:7]) == [2, 4, 2, address, size]:
+            port.ser.pending = bytes([255, 255, 2, 2, 0, 251])
+            short_reply_pending = False
+            injected = True
+        return result
+
+    monkeypatch.setattr(port.ser, "write", delayed_reply)
+    report = installer.install_follower_calibration("/dev/test", "known", **options)
+    assert report["status"] == "installed_and_verified_torque_off"
+    assert injected
+    if address == 9:
+        assert sum(p[2:6] == [2, 5, 3, 9] for p in port.ser.frames) == 1
+        assert sum(p[2:7] == [2, 4, 2, 9, 2] for p in port.ser.frames) == 2
+    else:
+        assert [p[6] for p in port.ser.frames if p[2:6] == [2, 4, 3, 55]] == [0, 1]
+
+
 @pytest.mark.parametrize("was_recorded", [True, False])
 def test_resume_requires_recorded_partial_state(bench, was_recorded):
     port, options = bench

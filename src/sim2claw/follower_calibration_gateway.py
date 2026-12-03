@@ -18,6 +18,7 @@ CALIBRATION_FIELDS = {"range_min": 9, "range_max": 11, "homing_offset": 31}
 CALIBRATABLE_JOINTS = {"shoulder_lift", "elbow_flex", "wrist_flex"}
 SERVO_IDS = tuple(range(1, len(ROBOT_JOINTS) + 1))
 EEPROM_SETTLE_SECONDS = 0.08
+READ_RETRY_SECONDS = 0.03
 
 
 def _load_profile(path: Path, expected_sha256: str) -> tuple[bytes, dict]:
@@ -103,26 +104,34 @@ class _CalibrationBus:
             self.pending_write = None
             self.writes.append(frame)
         elif not (
-            (operation == 1 and len(frame) == 6)
-            or (operation == 2 and len(frame) == 8 and tuple(frame[5:7]) in {
+            operation == 2 and len(frame) == 8 and tuple(frame[5:7]) in {
                 (3, 2), (0, 40), (40, 1), (55, 1), (56, 15), (9, 2), (11, 2), (31, 2),
-            })
+            }
         ):
             raise PhysicalGatewayError("Calibration gateway rejected an unapproved packet.")
         return self.transmit(packet)
 
     def read(self, servo_id: int, address: int, size: int) -> bytes:
-        data, status, error = self.protocol.readTxRx(self.handler, servo_id, address, size)
-        if status != 0 or error or len(data) != size:
-            raise PhysicalGatewayError(f"Servo {servo_id} register {address} did not read back.")
-        return bytes(data)
+        for attempt in range(3):
+            if attempt:
+                time.sleep(READ_RETRY_SECONDS)
+            # A tardy write ACK has the same ID but no read payload.
+            self.handler.ser.reset_input_buffer()
+            request = [0, 0, servo_id, 4, 2, address, size, 0]
+            response, status, error = self.protocol.txRxPacket(self.handler, request)
+            if error:
+                raise PhysicalGatewayError(f"Servo {servo_id} reported an error reading register {address}.")
+            if (status == 0 and response is not None and len(response) == size + 6
+                and response[2:4] == [servo_id, size + 2]):
+                return bytes(response[5:-1])
+        raise PhysicalGatewayError(f"Servo {servo_id} register {address} did not read back.")
 
     def torque_off(self):
         if any(self.read(servo_id, 40, 1) != b"\x00" for servo_id in SERVO_IDS):
             raise PhysicalGatewayError("Every follower servo must report torque off.")
 
     def snapshot(self, servo_id: int) -> dict:
-        if self.protocol.ping(self.handler, servo_id) != (777, 0, 0):
+        if int.from_bytes(self.read(servo_id, 3, 2), "little") != 777:
             raise PhysicalGatewayError(f"Servo {servo_id} identity check failed.")
         config = self.read(servo_id, 0, 40)
         torque = self.read(servo_id, 40, 1)[0]
@@ -271,7 +280,10 @@ def install_follower_calibration(
                 for joint in changed:
                     servo_id = baseline[joint]["id"]
                     current = bus.snapshot(servo_id)
-                    if current != before[joint]:
+                    initial = before[joint]
+                    if (current["words"] != initial["words"]
+                        or current["lock"] != initial["lock"]
+                        or abs(current["position"] - initial["position"]) > 8):
                         raise PhysicalGatewayError(f"{joint} changed before its calibration update.")
                     if joint not in attempted:
                         attempted.append(joint)
