@@ -1,0 +1,272 @@
+{
+  "schema_version": "sim2claw.so101_gravity_lag.v1",
+  "model_id": "so101_follower_gravity_lag_v1",
+  "summary": "Each follower servo holds a gravity load only by sitting behind its command, because its position loop is proportional-only. This file records how far, and the recorded holds that measure it.",
+  "wrist_payload": "d405_wrist_v1",
+  "stiffness_newton_metres_per_degree": {
+    "shoulder_lift": 0.22,
+    "elbow_flex": 0.22,
+    "wrist_flex": 0.22
+  },
+  "maximum_lead_degrees": 5.0,
+  "lead_slew_degrees_per_second": 20.0,
+  "direction_deadband_degrees": 0.3,
+  "servo_settings_assumed": {
+    "model": "Feetech STS3215, 12 V, 1:345",
+    "P_Coefficient": 16,
+    "I_Coefficient": 0,
+    "D_Coefficient": 32,
+    "source": "outputs/motor-replacement/20260914-settings-audit/decoded-settings.json (read-only register audit, all six follower servos)",
+    "note": "The stiffness is only valid for these gains. Re-measure it if the gains change."
+  },
+  "calibration": {
+    "proof_class": "physical_no_contact_telemetry_retrospective",
+    "method": "For each recorded hold with a constant command and a settled joint, lead is command minus measured position, and the pose is the mean over the last third of the hold. Holding torque comes from the vendored SO-101 arm model with the measured mass profile at that pose. Stiffness is the least-squares slope through the origin over the lifting holds.",
+    "fit": {
+      "stiffness_newton_metres_per_degree": 0.2228,
+      "lifting_holds": 8,
+      "residual_rms_degrees": 0.239,
+      "largest_residual_degrees": 0.6
+    },
+    "lifting_holds": [
+      {
+        "joint": "elbow_flex",
+        "source": "runs/bidirectional-pawn-push-v2/20260729-coordinated-unloading-shadow-execution-v1/telemetry.jsonl",
+        "source_sha256": "163557fd1c6d1195f585add56adf835dc5bf3a41ca925fee6f430ef09e4c4e6b",
+        "elapsed_seconds": [
+          2.26,
+          2.84
+        ],
+        "samples": 24,
+        "pose_degrees": [
+          5.802,
+          -85.011,
+          97.099,
+          -19.209,
+          -97.396,
+          1.069
+        ],
+        "measured_lead_degrees": -3.673
+      },
+      {
+        "joint": "elbow_flex",
+        "source": "runs/bidirectional-pawn-push-v2/20260729-coordinated-unloading-shadow-execution-v1/telemetry.jsonl",
+        "source_sha256": "163557fd1c6d1195f585add56adf835dc5bf3a41ca925fee6f430ef09e4c4e6b",
+        "elapsed_seconds": [
+          12.33,
+          13.5
+        ],
+        "samples": 21,
+        "pose_degrees": [
+          10.462,
+          -11.692,
+          50.154,
+          -12.176,
+          -94.989,
+          1.069
+        ],
+        "measured_lead_degrees": -3.215
+      },
+      {
+        "joint": "shoulder_lift",
+        "source": "runs/bidirectional-pawn-push-v2/20260729-coordinated-unloading-shadow-execution-v1/telemetry.jsonl",
+        "source_sha256": "163557fd1c6d1195f585add56adf835dc5bf3a41ca925fee6f430ef09e4c4e6b",
+        "elapsed_seconds": [
+          21.92,
+          23.37
+        ],
+        "samples": 30,
+        "pose_degrees": [
+          6.681,
+          -84.835,
+          99.209,
+          -18.418,
+          -102.989,
+          1.9
+        ],
+        "measured_lead_degrees": -0.703
+      },
+      {
+        "joint": "wrist_flex",
+        "source": "runs/bidirectional-pawn-push-v2/20260729-coordinated-unloading-shadow-execution-v1/telemetry.jsonl",
+        "source_sha256": "163557fd1c6d1195f585add56adf835dc5bf3a41ca925fee6f430ef09e4c4e6b",
+        "elapsed_seconds": [
+          21.92,
+          23.37
+        ],
+        "samples": 30,
+        "pose_degrees": [
+          6.681,
+          -84.835,
+          99.209,
+          -18.418,
+          -102.989,
+          1.9
+        ],
+        "measured_lead_degrees": -1.67
+      },
+      {
+        "joint": "elbow_flex",
+        "source": "runs/kinex-board-calibration-dec01/physical-04/motion.jsonl",
+        "source_sha256": "0fc2eb7ec6ae59738e3ce708e51e947b9601b6f4e6a88e38e45795a466a61350",
+        "elapsed_seconds": [
+          23.4,
+          24.3
+        ],
+        "samples": 37,
+        "pose_degrees": [
+          -18.769,
+          -65.187,
+          95.473,
+          -30.242,
+          -101.231,
+          14.858
+        ],
+        "measured_lead_degrees": -3.154
+      },
+      {
+        "joint": "wrist_flex",
+        "source": "runs/kinex-board-calibration-dec01/physical-04/motion.jsonl",
+        "source_sha256": "0fc2eb7ec6ae59738e3ce708e51e947b9601b6f4e6a88e38e45795a466a61350",
+        "elapsed_seconds": [
+          7.25,
+          10.6
+        ],
+        "samples": 135,
+        "pose_degrees": [
+          -18.681,
+          -71.341,
+          97.231,
+          -30.242,
+          -101.231,
+          14.858
+        ],
+        "measured_lead_degrees": -1.11
+      },
+      {
+        "joint": "shoulder_lift",
+        "source": "runs/kinex-board-calibration-dec01/physical-02/motion.jsonl",
+        "source_sha256": "d86296000622e106c37b57f3d93c4a7a5d0439242cac849d3d37a6c52843d841",
+        "elapsed_seconds": [
+          12.03,
+          15.3
+        ],
+        "samples": 132,
+        "pose_degrees": [
+          -18.33,
+          -80.044,
+          97.407,
+          -23.648,
+          -103.516,
+          14.858
+        ],
+        "measured_lead_degrees": -0.791
+      },
+      {
+        "joint": "shoulder_lift",
+        "source": "runs/kinex-physical-b1-bdz_jfzu/b1-jaw-bracket/motion.jsonl",
+        "source_sha256": "37178ede491ab8ae0cf0d551938d65b11065bc5289047677d7903b02923bf584",
+        "elapsed_seconds": [
+          13.7,
+          16.7
+        ],
+        "samples": 121,
+        "pose_degrees": [
+          -26.857,
+          -77.846,
+          97.407,
+          -10.989,
+          -77.582,
+          14.858
+        ],
+        "measured_lead_degrees": -0.804
+      }
+    ],
+    "lowering_holds": [
+      {
+        "joint": "shoulder_lift",
+        "source": "runs/bidirectional-pawn-push-v2/20260729-coordinated-unloading-shadow-execution-v1/telemetry.jsonl",
+        "source_sha256": "163557fd1c6d1195f585add56adf835dc5bf3a41ca925fee6f430ef09e4c4e6b",
+        "elapsed_seconds": [
+          12.33,
+          13.5
+        ],
+        "samples": 21,
+        "pose_degrees": [
+          10.462,
+          -11.692,
+          50.154,
+          -12.176,
+          -94.989,
+          1.069
+        ],
+        "measured_lead_degrees": 0.153
+      },
+      {
+        "joint": "elbow_flex",
+        "source": "runs/bidirectional-pawn-push-v2/20260729-coordinated-unloading-shadow-execution-v1/telemetry.jsonl",
+        "source_sha256": "163557fd1c6d1195f585add56adf835dc5bf3a41ca925fee6f430ef09e4c4e6b",
+        "elapsed_seconds": [
+          21.92,
+          23.37
+        ],
+        "samples": 30,
+        "pose_degrees": [
+          6.681,
+          -84.835,
+          99.209,
+          -18.418,
+          -102.989,
+          1.9
+        ],
+        "measured_lead_degrees": 0.264
+      },
+      {
+        "joint": "shoulder_lift",
+        "source": "runs/kinex-board-calibration-dec01/physical-02/motion.jsonl",
+        "source_sha256": "d86296000622e106c37b57f3d93c4a7a5d0439242cac849d3d37a6c52843d841",
+        "elapsed_seconds": [
+          18.02,
+          21.35
+        ],
+        "samples": 134,
+        "pose_degrees": [
+          -18.33,
+          -75.033,
+          97.407,
+          -15.824,
+          -101.407,
+          14.858
+        ],
+        "measured_lead_degrees": 0.198
+      },
+      {
+        "joint": "wrist_flex",
+        "source": "runs/kinex-physical-b1-bdz_jfzu/b1-jaw-bracket/motion.jsonl",
+        "source_sha256": "37178ede491ab8ae0cf0d551938d65b11065bc5289047677d7903b02923bf584",
+        "elapsed_seconds": [
+          13.7,
+          16.7
+        ],
+        "samples": 121,
+        "pose_degrees": [
+          -26.857,
+          -77.846,
+          97.407,
+          -10.989,
+          -77.582,
+          14.858
+        ],
+        "measured_lead_degrees": 0.189
+      }
+    ]
+  },
+  "claim_limits": [
+    "Retrospective fit to recorded telemetry from 2026-07-29 and 2026-12-01. No physical run has yet used this model to command the arm.",
+    "Holding torque is a model estimate using the D405 wrist payload from the mass profile. The arm now carries a different wrist camera, and its masses and cable are not independently weighed; the fitted stiffness absorbs the difference at the calibrated poses only.",
+    "A joint that last moved with gravity holds its load with almost no lead. The lead applies while lifting and while holding after a lift.",
+    "The shoulder-lift holds measure leads of 0.7 to 0.8 degrees only. Larger shoulder leads are extrapolated from the elbow's stiffness.",
+    "The servo gains are assumed from the 2026-09-14 register audit. Nothing reads them when the gateway connects.",
+    "Shoulder pan, wrist roll and the gripper are not modelled and get no lead."
+  ]
+}

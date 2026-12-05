@@ -10,8 +10,9 @@ from unittest.mock import patch
 
 import numpy as np
 
+from sim2claw.gravity_lag import default_gravity_lag_model
 from sim2claw.overhead_video import OverheadVideoError
-from sim2claw.physical_gateway import PhysicalGatewayError
+from sim2claw.physical_gateway import GatewayIdentity, PhysicalGatewayError
 from sim2claw.physical_sim_replay import replay_physical_recording
 from sim2claw.scene import CURRENT_TASK_LAYOUT_ID
 from sim2claw.source_episode import (
@@ -28,6 +29,7 @@ from sim2claw.teleop_recording import (
     RecorderError,
     TeleopRecordingManager,
     ZeroDisplacementHoldBackend,
+    _physical_excitation_gateway,
     discover_so101_devices,
     run_zero_displacement_hold_packet,
 )
@@ -402,6 +404,8 @@ class TeleopRecordingTest(unittest.TestCase):
         devices = discover_so101_devices(self.dev_root)
         self.assertTrue(devices["leader"]["connected"])
         self.assertTrue(devices["follower"]["connected"])
+        self.assertEqual(devices["leader"]["port"], str(self.dev_root / "cu.usbmodem5B3D0406411"))
+        self.assertEqual(devices["follower"]["port"], str(self.dev_root / "cu.usbmodem5B3D0448141"))
         self.assertEqual(len(devices["ignored_billboard_ports"]), 1)
         self.assertEqual(devices["unknown_serial_ports"], [])
 
@@ -898,6 +902,17 @@ class TeleopRecordingTest(unittest.TestCase):
         for call in gateway.call_args_list:
             self.assertIs(call.kwargs["configure_devices"], False)
 
+    def test_physical_recording_backends_allow_for_gravity_lag(self) -> None:
+        preflight = self.manager.preflight()
+        with patch("sim2claw.teleop_recording.SO101PhysicalGateway") as gateway:
+            PhysicalFollowerBackend({}, preflight)
+            ZeroDisplacementHoldBackend({}, preflight)
+        self.assertEqual(gateway.call_count, 2)
+        for call in gateway.call_args_list:
+            self.assertIs(call.kwargs["gravity_lag_model"], default_gravity_lag_model())
+            # Recording keeps sending the operator's targets as they are.
+            self.assertNotIn("compensate_gravity_lag", call.kwargs)
+
     def test_physical_mode_requires_server_owned_prestart_sequence(self) -> None:
         with self.assertRaisesRegex(RecorderError, "Server-owned"):
             self.manager.start(
@@ -997,6 +1012,22 @@ class TeleopRecordingTest(unittest.TestCase):
                 manager_factory=lambda **_kwargs: touched.append("recorder"),
             )
         self.assertEqual(touched, [])
+
+
+class ExcitationGatewayFactoryTest(unittest.TestCase):
+    # Building the gateway constructs device objects only; nothing connects.
+    identity = GatewayIdentity(
+        "precompiled-actions", "/dev/null-not-a-port", "a" * 64, "b" * 64
+    )
+
+    def test_excitation_gateway_allows_for_gravity_lag_but_sends_targets_unchanged(
+        self,
+    ) -> None:
+        gateway = _physical_excitation_gateway(self.identity)
+
+        self.assertIs(gateway.gravity_lag_model, default_gravity_lag_model())
+        self.assertFalse(gateway.compensate_gravity_lag)
+        self.assertFalse(gateway.connected)
 
 
 if __name__ == "__main__":

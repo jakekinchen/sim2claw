@@ -9,12 +9,14 @@ calibration coordinates.
 
 from __future__ import annotations
 
+import hashlib
 import time
 from dataclasses import dataclass
 from typing import Any, Callable
 
 import numpy as np
 
+from .gravity_lag import GravityLagCompensator, GravityLagModel
 from .scene import ROBOT_JOINTS
 
 
@@ -32,6 +34,14 @@ WRIST_ROLL_TRACKING_ERROR_LIMIT_DEG = 8.0
 GRIPPER_TRACKING_ERROR_LIMIT = 12.0
 BODY_STALL_ERROR_DEG = 3.0
 GRIPPER_STALL_ERROR = 6.0
+# A command within this margin of its tracking-error limit is pinned there:
+# the joint is not following, whatever load a gravity-lag model predicts.
+STALL_PINNED_MARGIN_DEG = 0.5
+# Bound the optional predictor and experimental command lead. It stays a further margin
+# below the pinned band so that a normal lag is never mistaken for a pin.
+GRAVITY_LAG_MAXIMUM_LEAD_DEG = (
+    BODY_TRACKING_ERROR_LIMIT_DEG - 2.0 * STALL_PINNED_MARGIN_DEG
+)
 MAX_CONTROL_INTERVAL_SECONDS = 0.1
 CURRENT_TELEMETRY_HZ = 5.0
 # The Feetech bus can occasionally miss a single group-read response while the
@@ -60,6 +70,12 @@ SYNC_LEADER_MOTION_TOLERANCE_DEG = 3.0
 HOLD_SETTLE_SECONDS = 0.1
 POST_HOLD_BODY_TOLERANCE_DEG = 3.0
 POST_HOLD_GRIPPER_TOLERANCE = 5.0
+# Digital-leader startup watches the loaded settle instead of sleeping through
+# it. The travel bound may be tightened by a caller, never widened.
+DIGITAL_STARTUP_SETTLE_SAMPLES = 40
+DIGITAL_STARTUP_SAMPLE_INTERVAL_SECONDS = 0.01
+DIGITAL_RELEASE_OBSERVATION_SAMPLES = 40
+DIGITAL_RELEASE_SAMPLE_INTERVAL_SECONDS = 0.025
 LIVE_ANCHOR_SETTLE_SAMPLES = 4
 LIVE_ANCHOR_SETTLE_INTERVAL_SECONDS = 0.1
 LIVE_ANCHOR_MAX_BODY_EXCURSION_DEG = 15.0
@@ -344,17 +360,67 @@ class SO101PhysicalGateway:
         configure_devices: bool = True,
         current_telemetry_hz: float = CURRENT_TELEMETRY_HZ,
         require_initial_follower_torque_off: bool = False,
+        exclusive_bus: bool = False,
+        torque_enable_spacing_seconds: float = 0.0,
+        torque_enable_order: tuple[str, ...] | None = None,
+        verify_arm_goal_readback: bool = False,
+        position_write_mode: str = "sync",
+        gravity_lag_model: GravityLagModel | None = None,
+        compensate_gravity_lag: bool = False,
     ):
         if identity.leader_port == identity.follower_port:
             raise PhysicalGatewayError("Leader and follower must use distinct buses.")
+        if compensate_gravity_lag and gravity_lag_model is None:
+            raise PhysicalGatewayError(
+                "Gravity compensation requires a gravity-lag model."
+            )
+        if (
+            gravity_lag_model is not None
+            and gravity_lag_model.maximum_lead_degrees > GRAVITY_LAG_MAXIMUM_LEAD_DEG
+        ):
+            raise PhysicalGatewayError(
+                "Gravity-lag lead cap must not exceed "
+                f"{GRAVITY_LAG_MAXIMUM_LEAD_DEG:.1f} degrees, clear of the "
+                "tracking-error limit."
+            )
+        # An injected model reports a counterfactual only; the watchdog
+        # always evaluates measured tracking error. The separate, default-off
+        # compensation experiment applies only to precompiled targets, never
+        # leader targets or zero-displacement holds.
+        self.gravity_lag_model = gravity_lag_model
+        self.compensate_gravity_lag = bool(compensate_gravity_lag)
+        self.gravity_lag_compensator: GravityLagCompensator | None = None
         self.identity = identity
         self.leader, self.follower = device_factory(identity)
         self.sleep = sleep
         self.clock = clock
         self.configure_devices = configure_devices
+        self.exclusive_bus = exclusive_bus
+        self.bus_pair_owned = False
         self.require_initial_follower_torque_off = (
             require_initial_follower_torque_off
         )
+        if (
+            not np.isfinite(torque_enable_spacing_seconds)
+            or not 0.0 <= torque_enable_spacing_seconds <= 0.5
+        ):
+            raise PhysicalGatewayError("Torque-enable spacing must be between zero and 0.5 seconds.")
+        self.torque_enable_spacing_seconds = float(torque_enable_spacing_seconds)
+        self.verify_arm_goal_readback = bool(verify_arm_goal_readback)
+        self.arm_goal_readback: dict[str, Any] | None = None
+        if position_write_mode not in {"sync", "acknowledged_unicast"}:
+            raise PhysicalGatewayError("Unknown follower position-write mode.")
+        self.position_write_mode = position_write_mode
+        self.torque_enable_order = (
+            tuple(ROBOT_JOINTS) if torque_enable_order is None else tuple(torque_enable_order)
+        )
+        if (
+            len(self.torque_enable_order) != len(ROBOT_JOINTS)
+            or set(self.torque_enable_order) != set(ROBOT_JOINTS)
+        ):
+            raise PhysicalGatewayError("Torque-enable order must contain each follower joint exactly once.")
+        if torque_enable_order is not None and self.torque_enable_spacing_seconds == 0.0:
+            raise PhysicalGatewayError("A custom activation order requires staggered activation.")
         if current_telemetry_hz < 0.0:
             raise PhysicalGatewayError("Current telemetry rate cannot be negative.")
         self.current_telemetry_hz = float(current_telemetry_hz)
@@ -379,9 +445,48 @@ class SO101PhysicalGateway:
         self.current_telemetry_stale = False
         self.bus_read_retries_total = 0
         self.torque_enabled = False
+        # Observed STS3215 firmware may enable torque on a Goal_Position write.
+        # Keep uncertain/partial activation separate from a fully armed chain.
+        self.sync_route = None
+        self.sync_route_anchor = None
+        self.goal_write_may_have_armed = False
         self.connected = False
         self.zero_displacement_arm_target: np.ndarray | None = None
         self.live_anchored_setup_only = False
+
+    def _restart_gravity_compensation(self) -> None:
+        """Begin each armed session with no lead; it builds only as joints lift.
+
+        Travel is measured from the command the session starts at.
+        """
+        self.gravity_lag_compensator = (
+            self.gravity_lag_model.compensator(self.previous_command)
+            if self.compensate_gravity_lag and self.gravity_lag_model is not None
+            else None
+        )
+
+    @staticmethod
+    def _gravity_lag(evaluate: Callable[[], np.ndarray]) -> np.ndarray:
+        """Evaluate the model, turning its failure into a gateway fault."""
+        try:
+            return evaluate()
+        except Exception as error:
+            raise PhysicalGatewayError(
+                "Gravity-lag model could not evaluate this pose; the caller "
+                "must release torque."
+            ) from error
+
+    def _gravity_lag_settings(self) -> dict[str, Any]:
+        model = self.gravity_lag_model
+        return {
+            "gravity_lag_stall_allowance": False,
+            "gravity_lag_stall_shadow": model is not None,
+            "gravity_lag_compensation": self.compensate_gravity_lag,
+            "gravity_lag_model_id": None if model is None else model.model_id,
+            "gravity_lag_config_sha256": (
+                None if model is None else model.config_sha256
+            ),
+        }
 
     def _calibrated_position_limits(self) -> tuple[np.ndarray, np.ndarray]:
         calibration = getattr(self.follower, "calibration", None)
@@ -406,11 +511,74 @@ class SO101PhysicalGateway:
             upper.append((range_max - midpoint) * 360.0 / 4095.0)
         return np.asarray(lower), np.asarray(upper)
 
+    def _enable_follower_torque(self) -> None:
+        """Optionally stagger activation, retaining acknowledgements and readback."""
+        if self.torque_enable_spacing_seconds == 0.0:
+            self.follower.bus.enable_torque(num_retry=BUS_READ_RETRIES)
+            return
+        try:
+            for joint in self.torque_enable_order:
+                self.follower.bus.enable_torque(motors=joint, num_retry=BUS_READ_RETRIES)
+                self.sleep(self.torque_enable_spacing_seconds)
+                torque = self.follower.bus.read(
+                    "Torque_Enable", joint, normalize=False, num_retry=BUS_READ_RETRIES
+                )
+                status = self.follower.bus.read(
+                    "Status", joint, normalize=False, num_retry=BUS_READ_RETRIES
+                )
+                if int(torque) != 1 or int(status) != 0:
+                    raise PhysicalGatewayError(
+                        f"Staggered activation failed readback for {joint}: "
+                        f"torque={torque}, status={status}."
+                    )
+        except Exception:
+            # A partially armed chain must be released before propagating failure.
+            try:
+                self.close()
+            except Exception:
+                pass  # caller still performs and records its final shutdown attempt
+            raise
+
+    def _send_follower_action(self, action: dict[str, float]) -> dict[str, float]:
+        if self.sync_route is not None:
+            target = action_vector(action)
+            self.sync_route.check(self.sync_route_anchor, target, lambda: None)
+            self.sync_route_anchor = target.copy()
+        self.goal_write_may_have_armed = True
+        if self.position_write_mode == "sync":
+            return self.follower.send_action(action)
+        # Diagnostic transport: same absolute targets, acknowledged separately.
+        # A failed write aborts the sequence; subsequent joints are not sent.
+        for joint in ROBOT_JOINTS:
+            self.follower.bus.write(
+                "Goal_Position", joint, action[f"{joint}.pos"],
+                normalize=True, num_retry=0,
+            )
+        return dict(action)
+
     def _connect_torque_off(self) -> None:
         try:
-            self.leader.bus.connect()
-            self.leader.bus.disable_torque(num_retry=BUS_READ_RETRIES)
-            self.follower.bus.connect()
+            if self.exclusive_bus:
+                import fcntl
+                import termios
+                # An in-process digital leader has no serial port to own or read.
+                for device in (self.leader, self.follower):
+                    device.bus.connect()
+                    if not getattr(device.bus, "in_process_command_source", False):
+                        fcntl.ioctl(device.bus.port_handler.ser.fileno(), termios.TIOCEXCL)
+                for label, device in (("leader", self.leader), ("follower", self.follower)):
+                    if not device.is_calibrated:
+                        raise PhysicalGatewayError(f"{label.capitalize()} bus does not match its saved calibration.")
+                    if getattr(device.bus, "in_process_command_source", False):
+                        continue
+                    torque = device.bus.sync_read("Torque_Enable", normalize=False, num_retry=BUS_READ_RETRIES)
+                    if set(torque) != set(ROBOT_JOINTS) or any(torque.values()):
+                        raise PhysicalGatewayError(f"{label.capitalize()} is already powered under torque or its readback is incomplete.")
+                self.bus_pair_owned = True
+            else:
+                self.leader.bus.connect()
+                self.leader.bus.disable_torque(num_retry=BUS_READ_RETRIES)
+                self.follower.bus.connect()
             if self.require_initial_follower_torque_off:
                 torque = self.follower.bus.sync_read(
                     "Torque_Enable",
@@ -422,6 +590,7 @@ class SO101PhysicalGateway:
                         "Follower torque must already be off before excitation preflight."
                     )
             self.follower.bus.disable_torque(num_retry=BUS_READ_RETRIES)
+            self.goal_write_may_have_armed = False
             self.connected = True
             if not self.leader.is_calibrated:
                 raise PhysicalGatewayError(
@@ -472,6 +641,7 @@ class SO101PhysicalGateway:
         self.previous_command = follower.copy()
         self.previous_elapsed_seconds = 0.0
         self.previous_time = self.clock()
+        self._restart_gravity_compensation()
         registration = paired_pose_registration_report(leader, follower)
 
         current = self._read_optional("Present_Current")
@@ -501,24 +671,42 @@ class SO101PhysicalGateway:
                 hold_target = np.asarray(
                     setup_command_anchor_degrees, dtype=np.float64
                 )
-                if (
-                    hold_target.shape != (6,)
-                    or not np.all(np.isfinite(hold_target))
-                    or np.any(hold_target < self.lower_limits)
-                    or np.any(hold_target > self.upper_limits)
-                ):
-                    raise PhysicalGatewayError(
-                        "Reviewed setup command anchor is invalid or out of range."
-                    )
-            # Normal execution holds the observed follower pose. Explicit
+            if (
+                hold_target.shape != (6,)
+                or not np.all(np.isfinite(hold_target))
+                or not np.all(
+                    (hold_target >= self.lower_limits) & (hold_target <= self.upper_limits)
+                )
+            ):
+                if setup_command_anchor_degrees is not None:
+                    raise PhysicalGatewayError("Reviewed setup command anchor is invalid or out of range.")
+                raise PhysicalGatewayError("Observed follower hold is outside the calibrated powered range.")
+            # A goal write itself may activate STS3215 torque. Normal execution
+            # therefore starts with the observed follower pose. Explicit
             # setup-recovery execution instead uses its separately reviewed,
             # in-range clipped anchor before torque enable.
             self.zero_displacement_arm_target = hold_target.copy()
-            self.follower.send_action(_position_dict(hold_target))
-            self.follower.bus.enable_torque(num_retry=BUS_READ_RETRIES)
+            self._send_follower_action(_position_dict(hold_target))
+            if self.verify_arm_goal_readback:
+                goals = self.follower.bus.sync_read(
+                    "Goal_Position", normalize=True, num_retry=BUS_READ_RETRIES
+                )
+                goal_vector = np.asarray([float(goals[joint]) for joint in ROBOT_JOINTS])
+                delta = goal_vector - hold_target
+                delta[4] = shortest_delta_degrees(float(goal_vector[4]), float(hold_target[4]))
+                self.arm_goal_readback = {
+                    "requested": hold_target.tolist(), "readback": goal_vector.tolist(),
+                    "residual": delta.tolist(),
+                }
+                if not np.all(np.isfinite(goal_vector)) or np.any(np.abs(delta) > 0.2):
+                    raise PhysicalGatewayError(
+                        "Hold goal did not match motor readback before activation.",
+                        details=self.arm_goal_readback,
+                    )
+            self._enable_follower_torque()
             self.torque_enabled = True
             if setup_command_anchor_degrees is not None:
-                self.follower.send_action(_position_dict(hold_target))
+                self._send_follower_action(_position_dict(hold_target))
             self.sleep(
                 0.35
                 if setup_command_anchor_degrees is not None
@@ -622,6 +810,11 @@ class SO101PhysicalGateway:
             "follower_calibrated_maximum": self.upper_limits.tolist(),
             "physical_follower_torque_enabled": self.torque_enabled,
             "device_configuration_rewritten": self.configure_devices,
+            "torque_enable_spacing_seconds": self.torque_enable_spacing_seconds,
+            "torque_enable_order": list(self.torque_enable_order),
+            "arm_goal_readback": self.arm_goal_readback,
+            "position_write_mode": self.position_write_mode,
+            **self._gravity_lag_settings(),
             **registration,
             **registration_state,
         }
@@ -652,8 +845,8 @@ class SO101PhysicalGateway:
                 "Follower torque was not off before live-anchor setup."
             )
 
-        self.follower.send_action(_position_dict(initial_command_anchor))
-        self.follower.bus.enable_torque(num_retry=BUS_READ_RETRIES)
+        self._send_follower_action(_position_dict(initial_command_anchor))
+        self._enable_follower_torque()
         self.torque_enabled = True
         settled_samples: list[np.ndarray] = []
         current_samples: list[dict[str, float] | None] = []
@@ -683,7 +876,7 @@ class SO101PhysicalGateway:
                     ),
                 )
             # Follow only the observed settle. No route target exists yet.
-            self.follower.send_action(_position_dict(actual))
+            self._send_follower_action(_position_dict(actual))
             settled_samples.append(actual)
             current_samples.append(self._read_optional("Present_Current"))
 
@@ -722,6 +915,7 @@ class SO101PhysicalGateway:
         self.previous_command = settled_command_anchor.copy()
         self.previous_elapsed_seconds = 0.0
         self.previous_time = self.clock()
+        self._restart_gravity_compensation()
         self.stall_anchor_actual = settled.copy()
         self.stall_started_at[:] = np.nan
         self.stall_command_direction[:] = 0.0
@@ -735,6 +929,7 @@ class SO101PhysicalGateway:
         return {
             "schema_version": GATEWAY_SCHEMA,
             "control_mode": "live_anchored_setup_only",
+            **self._gravity_lag_settings(),
             "follower_port": self.identity.follower_port,
             "follower_calibration_sha256": (
                 self.identity.follower_calibration_sha256
@@ -791,10 +986,456 @@ class SO101PhysicalGateway:
         except (KeyError, NotImplementedError):
             return None
 
+    def read_motor_diagnostic_block(self, joint: str) -> dict[str, Any]:
+        """Read STS3215 feedback in one transaction, with no retries or writes.
+
+        This is also allowed after a possibly activating goal write. It makes
+        no torque-off claim. Host timestamps bound the transaction, not the
+        servo's undocumented ADC sampling time. The caller must close on error.
+        Register offsets and sign bits follow Feetech's SMS_STS feedback API.
+        """
+        if not self.connected or joint not in ROBOT_JOINTS:
+            raise PhysicalGatewayError("Motor diagnostics require a connected gateway and known joint.")
+        bus = self.follower.bus
+        row = {"joint": joint, "servo_id": bus.motors[joint].id,
+               "started_monotonic": self.clock()}
+        try:
+            data, result, error = bus.packet_handler.readTxRx(
+                bus.port_handler, row["servo_id"], 56, 15,
+            )
+        except Exception as exc:
+            row.update(completed_monotonic=self.clock(), error=str(exc))
+            raise PhysicalGatewayError("Motor diagnostic transaction failed.", details=row) from exc
+        row.update(completed_monotonic=self.clock(), data=list(data),
+                   communication_result=result, packet_error=error)
+        if result != 0 or error != 0 or len(data) != 15 or any(
+            type(value) is not int or not 0 <= value <= 255 for value in data
+        ):
+            raise PhysicalGatewayError("Motor diagnostic reply is missing or invalid.", details=row)
+
+        def signed_word(offset: int, sign_bit: int) -> int:
+            value = data[offset] | (data[offset + 1] << 8)
+            return -(value & ~(1 << sign_bit)) if value & (1 << sign_bit) else value
+
+        row.update(position_raw=signed_word(0, 15), velocity_raw=signed_word(2, 15),
+                   load_raw=signed_word(4, 10), voltage_raw=data[6],
+                   voltage_volts=data[6] / 10.0, temperature_c=data[7],
+                   status=data[9], moving=data[10], current_raw=signed_word(13, 15))
+        return row
+
+    def set_stopped_acceleration(self, joint: str, value: int) -> dict[str, Any]:
+        """Change only a volatile acceleration byte on a verified stopped arm.
+
+        The caller can use the returned previous value for restoration. A failed
+        acknowledgement or readback aborts and closes this gateway, without
+        retrying the setting write or sending a position target.
+        """
+        if (
+            joint not in ROBOT_JOINTS or not self.connected
+            or self.torque_enabled or self.goal_write_may_have_armed
+            or type(value) is not int or not 0 <= value <= 254
+        ):
+            raise PhysicalGatewayError("Acceleration change requires a stopped session and byte 0..254.")
+        bus = self.follower.bus
+        try:
+            for register in ("Torque_Enable", "Status", "Moving", "Operating_Mode"):
+                values = bus.sync_read(register, normalize=False, num_retry=0)
+                if set(values) != set(ROBOT_JOINTS) or any(v != 0 for v in values.values()):
+                    raise PhysicalGatewayError(f"Acceleration change rejected {register} readback.")
+            previous = bus.read("Acceleration", joint, normalize=False, num_retry=0)
+            if not np.isfinite(previous) or previous != int(previous) or not 0 <= previous <= 254:
+                raise PhysicalGatewayError("Invalid previous acceleration value.")
+            if previous != value:
+                bus.write("Acceleration", joint, value, normalize=False, num_retry=0)
+            actual = bus.read("Acceleration", joint, normalize=False, num_retry=0)
+            for register in ("Torque_Enable", "Status", "Moving"):
+                values = bus.sync_read(register, normalize=False, num_retry=0)
+                if set(values) != set(ROBOT_JOINTS) or any(v != 0 for v in values.values()):
+                    raise PhysicalGatewayError(f"Acceleration change altered {register}.")
+            if actual != value:
+                raise PhysicalGatewayError("Acceleration write did not match readback.")
+            return {"joint": joint, "previous": int(previous), "requested": value,
+                    "readback": int(actual), "setting_writes": int(previous != value),
+                    "position_writes": 0, "explicit_torque_enable_writes": 0}
+        except Exception:
+            self.close()
+            raise
+
+    def set_stopped_torque_limit(
+        self, joint: str, value: int, *, diagnostic_low_output: bool = False,
+    ) -> dict[str, Any]:
+        """Set the volatile output limit only while all joints are stopped.
+
+        Values 50..1000 follow Waveshare's ST_TORQUE_MIN/MAX control range.
+        A diagnostic-only opt-in additionally permits 0 and 10, within the
+        manufacturer's register48 range0..1000, for bounded stationary
+        activation comparisons. This does not itself authorize a goal.
+        This is an output limit, not a calibrated electrical current limit.
+        The caller records the previous value and restores it after shutdown.
+        """
+        if (
+            joint not in ROBOT_JOINTS or not self.connected
+            or self.torque_enabled or self.goal_write_may_have_armed
+            or type(diagnostic_low_output) is not bool
+            or type(value) is not int
+            or not (50 <= value <= 1000 or (diagnostic_low_output and value in (0, 10)))
+        ):
+            raise PhysicalGatewayError("Torque limit change requires a stopped session and value 50..1000.")
+        bus = self.follower.bus
+        try:
+            for register in ("Torque_Enable", "Status", "Moving", "Operating_Mode"):
+                values = bus.sync_read(register, normalize=False, num_retry=0)
+                if set(values) != set(ROBOT_JOINTS) or any(v != 0 for v in values.values()):
+                    raise PhysicalGatewayError(f"Torque limit change rejected {register} readback.")
+            previous = bus.read("Torque_Limit", joint, normalize=False, num_retry=0)
+            maximum = bus.read("Max_Torque_Limit", joint, normalize=False, num_retry=0)
+            if (not np.isfinite(maximum) or maximum != int(maximum) or not 50 <= maximum <= 1000
+                or not np.isfinite(previous) or previous != int(previous)
+                or not (50 <= previous <= 1000 or (diagnostic_low_output and previous in (0, 10)))):
+                raise PhysicalGatewayError("Invalid existing torque limit.")
+            if value > maximum:
+                raise PhysicalGatewayError("Requested output limit exceeds the persistent maximum.")
+            if previous != value:
+                bus.write("Torque_Limit", joint, value, normalize=False, num_retry=0)
+            actual = bus.read("Torque_Limit", joint, normalize=False, num_retry=0)
+            for register in ("Torque_Enable", "Status", "Moving"):
+                values = bus.sync_read(register, normalize=False, num_retry=0)
+                if set(values) != set(ROBOT_JOINTS) or any(v != 0 for v in values.values()):
+                    raise PhysicalGatewayError(f"Torque limit change altered {register}.")
+            if actual != value:
+                raise PhysicalGatewayError("Torque limit write did not match readback.")
+            return {"joint": joint, "previous": int(previous), "persistent_maximum": int(maximum),
+                    "requested": value, "readback": int(actual), "setting_writes": int(previous != value),
+                    "position_writes": 0, "explicit_torque_enable_writes": 0}
+        except Exception:
+            self.close()
+            raise
+
+    def probe_stationary_joint_goal(
+        self, joint: str, *, goal_offset_raw: int = 0, slow_start: bool = False,
+    ) -> dict[str, Any]:
+        """Write one raw target after verifying the whole follower torque-off.
+
+        The target write may itself activate the selected servo. This diagnostic
+        isolates that transaction from explicit torque-enable and other goal
+        writes. The caller records feedback and closes the gateway on failure.
+        An uncertain write is never retried here.
+        The optional six-count offset is confined to output limit50. It permits
+        a small position diagnostic without weakening the stationary default.
+        Slow start uses the vendor WritePosEx layout: acceleration1, goal,
+        time0, speed1 in a single transaction. Its temporary profile is reported
+        and not automatically rewritten after stopping.
+        """
+        if (
+            joint not in ROBOT_JOINTS or not self.connected
+            or self.torque_enabled or self.goal_write_may_have_armed
+            or type(goal_offset_raw) is not int or goal_offset_raw not in (-6, 0, 6)
+            or type(slow_start) is not bool or (slow_start and goal_offset_raw == 0)
+        ):
+            raise PhysicalGatewayError("Stationary goal probe requires a known joint and torque-off session.")
+        bus = self.follower.bus
+        for register in ("Torque_Enable", "Status", "Moving", "Operating_Mode"):
+            values = bus.sync_read(register, normalize=False, num_retry=0)
+            if set(values) != set(ROBOT_JOINTS) or any(value != 0 for value in values.values()):
+                raise PhysicalGatewayError(f"Stationary goal probe rejected {register} readback.")
+        calibration = getattr(self.follower, "calibration", None)
+        if not calibration or joint not in calibration:
+            raise PhysicalGatewayError("Stationary goal probe requires calibrated raw limits.")
+        entry = calibration[joint]
+        minimum = entry["range_min"] if isinstance(entry, dict) else entry.range_min
+        maximum = entry["range_max"] if isinstance(entry, dict) else entry.range_max
+        first = bus.read("Present_Position", joint, normalize=False, num_retry=0)
+        self.sleep(0.05)
+        anchor = bus.read("Present_Position", joint, normalize=False, num_retry=0)
+        if (
+            not np.all(np.isfinite([first, anchor, minimum, maximum]))
+            or anchor != int(anchor)
+            or abs(anchor - first) > 1
+            or not 0 <= minimum <= anchor <= maximum <= 4095
+        ):
+            raise PhysicalGatewayError("Stationary goal probe position is moving, invalid, or out of range.")
+        target = int(anchor) + goal_offset_raw
+        if not minimum <= target <= maximum:
+            raise PhysicalGatewayError("Small goal offset exceeds calibrated limits.")
+        if goal_offset_raw and bus.read("Torque_Limit", joint, normalize=False, num_retry=0) != 50:
+            raise PhysicalGatewayError("Small goal offset requires verified output limit50.")
+        # Recheck the selected joint immediately before the only goal write.
+        if bus.read("Torque_Enable", joint, normalize=False, num_retry=0) != 0:
+            raise PhysicalGatewayError("Torque changed before stationary goal probe.")
+        self.goal_write_may_have_armed = True
+        profile = None
+        if slow_start:
+            payload = [1, target & 255, target >> 8, 0, 0, 1, 0]
+            result, error = bus.packet_handler.writeTxRx(
+                bus.port_handler, bus.motors[joint].id, 41, len(payload), payload,
+            )
+            if result != 0 or error != 0:
+                raise PhysicalGatewayError("Slow-start goal acknowledgement failed.", details={
+                    "communication_result": result, "packet_error": error, "payload": payload})
+            profile = {"acceleration_raw": 1, "goal_time_raw": 0, "goal_velocity_raw": 1,
+                       "address": 41, "payload": payload}
+        else:
+            bus.write("Goal_Position", joint, int(target), normalize=False, num_retry=0)
+        return {"joint": joint, "anchor_raw": int(anchor), "target_raw": int(target),
+                "requested_offset_raw": goal_offset_raw, "goal_writes": 1,
+                "slow_start_profile": profile,
+                "explicit_torque_enable_writes": 0, "gain_writes": 0,
+                "goal_write_may_have_armed": True}
+
+    def probe_reviewed_id5_plus12(
+        self, *, authority: dict[str, str], clearance_guard: Callable[[], dict[str, float]],
+    ) -> dict[str, Any]:
+        """One explicitly reviewed raw ID5 target on the assembled stationary bench."""
+        from . import id5_roll12
+
+        return self._reviewed_id5_step(id5_roll12, authority, clearance_guard)
+
+    def probe_reviewed_id5_plus12_repeat(
+        self, *, authority: dict[str, str], clearance_guard: Callable[[], dict[str, float]],
+    ) -> dict[str, Any]:
+        """One separately reviewed repeat from the prior six-count measured displacement."""
+        from . import id5_roll12_repeat
+
+        return self._reviewed_id5_step(id5_roll12_repeat, authority, clearance_guard)
+
+    def _reviewed_id5_step(self, trial, authority, clearance_guard):
+        import json
+        from . import id5_roll12, id5_roll12_repeat
+
+        if trial is not id5_roll12 and trial is not id5_roll12_repeat:
+            raise PhysicalGatewayError("Unknown fixed ID5 comparison.")
+        baselines = trial.verify_seal(authority)
+        if (not self.connected or not self.exclusive_bus or not self.bus_pair_owned
+                or not self.require_initial_follower_torque_off or self.configure_devices
+                or self.torque_enabled or self.goal_write_may_have_armed or not callable(clearance_guard)):
+            raise PhysicalGatewayError("ID5 comparison requires an exclusive stopped gateway.")
+        if GatewayIdentity(**trial.references()["identity"]) != self.identity:
+            raise PhysicalGatewayError("ID5 comparison gateway identity changed.")
+        bus = self.follower.bus
+        for servo_id, joint in enumerate(ROBOT_JOINTS, 1):
+            entry = self.follower.calibration[joint]
+            if entry.id != servo_id or bus.motors[joint].id != servo_id or entry.drive_mode != 0:
+                raise PhysicalGatewayError("ID5 comparison requires the reviewed six position servos.")
+        entry = self.follower.calibration[trial.JOINT]
+        if not 0 <= entry.range_min <= trial.ANCHOR[trial.INDEX] < trial.TARGET <= entry.range_max <= 4095:
+            raise PhysicalGatewayError("ID5 comparison anchor or goal is outside its range.")
+        camera_ids = {row["id"] for row in json.loads(trial.CAMERA_CONFIG.read_bytes())["cameras"]}
+        if len(camera_ids) != 3:
+            raise PhysicalGatewayError("ID5 comparison requires three reviewed cameras.")
+
+        def camera_sample():
+            stamps = clearance_guard()
+            now = time.monotonic()
+            if (not isinstance(stamps, dict) or set(stamps) != camera_ids
+                    or any(type(stamp) not in (float, int)
+                           or not -.03 <= now-stamp <= trial.CAMERA_FRAME_MAX_AGE_SECONDS for stamp in stamps.values())):
+                raise PhysicalGatewayError("An ID5 comparison camera has no recent completed frame.")
+            return stamps
+
+        caps = list(trial.ORIGINAL_CAPS)
+        caps[trial.INDEX] = trial.CAP
+        goal_after = list(trial.PREVIOUS_GOALS)
+        goal_after[trial.INDEX] = trial.TARGET
+        active_torque = [0] * 6
+        active_torque[trial.INDEX] = 1
+        report: dict[str, Any] = {
+            "goal_write_attempts": 0, "target_raw": trial.TARGET, "anchor_raw": trial.ANCHOR[trial.INDEX],
+            "samples": [], "settled_three_reads": False, "errors": [], "acknowledged": False,
+        }
+        if trial is id5_roll12_repeat:
+            report.update(trial.plan_evidence())
+
+        def bank(register, *, follower=True):
+            selected = bus if follower else self.leader.bus
+            values = selected.sync_read(register, normalize=False, num_retry=0)
+            if set(values) != set(ROBOT_JOINTS):
+                raise PhysicalGatewayError(f"ID5 comparison missing {register} readback.")
+            return [values[joint] for joint in ROBOT_JOINTS]
+
+        def sample(*, powered):
+            start = time.monotonic()
+            torque = bank("Torque_Enable")
+            expected_goals = goal_after if powered else list(trial.PREVIOUS_GOALS)
+            if (torque not in ([0] * 6, active_torque) or (not powered and any(torque))
+                    or bank("Torque_Enable", follower=False) != [0] * 6
+                    or bank("Torque_Limit") != caps or bank("Goal_Position") != expected_goals):
+                raise PhysicalGatewayError("ID5 comparison torque/goal/cap changed.")
+            if not powered:
+                for register in ("Operating_Mode", "Acceleration", "Goal_Time", "Goal_Velocity"):
+                    if bank(register) != [0] * 6:
+                        raise PhysicalGatewayError(f"ID5 comparison {register} changed.")
+            motors = [self.read_motor_diagnostic_block(joint) for joint in ROBOT_JOINTS]
+            raw = [motor["position_raw"] for motor in motors]
+            if (any(type(value) is not int for value in raw)
+                    or (not powered and raw != list(trial.ANCHOR))
+                    or not trial.CORRIDOR[0] <= raw[trial.INDEX] <= trial.CORRIDOR[1]
+                    or any(abs(raw[i] - trial.ANCHOR[i]) > 1 or abs(raw[i] - trial.ABSOLUTE_CENTER[i]) > 1
+                           for i in range(6) if i != trial.INDEX)):
+                raise PhysicalGatewayError("ID5 comparison pose escaped the independently screened corridor.")
+            for index, motor in enumerate(motors):
+                voltage = motor["voltage_volts"]
+                if (motor["status"] or abs(motor["current_raw"]) > 50 or motor["temperature_c"] >= 50
+                        or not 10.5 <= voltage <= 12.6 or not voltage > baselines[index] - .5
+                        or (index != trial.INDEX or not powered) and motor["moving"]):
+                    raise PhysicalGatewayError(f"ID5 comparison health check failed at motor {index + 1}.")
+            return {"host_start_s": start, "host_end_s": time.monotonic(), "torque": torque,
+                    "raw": raw, "motor": motors, "goals": expected_goals, "cap": caps}
+
+        try:
+            with trial.observation_deadline() as deadline:
+                camera_sample()
+                report["stopped_samples"] = [sample(powered=False)]
+                self.sleep(.05)
+                trial.verify_seal(authority)
+                trial.claim_transport(authority)
+                if trial.read_authority() != authority:
+                    raise PhysicalGatewayError("ID5 comparison authorization changed before the final bank check.")
+                report["stopped_samples"].append(sample(powered=False))
+                report["write_boundary_cameras"] = camera_sample()
+                if deadline-time.monotonic() < .23:
+                    raise PhysicalGatewayError("ID5 comparison has insufficient time for bounded observation.")
+                self.goal_write_may_have_armed = True
+                report["goal_write_attempts"] = 1
+                report["goal_host_s"] = time.monotonic()
+                bus.write("Goal_Position", trial.JOINT, trial.TARGET, normalize=False, num_retry=0)
+                report["acknowledged"] = True
+                report["goal_ack_host_s"] = time.monotonic()
+                previous, streak = None, 0
+                while time.monotonic() < deadline-.09:
+                    camera = camera_sample()
+                    row = sample(powered=True)
+                    row["latest_camera_completed_frame_host_s"] = camera
+                    report["samples"].append(row)
+                    if row["host_end_s"] >= deadline:
+                        raise TimeoutError("ID5 powered sample crossed the deadline.")
+                    count = row["raw"][trial.INDEX]
+                    good = (row["torque"][trial.INDEX] == 1 and abs(count-trial.TARGET) <= 2
+                            and count-trial.ANCHOR[trial.INDEX] >= 3 and not row["motor"][trial.INDEX]["moving"])
+                    streak = (streak+1 if count == previous else 1) if good else 0
+                    previous = count
+                    if streak == 3:
+                        report["settled_three_reads"] = True
+                        break
+                    self.sleep(.01)
+        except BaseException as exc:
+            report["errors"].append(f"Action: {type(exc).__name__}: {exc}")
+        finally:
+            report["release_started_host_s"] = time.monotonic()
+            if report["goal_write_attempts"]:
+                try:
+                    bus.disable_torque(motors=trial.JOINT, num_retry=0)
+                    report["priority_id5_release_returned"] = True
+                except BaseException as exc:
+                    report["errors"].append(f"ID5 priority release: {exc}")
+            try:
+                self.close()
+            except BaseException as exc:
+                report["errors"].append(f"Gateway release: {exc}")
+        return report
+
+    def probe_reviewed_id6_retained_start(
+        self, *, authority: dict[str, str], clearance_guard: Callable[[], dict[str, float]],
+    ) -> dict[str, Any]:
+        """Observe one reviewed ID6 activation without a position write."""
+        from .id6_retained_start import execute
+
+        return execute(self, authority=authority, clearance_guard=clearance_guard)
+
+    def execute_small_gripper_opening(
+        self, expected_raw: tuple[int, ...], target_raw: int, *, clearance_guard: Callable[[], None],
+    ) -> dict[str, Any]:
+        """Follow one absolute gripper setpoint near closed, then release the bus.
+
+        The caller owns the clearance check and the stopped output-limit round trip.
+        No peer receives a goal. A goal may itself enable ID 6. Measure tracking
+        and peer state after that one write, including on an uncertain outcome.
+        """
+        if (not self.exclusive_bus or not self.bus_pair_owned or not self.connected
+                or self.configure_devices or self.torque_enabled or self.goal_write_may_have_armed):
+            raise PhysicalGatewayError("Opening requires an exclusive, stopped gateway session.")
+        joint = "gripper"
+        bus = self.follower.bus
+        rows = []
+        receipt = {"target_raw": target_raw, "goal_write_attempts": 0, "samples": rows,
+                   "action_verified": False}
+        try:
+            cal = self.follower.calibration[joint]
+            if (len(expected_raw) != 6 or any(type(v) is not int or not 0 <= v <= 4095 for v in expected_raw)
+                    or type(target_raw) is not int or cal.id != 6 or cal.drive_mode != 0
+                    or bus.motors[joint].id != 6 or not 0 <= cal.range_min < cal.range_max <= 4095
+                    or not cal.range_min <= expected_raw[-1] < target_raw <= cal.range_max
+                    or target_raw > cal.range_min + .02 * (cal.range_max - cal.range_min)
+                    or not 8 <= target_raw - expected_raw[-1] <= 24):
+                raise PhysicalGatewayError("Invalid near-closed gripper opening.")
+            for register in ("Operating_Mode", "Moving", "Status"):
+                values = bus.sync_read(register, normalize=False, num_retry=0)
+                if set(values) != set(ROBOT_JOINTS) or any(values.values()):
+                    raise PhysicalGatewayError(f"Opening rejected {register} readback.")
+            baseline_volts = []
+
+            def sample(powered):
+                torque = bus.sync_read("Torque_Enable", normalize=False, num_retry=0)
+                if set(torque) != set(ROBOT_JOINTS):
+                    raise PhysicalGatewayError("Incomplete torque bank during gripper opening.")
+                bits = [torque[j] for j in ROBOT_JOINTS]
+                if bits[:5] != [0] * 5 or bits[5] not in ((0, 1) if powered else (0,)):
+                    raise PhysicalGatewayError("Unexpected torque state during gripper opening.")
+                feedback = [self.read_motor_diagnostic_block(j) for j in ROBOT_JOINTS]
+                positions = [v["position_raw"] for v in feedback]
+                rows.append({"time": self.clock(), "torque": bits, "raw": positions, "feedback": feedback})
+                for i, v in enumerate(feedback):
+                    if (v["status"] or abs(v["current_raw"]) > 50 or v["temperature_c"] >= 50
+                            or not 10.5 <= v["voltage_volts"] <= 12.6
+                            or (baseline_volts and v["voltage_volts"] <= baseline_volts[i] - .5)):
+                        raise PhysicalGatewayError("Servo health changed during gripper opening.")
+                    if i < 5 or not powered:
+                        if v["moving"] or abs(positions[i] - expected_raw[i]) > 1:
+                            raise PhysicalGatewayError("Resting pose changed during gripper opening.")
+                if not powered and positions[-1] != expected_raw[-1]:
+                    raise PhysicalGatewayError("Gripper opening anchor changed.")
+                if powered and not expected_raw[-1] - 1 <= positions[-1] <= target_raw + 2:
+                    raise PhysicalGatewayError("Gripper moved outside its opening corridor.")
+                if not baseline_volts:
+                    baseline_volts.extend(v["voltage_volts"] for v in feedback)
+                return bits[-1] == 1 and abs(positions[-1] - target_raw) <= 3 and not feedback[-1]["moving"]
+
+            sample(False)
+            self.sleep(.05)
+            sample(False)
+            clearance_guard()
+            if bus.read("Torque_Limit", joint, normalize=False, num_retry=0) != 50:
+                raise PhysicalGatewayError("Gripper opening requires verified output limit 50.")
+            deadline = self.clock() + .75
+            self.goal_write_may_have_armed = True
+            receipt["goal_write_attempts"] = 1
+            bus.write("Goal_Position", joint, target_raw, normalize=False, num_retry=0)
+            if bus.read("Goal_Position", joint, normalize=False, num_retry=0) != target_raw:
+                raise PhysicalGatewayError("Gripper goal readback disagrees.")
+            streak = 0
+            while self.clock() < deadline:
+                clearance_guard()
+                if bus.read("Torque_Limit", joint, normalize=False, num_retry=0) != 50:
+                    raise PhysicalGatewayError("Gripper output cap changed.")
+                streak = streak + 1 if sample(True) else 0
+                if streak == 3 and self.clock() <= deadline:
+                    receipt["action_verified"] = True
+                    break
+                self.sleep(.01)
+        except Exception as exc:
+            receipt["execution_error"] = str(exc)
+            raise PhysicalGatewayError(str(exc), details=receipt) from exc
+        finally:
+            try:
+                self.close()
+            except Exception as exc:
+                receipt["shutdown_error"] = str(exc)
+                raise PhysicalGatewayError("Gripper opening shutdown failed.", details=receipt) from exc
+        return receipt
+
     def sample_read_only(self) -> dict[str, Any]:
         """Read both calibrated poses while preserving the torque-off contract."""
 
-        if not self.connected or self.torque_enabled:
+        if not self.connected or self.torque_enabled or self.goal_write_may_have_armed:
             raise PhysicalGatewayError(
                 "Read-only telemetry requires one connected, torque-off gateway session."
             )
@@ -815,6 +1456,80 @@ class SO101PhysicalGateway:
             "physical_follower_torque_enabled": False,
             "physical_motion_commanded": False,
             **paired_pose_registration_report(leader, follower),
+        }
+
+    def read_paired_rest(self, *, leader_serial: str, follower_serial: str) -> dict[str, Any]:
+        """Register observed joint coordinates without opening a motor-write session."""
+        if self.connected or self.torque_enabled or self.goal_write_may_have_armed:
+            raise PhysicalGatewayError("Passive registration requires disconnected motion buses.")
+        arms = {}
+        for role, device, serial, port, expected_hash in (
+            ("leader", self.leader, leader_serial, self.identity.leader_port,
+             self.identity.leader_calibration_sha256),
+            ("follower", self.follower, follower_serial, self.identity.follower_port,
+             self.identity.follower_calibration_sha256),
+        ):
+            if device.bus.is_connected or hashlib.sha256(device.calibration_fpath.read_bytes()).hexdigest() != expected_hash:
+                raise PhysicalGatewayError(f"{role} bus ownership or calibration changed.")
+            ids = tuple(device.bus.motors[j].id for j in ROBOT_JOINTS)
+            readback = inspect_isolated_servo_read_only(port, serial, candidate_ids=ids, include_configuration=True)
+            if (not readback["port_closed"] or readback["register_writes_sent"] or readback["motion_commands_sent"]
+                or tuple(row["id"] for row in readback["probes"]) != ids):
+                raise PhysicalGatewayError(f"Incomplete read-only {role} inspection.")
+            raw_by_id = {}
+            outside = {}
+            for joint, row in zip(ROBOT_JOINTS, readback["probes"], strict=True):
+                if row["model_number"] != 777 or row["communication_result"] or row["device_error"]:
+                    raise PhysicalGatewayError(f"Invalid {role} {joint} identity reply.")
+                registers = row["registers"]
+                if any(not r["complete"] or r["communication_result"] or r["device_error"] for r in registers.values()):
+                    raise PhysicalGatewayError(f"Incomplete {role} {joint} register reply.")
+                cfg = registers["persistent_configuration"]["data"]
+                feedback = registers["present_telemetry"]["data"]
+                if (registers["torque_enable"]["data"] != [0] or registers["runtime_configuration"]["data"][0] != 0
+                    or cfg[33] != 0 or feedback[9] != 0):
+                    raise PhysicalGatewayError(f"{role} {joint} did not verify healthy, torque-off position mode.")
+                calibration = device.calibration[joint]
+                offset = int.from_bytes(bytes(cfg[31:33]), "little")
+                offset = -(offset & 2047) if offset & 2048 else offset
+                lo = int.from_bytes(bytes(cfg[9:11]), "little")
+                hi = int.from_bytes(bytes(cfg[11:13]), "little")
+                if (cfg[5], lo, hi, offset) != (calibration.id, calibration.range_min,
+                                                 calibration.range_max, calibration.homing_offset):
+                    raise PhysicalGatewayError(f"{role} {joint} calibration disagrees with the servo.")
+                position = int.from_bytes(bytes(feedback[:2]), "little")
+                if not 0 <= position <= 4095 or not 0 <= lo < hi <= 4095:
+                    raise PhysicalGatewayError(f"Invalid single-turn {role} {joint} readback.")
+                raw_by_id[row["id"]] = position
+                if not lo <= position <= hi:
+                    outside[joint] = {"present_raw": position, "minimum_raw": lo, "maximum_raw": hi}
+            # Use the same degree and gripper conversions as normal teleoperation.
+            normalized = device.bus._normalize(raw_by_id)
+            arms[role] = {"raw": [raw_by_id[i] for i in ids], "pose": [normalized[i] for i in ids],
+                          "torque_enable": [0] * len(ids), "outside_own_goal_range": list(outside),
+                          "outside_goal_registers": outside}
+        leader, follower = (np.asarray(arms[role]["pose"]) for role in ("leader", "follower"))
+        registration = paired_pose_registration_report(leader, follower)
+        outside = arms["follower"]["outside_own_goal_range"]
+        # The overall registration tolerance includes inter-arm offsets. For a
+        # joint outside its goal interval, require normal final-sync agreement.
+        mismatches = {}
+        for joint, delta in zip(ROBOT_JOINTS, registration["calibration_offset_leader_minus_follower"], strict=True):
+            limit = GRIPPER_REGISTRATION_OFFSET_LIMIT if joint == "gripper" else BODY_REGISTRATION_OFFSET_LIMIT_DEG
+            if joint in outside:
+                final_limit = POST_HOLD_GRIPPER_TOLERANCE if joint == "gripper" else SYNC_FINAL_TOLERANCE_DEG
+                limit = min(limit, final_limit)
+            if abs(delta) > limit:
+                mismatches[joint] = {"difference": abs(delta), "limit": limit}
+        accepted = registration["paired_pose_registration_ready"] and not mismatches
+        return {
+            **registration, **arms, "paired_rest_accepted": accepted,
+            "rest_registration_mismatches": mismatches,
+            "leader_to_follower_zero_offset_degrees": (
+                [-value for value in registration["calibration_offset_leader_minus_follower"]] if accepted else None
+            ),
+            "physical_motion_commanded": False, "physical_follower_torque_enabled": False,
+            "register_writes_sent": 0,
         }
 
     def rebase_relative_origin(
@@ -1058,8 +1773,32 @@ class SO101PhysicalGateway:
                 upper_limits=self.upper_limits,
             )
         control_dt = max(0.0, elapsed_seconds - self.previous_elapsed_seconds)
+        # The goal is what the servo is asked for. A precompiled target is
+        # led by the gravity lag where a joint lifts and compensation is on.
+        # With no lead the goal is the requested array itself, byte for byte.
+        # The lead is worked out on a copy of the compensator and kept only
+        # once its command has been sent.
+        goal = requested
+        gravity_compensation: np.ndarray | None = None
+        gravity_compensation_limited = False
+        advanced_compensator: GravityLagCompensator | None = None
+        if self.gravity_lag_compensator is not None:
+            gravity_compensation = np.zeros(len(ROBOT_JOINTS), dtype=np.float64)
+            if exact_precompiled:
+                trial = self.gravity_lag_compensator.copy()
+                gravity_lead = self._gravity_lag(
+                    lambda: trial.step(
+                        requested, min(control_dt, MAX_CONTROL_INTERVAL_SECONDS)
+                    )
+                )
+                advanced_compensator = trial
+                if np.any(gravity_lead):
+                    led = requested + gravity_lead
+                    goal = np.clip(led, self.lower_limits, self.upper_limits)
+                    gravity_compensation_limited = not np.array_equal(goal, led)
+                    gravity_compensation = goal - requested
         command, rate_limits, tracking_limits = slew_limited_target(
-            requested,
+            goal,
             self.previous_command,
             self.previous_actual,
             control_dt,
@@ -1067,14 +1806,14 @@ class SO101PhysicalGateway:
             upper_limits=self.upper_limits,
             elbow_tracking_error_limit_degrees=elbow_tracking_limit,
         )
-        if exact_precompiled and not _same_float64_bytes(command, requested):
-            requested_command_delta = requested - self.previous_command
+        if exact_precompiled and not _same_float64_bytes(command, goal):
+            requested_command_delta = goal - self.previous_command
             requested_command_delta[4] = shortest_delta_degrees(
-                float(requested[4]), float(self.previous_command[4])
+                float(goal[4]), float(self.previous_command[4])
             )
-            requested_tracking_delta = requested - self.previous_actual
+            requested_tracking_delta = goal - self.previous_actual
             requested_tracking_delta[4] = shortest_delta_degrees(
-                float(requested[4]), float(self.previous_actual[4])
+                float(goal[4]), float(self.previous_actual[4])
             )
             exact_target_is_safe = (
                 np.all(
@@ -1084,44 +1823,51 @@ class SO101PhysicalGateway:
                 )
                 and np.all(np.abs(requested_tracking_delta) <= tracking_limits)
                 and np.array_equal(
-                    np.clip(requested, self.lower_limits, self.upper_limits),
-                    requested,
+                    np.clip(goal, self.lower_limits, self.upper_limits),
+                    goal,
                 )
             )
             if exact_target_is_safe:
                 # Reuse the preregistered bytes after independently confirming
                 # every rate, tracking, and calibrated-position constraint.
-                command = requested.copy()
+                command = goal.copy()
         if (zero_displacement_hold or exact_precompiled) and not _same_float64_bytes(
-            command, requested
+            command, goal
         ):
+            if zero_displacement_hold:
+                subject = "Zero-displacement hold"
+            elif goal is requested:
+                subject = "Precompiled exact target"
+            else:
+                subject = "Precompiled exact target with its gravity lead"
             raise PhysicalGatewayError(
-                (
-                    "Zero-displacement hold"
-                    if zero_displacement_hold
-                    else "Precompiled exact target"
-                )
+                subject
                 + " would require rate limiting, clamping, or correction; "
                 "the current sample was not sent."
             )
         command_call_started_monotonic = self.clock()
-        sent = action_vector(self.follower.send_action(_position_dict(command)))
+        sent = action_vector(self._send_follower_action(_position_dict(command)))
         command_call_completed_monotonic = self.clock()
         if (zero_displacement_hold or exact_precompiled) and not _same_float64_bytes(
-            sent, requested
+            sent, goal
         ):
             raise PhysicalGatewayError(
                 "Gateway did not report the exact "
                 + ("hold target" if zero_displacement_hold else "precompiled target")
                 + " as sent; torque will be released."
             )
+        if advanced_compensator is not None:
+            self.gravity_lag_compensator = advanced_compensator
         actual = self._motion_read("follower position", self.follower.get_observation)
+        if self.sync_route is not None:
+            self.sync_route.check_observation(actual)
+            self.sync_route_anchor = actual.copy()
         position_read_completed_monotonic = self.clock()
         _finite(sent, "follower command")
 
-        requested_sent_delta = requested - sent
+        requested_sent_delta = goal - sent
         requested_sent_delta[4] = shortest_delta_degrees(
-            float(requested[4]),
+            float(goal[4]),
             float(sent[4]),
         )
         rate_limited_joints = np.abs(requested_sent_delta) > 1e-6
@@ -1140,6 +1886,32 @@ class SO101PhysicalGateway:
             dtype=np.float64,
         )
         stall_candidates = np.abs(sent_actual_delta) > stall_thresholds
+        # A fitting residual cannot distinguish a sagging joint from one
+        # obstructed inside its predicted lag. Keep that interpretation as
+        # counterfactual telemetry only. It must not affect the watchdog.
+        gravity_lifting_lead: np.ndarray | None = None
+        gravity_excess_error: np.ndarray | None = None
+        gravity_shadow_excluded: list[str] | None = None
+        if self.gravity_lag_model is not None:
+            model = self.gravity_lag_model
+            gravity_lifting_lead = self._gravity_lag(
+                lambda: model.lifting_lead_degrees(actual)
+            )
+            gravity_excess_error = sent_actual_delta - gravity_lifting_lead
+            pinned = np.abs(sent_actual_delta) >= (
+                tracking_limits - STALL_PINNED_MARGIN_DEG
+            )
+            # Instantaneous body-joint candidates the proposed model would
+            # suppress, NOT the result of a second time-windowed watchdog.
+            shadow_excluded = (
+                stall_candidates & (np.abs(gravity_excess_error) <= stall_thresholds)
+                & ~pinned
+            )
+            gravity_shadow_excluded = [
+                joint for joint, excluded in zip(
+                    ROBOT_JOINTS[:5], shadow_excluded[:5], strict=True,
+                ) if excluded
+            ]
         # A position-controlled gripper is expected to retain an object at a
         # steady offset from its requested closed position. Treating that
         # contact deflection as a motion stall releases every joint and drops
@@ -1190,7 +1962,7 @@ class SO101PhysicalGateway:
         if np.any(stall_durations >= STALL_TIMEOUT_SECONDS):
             raise PhysicalGatewayError(
                 "Follower made no measurable progress toward a commanded joint for "
-                f"{STALL_TIMEOUT_SECONDS:.1f} seconds; torque released."
+                f"{STALL_TIMEOUT_SECONDS:.1f} seconds; the caller must release torque."
             )
 
         now = self.clock()
@@ -1300,6 +2072,17 @@ class SO101PhysicalGateway:
             },
             "gripper_contact_hold": gripper_contact_hold,
             "gripper_contact_deflection": float(abs(sent_actual_delta[5])),
+            "gravity_shadow_excluded_stall_candidate_joints": gravity_shadow_excluded,
+            "gravity_lifting_lead_degrees": (
+                None if gravity_lifting_lead is None else gravity_lifting_lead.tolist()
+            ),
+            "gravity_excess_error_degrees": (
+                None if gravity_excess_error is None else gravity_excess_error.tolist()
+            ),
+            "gravity_compensation_degrees": (
+                None if gravity_compensation is None else gravity_compensation.tolist()
+            ),
+            "gravity_compensation_limited": gravity_compensation_limited,
             "zero_displacement_hold": zero_displacement_hold,
             "precompiled_exact_action": exact_precompiled,
             "zero_displacement_target_source": (
@@ -1309,7 +2092,128 @@ class SO101PhysicalGateway:
             ),
         }
 
-    def synchronize_to_leader(self) -> dict[str, Any]:
+    def sync_hold_anchor(self, measured: np.ndarray) -> np.ndarray:
+        """Use the nearest legal wrist goal for the measured folded-rest take-up."""
+        anchor = measured.copy()
+        if (self.verify_arm_goal_readback
+            and self.identity.follower_calibration_sha256 ==
+                "5f8357c4370b2dca98c48b063b6f702144cb3f2a56176c44c4e366e49c85bb88"
+            and measured[1] < -100 and measured[2] > 90
+            and self.lower_limits[3] - 4 * 360 / 4095 - 1e-9 <= measured[3] < self.lower_limits[3]):
+            anchor[3] = self.lower_limits[3]
+        return anchor
+
+    def _sync_hold_goal_counts(self, target: np.ndarray) -> dict[str, int]:
+        bus = self.follower.bus
+        motor_ids = {joint: bus.motors[joint].id for joint in ROBOT_JOINTS}
+        encoded = bus._unnormalize({
+            motor_ids[joint]: float(value)
+            for joint, value in zip(ROBOT_JOINTS, target, strict=True)
+        })
+        return {joint: encoded[motor_id] for joint, motor_id in motor_ids.items()}
+
+    def _sync_hold_raw_bank(self, register: str) -> dict[str, int]:
+        values = self.follower.bus.sync_read(register, normalize=False, num_retry=0)
+        if not isinstance(values, dict) or set(values) != set(ROBOT_JOINTS) or any(
+            type(value) is not int for value in values.values()
+        ):
+            raise PhysicalGatewayError(f"Incomplete or invalid raw startup {register} readback.")
+        return values
+
+    def _activate_verified_sync_hold(
+        self,
+        target: np.ndarray,
+        *,
+        expected_raw_goals: dict[str, int],
+        goal_reused: bool = False,
+    ) -> None:
+        """Latch verified hold goals and engage the six axes as one group."""
+        bus = self.follower.bus
+        trace = self.arm_goal_readback = {
+            "requested": target.tolist(),
+            "requested_raw": [expected_raw_goals[joint] for joint in ROBOT_JOINTS],
+            "goal_reused": goal_reused,
+            "phases": [],
+        }
+
+        def bank(register, normalize=False):
+            values = bus.sync_read(register, normalize=normalize, num_retry=0)
+            if set(values) != set(ROBOT_JOINTS) or not np.isfinite(list(values.values())).all():
+                raise PhysicalGatewayError(f"Incomplete startup {register} readback.")
+            return np.array([values[j] for j in ROBOT_JOINTS])
+
+        def verify_phase(name):
+            phase = {"phase": name, "time": self.clock()}
+            trace["phases"].append(phase)
+            mask = self._sync_hold_raw_bank("Torque_Enable")
+            torque = [mask[joint] for joint in ROBOT_JOINTS]
+            phase["torque"] = torque
+            # A goal packet can engage a subset of drives. Release on that
+            # observation, before any position, goal, or diagnostic transaction.
+            all_off, all_on = torque == [0] * 6, torque == [1] * 6
+            if name == "retained_goal" and not all_off:
+                raise PhysicalGatewayError("Torque changed before staged group enable.", details=trace)
+            if name == "activation_readback" and not all_on:
+                raise PhysicalGatewayError("Group torque engagement failed.", details=trace)
+            if not (all_off or all_on):
+                raise PhysicalGatewayError("Partial torque engagement after hold goal.", details=trace)
+            actual = bank("Present_Position", True)
+            phase["position"] = actual.tolist()
+            residual = actual - target
+            residual[4] = shortest_delta_degrees(actual[4], target[4])
+            if (np.any(self.sync_hold_anchor(actual) < self.lower_limits) or np.any(actual > self.upper_limits)
+                or np.max(np.abs(residual[:5])) > POST_HOLD_BODY_TOLERANCE_DEG
+                or abs(residual[5]) > POST_HOLD_GRIPPER_TOLERANCE):
+                raise PhysicalGatewayError(f"Startup hold failed during {name}: position outside hold bounds.", details=trace)
+            goals_raw = self._sync_hold_raw_bank("Goal_Position")
+            phase["goals_raw"] = [goals_raw[joint] for joint in ROBOT_JOINTS]
+            phase["loaded_axes"] = []
+            if goals_raw != expected_raw_goals:
+                raise PhysicalGatewayError(
+                    f"Startup hold failed during {name}: raw goal echo differs.", details=trace
+                )
+            ids = [bus.motors[joint].id for joint in ROBOT_JOINTS]
+            goals = bus._normalize(dict(zip(ids, phase["goals_raw"], strict=True)))
+            phase["goals"] = [goals[motor_id] for motor_id in ids]
+            for joint in ("shoulder_lift", "elbow_flex", "wrist_flex"):
+                diagnostic = self.read_motor_diagnostic_block(joint)
+                phase["loaded_axes"].append(diagnostic)
+                if diagnostic["status"]:
+                    raise PhysicalGatewayError(f"Startup hold failed during {name}: {joint} status fault.", details=trace)
+                if all_off and diagnostic["load_raw"] != 0:
+                    # Torque bits and drive duty are separate bus transactions.
+                    # A goal write can start a drive between those observations.
+                    raise PhysicalGatewayError(
+                        f"Startup hold failed during {name}: {joint} reported drive output "
+                        "after the all-off readback.", details=trace
+                    )
+            return all_off
+
+        try:
+            if verify_phase("retained_goal" if goal_reused else "after_goal"):
+                bus.sync_write("Torque_Enable", 1, normalize=False, num_retry=0)
+            verify_phase("activation_readback")
+            bus.sync_write("Lock", 1, normalize=False, num_retry=0)
+            if not np.all(bank("Lock") == 1):
+                raise PhysicalGatewayError("Servo lock readback failed.", details=trace)
+        except Exception as startup_error:
+            try:
+                self.close()
+            except Exception as shutdown_error:
+                trace["shutdown_error"] = str(shutdown_error)
+            fault_details = getattr(startup_error, "details", None)
+            if fault_details is not None and fault_details is not trace:
+                trace["fault_details"] = fault_details
+            phase_name = trace["phases"][-1]["phase"] if trace["phases"] else "startup"
+            trace["startup_error"] = str(startup_error)
+            if "shutdown_error" not in trace and fault_details is trace:
+                raise
+            message = f"{phase_name}: {startup_error}"
+            if "shutdown_error" in trace:
+                message += f" Shutdown also failed: {trace['shutdown_error']}"
+            raise PhysicalGatewayError(message, details=trace) from startup_error
+
+    def synchronize_to_leader(self, *, route=None, check_alive=lambda: None) -> dict[str, Any]:
         """Ramp a nearby follower to the leader pose while retaining torque ownership."""
 
         self._connect_torque_off()
@@ -1321,7 +2225,7 @@ class SO101PhysicalGateway:
         delta[4] = shortest_delta_degrees(float(leader[4]), float(follower[4]))
         maximum_body_delta = float(np.max(np.abs(delta[:5])))
         gripper_delta = float(abs(delta[5]))
-        if (
+        if route is None and (
             maximum_body_delta > SYNC_BODY_DELTA_LIMIT_DEG
             or gripper_delta > SYNC_GRIPPER_DELTA_LIMIT
         ):
@@ -1355,8 +2259,11 @@ class SO101PhysicalGateway:
         target = follower + delta
         calibrated_target = np.clip(target, self.lower_limits, self.upper_limits)
         if np.any(np.abs(calibrated_target - target) > 0.5):
+            joint = int(np.argmax(np.abs(calibrated_target - target)))
             raise PhysicalGatewayError(
-                "Leader pose is outside the follower's calibrated range; sync was not armed.",
+                f"Leader pose is outside the follower's calibrated range: {ROBOT_JOINTS[joint]} "
+                f"requests {target[joint]:.1f}, allowed {self.lower_limits[joint]:.1f} to {self.upper_limits[joint]:.1f}. "
+                f"Move the leader toward the follower's {follower[joint]:.1f} reading.",
                 details=_pose_diagnostics(
                     "sync_calibrated_range",
                     leader=leader,
@@ -1366,42 +2273,112 @@ class SO101PhysicalGateway:
                 ),
             )
 
-        torque = self._read_optional("Torque_Enable")
+        route_report = None
+        duration = SYNC_DURATION_SECONDS
+        if route is not None:
+            if np.any(target < self.lower_limits) or np.any(target > self.upper_limits):
+                raise PhysicalGatewayError("Leader target exceeds the follower's calibrated joint range.")
+            route_report = route.check(follower, target, check_alive)
+            self.sync_route = route
+            self.sync_route_anchor = follower.copy()
+            # Peak speed of a smoothstep is 1.5 times its average speed.
+            duration = max(duration, 1.5 * max(maximum_body_delta, gripper_delta) / 10.0)
+            for label, initial, read in (("leader", leader, self.leader.get_action),
+                                         ("follower", follower, self.follower.get_observation)):
+                current = self._motion_read(f"pre-hold {label}", read)
+                shift = current - initial
+                shift[4] = shortest_delta_degrees(float(current[4]), float(initial[4]))
+                if max(abs(shift[:5])) > 1.0 or abs(shift[5]) > 2.0:
+                    raise PhysicalGatewayError(f"The {label} moved while checking the alignment path. Hold it still and retry.")
+        check_alive()
+        torque = (self._sync_hold_raw_bank("Torque_Enable") if self.verify_arm_goal_readback
+                  else self._read_optional("Torque_Enable"))
         if torque is not None and any(float(value) != 0.0 for value in torque.values()):
             raise PhysicalGatewayError("Follower torque was not off before sync.")
-        self.follower.send_action(_position_dict(follower))
-        self.follower.bus.enable_torque(num_retry=BUS_READ_RETRIES)
+        measured_start = follower.copy()
+        follower = self.sync_hold_anchor(measured_start)
+        if self.verify_arm_goal_readback and (np.any(follower < self.lower_limits) or np.any(follower > self.upper_limits)):
+            raise PhysicalGatewayError("Initial hold goal outside the calibrated range.")
+        delta = target - follower
+        if self.verify_arm_goal_readback:
+            # Preserve the raw measured start independently of normalized reads
+            # that can clip gripper counts. The separately admitted folded-wrist
+            # adjustment belongs to the goal, not to the measured start.
+            measured_raw = self._sync_hold_raw_bank("Present_Position")
+            if measured_raw != self._sync_hold_goal_counts(measured_start):
+                raise PhysicalGatewayError("Raw follower start changed or is not exactly representable.")
+            expected_raw_goals = self._sync_hold_goal_counts(follower)
+            reuse = self._sync_hold_raw_bank("Goal_Position") == expected_raw_goals
+            if not reuse:
+                self._send_follower_action(_position_dict(follower))
+            self._activate_verified_sync_hold(
+                follower, expected_raw_goals=expected_raw_goals, goal_reused=reuse
+            )
+        else:
+            self._send_follower_action(_position_dict(follower))
+            self._enable_follower_torque()
         self.torque_enabled = True
         self.sleep(HOLD_SETTLE_SECONDS)
         held = action_vector(self.follower.get_observation())
+        _finite(held, "follower position after startup hold")
         hold_residual = follower - held
-        hold_residual[4] = shortest_delta_degrees(
-            float(follower[4]),
-            float(held[4]),
-        )
-        if (
-            float(np.max(np.abs(hold_residual[:5]))) > POST_HOLD_BODY_TOLERANCE_DEG
-            or abs(float(hold_residual[5])) > POST_HOLD_GRIPPER_TOLERANCE
-        ):
+        hold_residual[4] = shortest_delta_degrees(follower[4], held[4])
+        encoder_change = held - measured_start
+        encoder_change[4] = shortest_delta_degrees(held[4], measured_start[4])
+        hold_readback = {
+            "follower_hold_start_degrees": measured_start.tolist(),
+            "follower_hold_target_degrees": follower.tolist(),
+            "follower_hold_actual_degrees": held.tolist(),
+            "follower_hold_residual_degrees": hold_residual.tolist(),
+            "follower_encoder_change_degrees": encoder_change.tolist(),
+        }
+        if self.arm_goal_readback is not None:
+            self.arm_goal_readback["settled_hold"] = hold_readback
+        body_index = int(np.argmax(np.abs(hold_residual[:5])))
+        faults = []
+        if abs(hold_residual[body_index]) > POST_HOLD_BODY_TOLERANCE_DEG:
+            faults.append(
+                f"{ROBOT_JOINTS[body_index]} target minus reading "
+                f"{hold_residual[body_index]:+.2f}°, encoder change "
+                f"{encoder_change[body_index]:+.2f}° since pre-arm"
+            )
+        if abs(hold_residual[5]) > POST_HOLD_GRIPPER_TOLERANCE:
+            faults.append(
+                f"gripper target minus reading {hold_residual[5]:+.2f} percentage points, "
+                f"encoder change {encoder_change[5]:+.2f} points since pre-arm"
+            )
+        if faults:
             raise PhysicalGatewayError(
-                "Follower moved unexpectedly while establishing the sync hold.",
+                "Follower startup hold missed its target. " + ". ".join(faults) + ".",
                 details=_pose_diagnostics(
-                    "sync_initial_hold",
-                    leader=leader,
-                    follower=held,
-                    follower_hold_start_degrees=follower.tolist(),
-                    follower_hold_residual_degrees=hold_residual.tolist(),
+                    "sync_initial_hold", leader=leader, follower=held, **hold_readback
                 ),
             )
 
-        steps = max(1, round(SYNC_DURATION_SECONDS * SYNC_COMMAND_HZ))
+        steps = max(1, round(duration * SYNC_COMMAND_HZ))
+        previous = follower.copy()
         for index in range(1, steps + 1):
+            check_alive()
+            if route is not None:
+                observed_leader = self._motion_read("alignment leader", self.leader.get_action)
+                observed_follower = self._motion_read("alignment follower", self.follower.get_observation)
+                leader_change = observed_leader - leader
+                leader_change[4] = shortest_delta_degrees(float(observed_leader[4]), float(leader[4]))
+                lag = observed_follower - previous
+                lag[4] = shortest_delta_degrees(float(observed_follower[4]), float(previous[4]))
+                if max(abs(leader_change[:5])) > SYNC_LEADER_MOTION_TOLERANCE_DEG or abs(leader_change[5]) > POST_HOLD_GRIPPER_TOLERANCE:
+                    raise PhysicalGatewayError("Leader moved during alignment. Hold it still and retry.")
+                if max(abs(lag[:5])) > BODY_TRACKING_ERROR_LIMIT_DEG or abs(lag[5]) > GRIPPER_TRACKING_ERROR_LIMIT:
+                    raise PhysicalGatewayError("Follower stopped tracking the alignment path.")
             fraction = index / steps
             smooth = fraction * fraction * (3.0 - 2.0 * fraction)
             command = follower + smooth * delta
-            self.follower.send_action(_position_dict(command))
+            check_alive()
+            self._send_follower_action(_position_dict(command))
+            previous = command
             self.sleep(1.0 / SYNC_COMMAND_HZ)
-        self.follower.send_action(_position_dict(target))
+        check_alive()
+        self._send_follower_action(_position_dict(target))
         self.sleep(0.3)
 
         actual = action_vector(self.follower.get_observation())
@@ -1458,18 +2435,19 @@ class SO101PhysicalGateway:
             "follower_sync_actual_degrees": actual.tolist(),
             "maximum_sync_travel_degrees": maximum_body_delta,
             "maximum_sync_residual_degrees": maximum_residual,
-            "sync_duration_seconds": SYNC_DURATION_SECONDS,
+            "sync_duration_seconds": duration,
+            **({"route": route_report} if route is not None else {}),
             "sync_motion_commanded": maximum_body_delta > 0.25 or gripper_delta > 0.5,
             "physical_follower_torque_enabled": True,
             **registration,
         }
 
-    def synchronize_and_arm(self, *, countdown_seconds: float = 3.0) -> dict[str, Any]:
+    def synchronize_and_arm(self, *, countdown_seconds: float = 3.0, route=None, check_alive=lambda: None) -> dict[str, Any]:
         """Sync, hold, count down, and register relative zero in one bus session."""
 
         if countdown_seconds < 0.0:
             raise PhysicalGatewayError("Countdown duration cannot be negative.")
-        sync = self.synchronize_to_leader()
+        sync = self.synchronize_to_leader(route=route, check_alive=check_alive) if route is not None else self.synchronize_to_leader()
         sync_leader = np.asarray(sync["leader_sync_final_degrees"], dtype=np.float64)
         sync_follower = np.asarray(
             sync["follower_sync_actual_degrees"], dtype=np.float64
@@ -1482,6 +2460,7 @@ class SO101PhysicalGateway:
             wait_seconds = min(1.0, remaining)
             self.sleep(wait_seconds)
             remaining -= wait_seconds
+            check_alive()
             leader = self._motion_read(
                 "countdown leader position", self.leader.get_action
             )
@@ -1536,7 +2515,7 @@ class SO101PhysicalGateway:
                         countdown_checks=countdown_checks,
                     ),
                 )
-            self.follower.send_action(_position_dict(hold_target))
+            self._send_follower_action(_position_dict(hold_target))
 
         registered_leader = self._motion_read(
             "pre-record leader position", self.leader.get_action
@@ -1567,12 +2546,14 @@ class SO101PhysicalGateway:
         self.previous_command = registered_follower.copy()
         self.previous_elapsed_seconds = 0.0
         self.previous_time = self.clock()
+        self._restart_gravity_compensation()
         self.stall_anchor_actual = registered_follower.copy()
         self.stall_started_at[:] = np.nan
         self.stall_command_direction[:] = 0.0
         return {
             **sync,
             "control_mode": "continuous_sync_countdown_relative_teleoperation",
+            **self._gravity_lag_settings(),
             "server_owned_prestart_sequence": True,
             "single_gateway_session": True,
             "countdown_seconds": float(countdown_seconds),
@@ -1587,20 +2568,224 @@ class SO101PhysicalGateway:
             **registration,
         }
 
+    def _timed_raw_positions(self) -> dict[str, Any]:
+        started = self.clock()
+        raw = self._sync_hold_raw_bank("Present_Position")
+        return {"read_started": started, "read_completed": self.clock(),
+                "raw": [raw[joint] for joint in ROBOT_JOINTS]}
+
+    def arm_digital_leader(
+        self,
+        *,
+        route,
+        check_alive=lambda: None,
+        expected_start_raw: list[int] | None = None,
+        body_travel_limit_degrees: float = POST_HOLD_BODY_TOLERANCE_DEG,
+        gripper_travel_limit: float = POST_HOLD_GRIPPER_TOLERANCE,
+    ) -> dict[str, Any]:
+        """Hold the measured follower pose for an in-process digital leader.
+
+        The leader is seeded once from the fresh torque-off follower read and
+        never follows observations afterwards. Startup reuses the verified
+        group hold (raw goal echo, partial-engagement abort), then samples the
+        loaded settle against the measured start. Any fault releases torque
+        before it propagates. Passing proves this session's hold only.
+        """
+        seed = getattr(self.leader, "seed", None)
+        if not getattr(getattr(self.leader, "bus", None), "in_process_command_source", False) or seed is None:
+            raise PhysicalGatewayError("Digital-leader arming requires the in-process digital leader.")
+        if (not self.exclusive_bus or not self.verify_arm_goal_readback
+                or not self.require_initial_follower_torque_off or self.configure_devices
+                or self.compensate_gravity_lag):
+            raise PhysicalGatewayError(
+                "Digital-leader arming requires exclusive ownership, verified goal readback, "
+                "a torque-off start, and unmodified device configuration."
+            )
+        if route is None:
+            raise PhysicalGatewayError("Digital-leader arming requires the workcell route guard.")
+        if (not np.isfinite(body_travel_limit_degrees) or not np.isfinite(gripper_travel_limit)
+                or not 0.0 < body_travel_limit_degrees <= POST_HOLD_BODY_TOLERANCE_DEG
+                or not 0.0 < gripper_travel_limit <= POST_HOLD_GRIPPER_TOLERANCE):
+            raise PhysicalGatewayError("Startup travel limits may only tighten the reviewed hold tolerance.")
+        self._connect_torque_off()
+        settle: list[dict[str, Any]] = []
+        try:
+            check_alive()
+            if any(self._sync_hold_raw_bank("Torque_Enable").values()):
+                raise PhysicalGatewayError("Follower torque was not off before digital-leader arming.")
+            measured = self._motion_read("digital-leader follower start", self.follower.get_observation)
+            route.check_observation(measured)
+            anchor = self.sync_hold_anchor(measured)
+            if np.any(anchor < self.lower_limits) or np.any(anchor > self.upper_limits):
+                raise PhysicalGatewayError("Measured follower pose is outside the calibrated powered range.")
+            measured_raw = self._sync_hold_raw_bank("Present_Position")
+            if measured_raw != self._sync_hold_goal_counts(measured):
+                raise PhysicalGatewayError("Raw follower start changed or is not exactly representable.")
+            expected_raw_goals = self._sync_hold_goal_counts(anchor)
+            retained_raw = self._sync_hold_raw_bank("Goal_Position")
+            reuse = retained_raw == expected_raw_goals
+            seed(anchor)
+            self.sync_route = route
+            self.sync_route_anchor = measured.copy()
+            check_alive()
+            # Last reads on the owned bus before the first write that can energize.
+            if any(self._sync_hold_raw_bank("Torque_Enable").values()):
+                raise PhysicalGatewayError("Follower torque changed before the first goal.")
+            final_raw = self._sync_hold_raw_bank("Present_Position")
+            if final_raw != measured_raw or (
+                expected_start_raw is not None
+                and [final_raw[joint] for joint in ROBOT_JOINTS] != list(expected_start_raw)
+            ):
+                raise PhysicalGatewayError(
+                    "The follower is not at the exact reviewed start. No goal or enable was sent."
+                )
+            if not reuse:
+                # Stale retained goals are replaced; this write may itself energize.
+                self._send_follower_action(_position_dict(anchor))
+            self._activate_verified_sync_hold(
+                anchor, expected_raw_goals=expected_raw_goals, goal_reused=reuse
+            )
+            self.torque_enabled = True
+            limits = np.asarray([body_travel_limit_degrees] * 5 + [gripper_travel_limit])
+            held = measured
+            for _ in range(DIGITAL_STARTUP_SETTLE_SAMPLES):
+                row: dict[str, Any] = {"read_started": self.clock()}
+                settle.append(row)
+                mask = self._sync_hold_raw_bank("Torque_Enable")
+                row["torque"] = [mask[joint] for joint in ROBOT_JOINTS]
+                if row["torque"] != [1] * 6:
+                    raise PhysicalGatewayError("A follower drive dropped out during the loaded settle.")
+                held = action_vector(self.follower.get_observation())
+                row["read_completed"] = self.clock()
+                _finite(held, "follower position during loaded settle")
+                travel = held - measured
+                travel[4] = shortest_delta_degrees(float(held[4]), float(measured[4]))
+                row["position"] = held.tolist()
+                row["travel"] = travel.tolist()
+                if np.any(np.abs(travel) > limits):
+                    joint = ROBOT_JOINTS[int(np.argmax(np.abs(travel) / limits))]
+                    raise PhysicalGatewayError(
+                        f"Follower moved during the loaded startup settle: {joint} travelled "
+                        f"{travel[ROBOT_JOINTS.index(joint)]:+.2f} from the measured start. Torque released."
+                    )
+                route.check_observation(held)
+                check_alive()
+                self.sleep(DIGITAL_STARTUP_SAMPLE_INTERVAL_SECONDS)
+        except BaseException as error:
+            details = {"stage": "digital_leader_startup", "settle": settle,
+                       "arm_goal_readback": self.arm_goal_readback}
+            try:
+                self.close()
+            except Exception as shutdown_error:
+                details["shutdown_error"] = str(shutdown_error)
+            if not isinstance(error, Exception):
+                raise
+            raise PhysicalGatewayError(
+                str(error) + (f" Shutdown also failed: {details['shutdown_error']}"
+                              if "shutdown_error" in details else ""),
+                details=details,
+            ) from error
+        self.leader_start = anchor.copy()
+        self.follower_start = anchor.copy()
+        self.zero_displacement_arm_target = anchor.copy()
+        self.previous_actual = held.copy()
+        self.previous_command = anchor.copy()
+        self.previous_elapsed_seconds = 0.0
+        self.previous_time = self.clock()
+        self._restart_gravity_compensation()
+        self.stall_anchor_actual = held.copy()
+        self.stall_started_at[:] = np.nan
+        self.stall_command_direction[:] = 0.0
+        self.consecutive_stall_samples[:] = 0
+        return {
+            "schema_version": GATEWAY_SCHEMA,
+            "control_mode": "digital_leader_exact_follow",
+            "physical_leader_opened": False,
+            "follower_port": self.identity.follower_port,
+            "follower_calibration_sha256": self.identity.follower_calibration_sha256,
+            "follower_start_raw": [measured_raw[joint] for joint in ROBOT_JOINTS],
+            "follower_start_degrees": measured.tolist(),
+            "retained_goal_raw_before": [retained_raw[joint] for joint in ROBOT_JOINTS],
+            "retained_goal_reused": reuse,
+            "digital_leader_seed_degrees": anchor.tolist(),
+            "digital_leader_seed_raw": [expected_raw_goals[joint] for joint in ROBOT_JOINTS],
+            "body_travel_limit_degrees": float(body_travel_limit_degrees),
+            "gripper_travel_limit": float(gripper_travel_limit),
+            "arm_goal_readback": self.arm_goal_readback,
+            "loaded_settle": settle,
+            "follower_calibrated_minimum": self.lower_limits.tolist(),
+            "follower_calibrated_maximum": self.upper_limits.tolist(),
+            "physical_follower_torque_enabled": True,
+            **self._gravity_lag_settings(),
+        }
+
+    def release_with_trace(self) -> dict[str, Any]:
+        """Release through the normal shutdown, timing encoders around it.
+
+        Records same-clock raw positions before the torque-off call and through
+        the following interval, and the sampled torque bits. It always ends in
+        close(). Absent or failed reads are reported, never taken as all-off.
+        """
+        trace: dict[str, Any] = {"before": None, "after": [], "errors": [],
+                                 "all_off_sampled": False}
+        try:
+            if self.connected:
+                bus = self.follower.bus
+                try:
+                    trace["before"] = self._timed_raw_positions()
+                except Exception as error:
+                    trace["errors"].append(f"pre-release read: {error}")
+                trace["release_call_started"] = self.clock()
+                bus.disable_torque(num_retry=BUS_READ_RETRIES)
+                trace["release_call_completed"] = self.clock()
+                masks = []
+                for _ in range(DIGITAL_RELEASE_OBSERVATION_SAMPLES):
+                    row = self._timed_raw_positions()
+                    mask = self._sync_hold_raw_bank("Torque_Enable")
+                    row["torque"] = [mask[joint] for joint in ROBOT_JOINTS]
+                    masks.append(row["torque"])
+                    trace["after"].append(row)
+                    self.sleep(DIGITAL_RELEASE_SAMPLE_INTERVAL_SECONDS)
+                trace["all_off_sampled"] = bool(masks) and all(m == [0] * 6 for m in masks)
+        except Exception as error:
+            trace["errors"].append(f"release trace: {error}")
+        finally:
+            try:
+                self.close()
+            except Exception as error:
+                trace["errors"].append(f"close: {error}")
+        if trace["before"] and trace["after"]:
+            start = np.asarray(trace["before"]["raw"])
+            rows = np.asarray([row["raw"] for row in trace["after"]])
+            trace["peak_release_travel_counts"] = np.max(np.abs(rows - start), axis=0).tolist()
+            trace["final_release_travel_counts"] = (rows[-1] - start).tolist()
+        return trace
+
     def close(self) -> None:
+        self.sync_route = None
+        self.sync_route_anchor = None
         errors: list[Exception] = []
         for device in (self.follower, self.leader):
             bus = getattr(device, "bus", None)
             if bus is None:
                 continue
             try:
-                if bus.is_connected:
+                if bus.is_connected and (not self.exclusive_bus or self.bus_pair_owned):
                     bus.disable_torque(num_retry=BUS_READ_RETRIES)
             except Exception as error:  # retain all shutdown attempts
                 errors.append(error)
+                # A per-motor failure in LeRobot's bulk helper stops its loop.
+                # Still attempt release on every known motor before closing serial.
+                motors = getattr(bus, "motors", {})
+                if isinstance(motors, dict):
+                    for joint in motors:
+                        try:
+                            bus.disable_torque(motors=joint, num_retry=BUS_READ_RETRIES)
+                        except Exception as motor_error:
+                            errors.append(motor_error)
             try:
                 if bus.is_connected:
-                    bus.disconnect(True)
+                    bus.disconnect(False)
             except TypeError:
                 try:
                     if bus.is_connected:
@@ -1609,7 +2794,9 @@ class SO101PhysicalGateway:
                     errors.append(error)
             except Exception as error:
                 errors.append(error)
+        self.bus_pair_owned = False
         self.torque_enabled = False
+        self.goal_write_may_have_armed = False
         self.connected = False
         self.zero_displacement_arm_target = None
         self.live_anchored_setup_only = False
@@ -1636,6 +2823,679 @@ def inspect_physical_gateway(
         return report
     finally:
         gateway.close()
+
+
+def inspect_isolated_servo_read_only(
+    port: str,
+    expected_serial_number: str,
+    *,
+    candidate_ids: tuple[int, ...] = (1, 3),
+    include_configuration: bool = False,
+) -> dict[str, Any]:
+    """Identify an operator-isolated replacement without any register writes.
+
+    Requires current operator authority for serial inspection. Uses the existing
+    LeRobot dependency's public Feetech SDK only for PING/READ framing. Unlike
+    whole-arm preflight, this does not connect either robot, configure devices,
+    or change torque, including during cleanup. A transport allowlist rejects
+    writes, broadcasts, and reads outside the identity/health register ranges.
+    Model 777 identifies the STS3215 family, not its physical voltage variant.
+    """
+    import scservo_sdk as scs
+    from serial.tools import list_ports
+
+    if type(include_configuration) is not bool:
+        raise PhysicalGatewayError("Configuration inspection flag must be boolean.")
+
+    if (
+        not candidate_ids
+        or len(candidate_ids) > 254
+        or len(set(candidate_ids)) != len(candidate_ids)
+        or any(type(item) is not int or not 0 <= item <= 253 for item in candidate_ids)
+    ):
+        raise PhysicalGatewayError("Require distinct unicast servo IDs from 0 to 253.")
+    matches = [
+        item for item in list_ports.comports()
+        if item.device == port
+        and item.serial_number == expected_serial_number
+        and item.vid == 0x1A86 and item.pid == 0x55D3
+    ]
+    if not expected_serial_number or len(matches) != 1:
+        raise PhysicalGatewayError("Servo adapter USB identity does not match.")
+
+    handler = scs.PortHandler(port)
+    protocol = scs.PacketHandler(0)
+    sent: list[list[int]] = []
+    write_port = handler.writePort
+    allowed_reads = {(3, 2), (0, 16), (40, 1), (56, 15)}
+    if include_configuration:
+        allowed_reads.update({(0, 40), (40, 10)})
+
+    def guarded_transmit(packet: Any) -> int:
+        frame = list(packet)
+        valid_frame = (
+            len(frame) >= 6
+            and frame[:2] == [255, 255]
+            and frame[2] in candidate_ids
+            and len(frame) == frame[3] + 4
+            and (sum(frame[2:]) & 255) == 255
+        )
+        allowed_ping = len(frame) == 6 and frame[4] == 1 and frame[3] == 2
+        allowed_read = (
+            len(frame) == 8 and frame[4] == 2 and frame[3] == 4
+            and tuple(frame[5:7]) in allowed_reads
+        )
+        if not valid_frame or not (allowed_ping or allowed_read):
+            raise PhysicalGatewayError("Read-only servo gateway rejected a packet.")
+        sent.append(frame)
+        return write_port(packet)
+
+    handler.writePort = guarded_transmit
+    report: dict[str, Any] = {
+        "schema_version": "sim2claw.isolated_servo_read_only.v1",
+        "proof_class": "physical_read_only_servo_identity_and_health",
+        "port": port,
+        "adapter_serial_number": expected_serial_number,
+        "baudrate": 1_000_000,
+        "candidate_ids": list(candidate_ids),
+        "probes": [],
+        "register_writes_sent": 0,
+        "motion_commands_sent": 0,
+    }
+    try:
+        if not handler.setBaudRate(1_000_000):
+            raise PhysicalGatewayError("Could not open servo adapter at 1 Mbps.")
+        for servo_id in candidate_ids:
+            model, result, error = protocol.ping(handler, servo_id)
+            probe: dict[str, Any] = {
+                "id": servo_id, "model_number": model,
+                "communication_result": result, "device_error": error,
+                "communication_message": protocol.getTxRxResult(result),
+                "device_error_message": protocol.getRxPacketError(error),
+            }
+            report["probes"].append(probe)
+            if result != scs.COMM_SUCCESS or model != 777:
+                continue
+            registers = {}
+            read_ranges = (
+                ("identity_and_limits", 0, 16),
+                ("torque_enable", 40, 1),
+                ("present_telemetry", 56, 15),
+            )
+            if include_configuration:
+                read_ranges += (("persistent_configuration", 0, 40), ("runtime_configuration", 40, 10))
+            for name, address, length in read_ranges:
+                data, result, error = protocol.readTxRx(handler, servo_id, address, length)
+                registers[name] = {
+                    "address": address, "data": list(data),
+                    "communication_result": result, "device_error": error,
+                    "complete": result == scs.COMM_SUCCESS and len(data) == length,
+                }
+            probe["registers"] = registers
+    finally:
+        if handler.is_open:
+            handler.closePort()
+    report["transmitted_packets"] = sent
+    report["port_closed"] = not handler.is_open
+    return report
+
+
+def probe_isolated_servo_hold(
+    port: str,
+    expected_serial_number: str,
+    *,
+    raw_limits: tuple[int, int],
+    expected_homing_offset: int,
+    camera_guard: Callable[[], None],
+    output_limit: int = 50,
+    servo_id: int = 3,
+    goal_offset_raw: int = 0,
+    unloaded_sweep: bool = False,
+    observation_seconds: int = 1,
+    sleep: SleepFunction = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Probe exactly one connected servo; other arm IDs must be absent."""
+    return _probe_bounded_servo_position(
+        port, expected_serial_number, raw_limits=raw_limits,
+        expected_homing_offset=expected_homing_offset, camera_guard=camera_guard,
+        output_limit=output_limit, servo_id=servo_id, goal_offset_raw=goal_offset_raw,
+        unloaded_sweep=unloaded_sweep, observation_seconds=observation_seconds,
+        sleep=sleep, clock=clock,
+    )
+
+
+def probe_reduced_arm_elbow(
+    port: str,
+    expected_serial_number: str,
+    *,
+    raw_limits: tuple[int, int],
+    expected_homing_offset: int,
+    peer_calibrations: dict[int, tuple[tuple[int, int], int]],
+    camera_guard: Callable[[], None],
+    goal_offset_raw: int = 0,
+    observation_seconds: int = 1,
+    sleep: SleepFunction = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """Probe elbow 3 with passive peers 1/2 and distal assembly 4–6 removed.
+
+    Only elbow 3 may receive writes. Peers must remain torque off, stationary,
+    and healthy. The caller confirms reduced mechanical load and clearance
+    using the recorded camera view. This does not assert a fully unloaded motor.
+    """
+    if not isinstance(peer_calibrations, dict) or set(peer_calibrations) != {1, 2}:
+        raise PhysicalGatewayError("Reduced arm requires explicit calibration for peers 1 and 2.")
+    for peer, calibration in peer_calibrations.items():
+        if (type(peer) is not int or not isinstance(calibration, tuple) or len(calibration) != 2
+            or not isinstance(calibration[0], tuple) or len(calibration[0]) != 2
+            or any(type(v) is not int for v in (*calibration[0], calibration[1]))
+            or not 0 <= calibration[0][0] < calibration[0][1] <= 4095
+            or not -2047 <= calibration[1] <= 2047):
+            raise PhysicalGatewayError("Invalid reduced-arm peer calibration.")
+    return _probe_bounded_servo_position(
+        port, expected_serial_number, raw_limits=raw_limits,
+        expected_homing_offset=expected_homing_offset, camera_guard=camera_guard,
+        output_limit=50, servo_id=3, goal_offset_raw=goal_offset_raw,
+        passive_peer_calibrations=dict(peer_calibrations),
+        observation_seconds=observation_seconds, sleep=sleep, clock=clock,
+    )
+
+
+def _probe_bounded_servo_position(
+    port: str,
+    expected_serial_number: str,
+    *,
+    raw_limits: tuple[int, int],
+    expected_homing_offset: int,
+    camera_guard: Callable[[], None],
+    output_limit: int = 50,
+    servo_id: int = 3,
+    goal_offset_raw: int = 0,
+    unloaded_sweep: bool = False,
+    passive_peer_calibrations: dict[int, tuple[tuple[int, int], int]] | None = None,
+    observation_seconds: int = 1,
+    sleep: SleepFunction = time.sleep,
+    clock: Callable[[], float] = time.monotonic,
+) -> dict[str, Any]:
+    """One bounded position goal with explicit topology and transport scope.
+
+    This diagnostic owns its port and every write. Only the selected ID and
+    explicitly declared passive peers may respond among the six known arm IDs.
+    It never emulates missing joints, rewrites calibration, or retries an activation. The caller records
+    video and supplies a live camera guard. A torque output cap is not a
+    calibrated electrical current limiter. Returns failures and raw evidence.
+    A nonzero offset normally permits only a six-count diagnostic at output limit 50.
+    Explicit unloaded_sweep or the reduced-arm wrapper permits up to 114 counts
+    (about 10 degrees), with the same output cap and bounded feedback envelope;
+    zero preserves the existing stationary-hold behavior. Completion means
+    healthy observation, not that the motor reached the requested position.
+    """
+    import scservo_sdk as scs
+    from serial.tools import list_ports
+    from lerobot.motors.feetech.feetech import patch_setPacketTimeout
+
+    peers = passive_peer_calibrations or {}
+    bounded_sweep = unloaded_sweep or bool(peers)
+    if (
+        type(servo_id) is not int or servo_id not in range(1, 7)
+        or type(output_limit) is not int or output_limit not in (50, 1000)
+        or type(observation_seconds) is not int
+        or observation_seconds not in ((1, 3) if bounded_sweep else (1,))
+        or type(unloaded_sweep) is not bool
+        or type(goal_offset_raw) is not int
+        or (abs(goal_offset_raw) > 114 if bounded_sweep else goal_offset_raw not in (-6, 0, 6))
+        or (bounded_sweep and output_limit != 50)
+        or (goal_offset_raw != 0 and output_limit != 50)
+        or len(raw_limits) != 2 or any(type(v) is not int for v in raw_limits)
+        or not 0 <= raw_limits[0] < raw_limits[1] <= 4095
+        or type(expected_homing_offset) is not int or not -2047 <= expected_homing_offset <= 2047
+        or not callable(camera_guard)
+    ):
+        raise PhysicalGatewayError("Invalid isolated hold identity, limits, or camera guard.")
+    matches = [p for p in list_ports.comports() if p.device == port
+               and p.serial_number == expected_serial_number and p.vid == 0x1A86 and p.pid == 0x55D3]
+    if not expected_serial_number or len(matches) != 1:
+        raise PhysicalGatewayError("Isolated hold USB identity does not match.")
+    handler = scs.PortHandler(port)
+    handler.setPacketTimeout = patch_setPacketTimeout.__get__(handler, type(handler))
+    protocol = scs.PacketHandler(0)
+    original_write, original_read = handler.writePort, handler.readPort
+    pending_write: tuple[int, tuple[int, ...]] | None = None
+    stage = "admission"
+    report: dict[str, Any] = {"schema_version": "sim2claw.isolated_stationary_hold.v1",
+        "proof_class": "physical_single_servo_stationary_hold_diagnostic", "servo_id": servo_id,
+        "output_limit_requested": output_limit, "status": "aborted", "samples": [],
+        "serial_trace": [], "goal_writes": 0, "setting_writes": [], "shutdown_attempts": []}
+    if goal_offset_raw:
+        report.update(schema_version="sim2claw.isolated_position_probe.v1",
+                      proof_class=("physical_single_servo_unloaded_position_diagnostic" if unloaded_sweep
+                                   else "physical_single_servo_six_count_position_diagnostic"))
+    if peers:
+        report.update(schema_version="sim2claw.reduced_arm_elbow_probe.v1",
+                      proof_class="physical_reduced_load_elbow_diagnostic",
+                      expected_connected_ids=[1, 2, 3], passive_peer_samples=[],
+                      passive_peers_before={}, passive_peers_after={})
+    report["requested_offset_raw"] = goal_offset_raw
+    report["unloaded_sweep"] = unloaded_sweep
+    report["observation_seconds"] = observation_seconds
+    allowed_reads = {(3, 2), (0, 40), (40, 10), (40, 1), (48, 2), (56, 15)}
+    touched = False
+    original_limit = None
+    target = None
+    anchor = None
+    peer_anchors: dict[int, int] = {}
+    peer_baselines: dict[int, float] = {}
+
+    def transmit(packet: Any) -> int:
+        nonlocal pending_write
+        frame = list(packet)
+        valid = (len(frame) >= 6 and frame[:2] == [255, 255]
+                 and len(frame) == frame[3] + 4 and (sum(frame[2:]) & 255) == 255)
+        ping = len(frame) == 6 and frame[2] in range(1, 7) and frame[4] == 1
+        read = (len(frame) == 8 and frame[2] in range(1, 7) and frame[4] == 2
+                and tuple(frame[5:7]) in allowed_reads
+                and (frame[2] == servo_id or frame[2] in peers or tuple(frame[5:7]) == (3, 2)))
+        write = (len(frame) in (8, 9) and frame[2] == servo_id and frame[4] == 3
+                 and pending_write is not None and (frame[5], tuple(frame[6:-1])) == pending_write)
+        if not valid or not (ping or read or write):
+            raise PhysicalGatewayError("Isolated hold rejected an unapproved packet.")
+        if write:
+            pending_write = None
+        report["serial_trace"].append({"t": clock(), "stage": stage, "tx": frame})
+        return original_write(packet)
+
+    def receive(count: int) -> Any:
+        data = original_read(count)
+        if data:
+            report["serial_trace"].append({"t": clock(), "stage": stage, "rx": list(data)})
+        return data
+
+    handler.writePort, handler.readPort = transmit, receive
+
+    def read_bytes(address: int, length: int, selected_id: int = servo_id) -> list[int]:
+        started = clock()
+        data, result, error = protocol.readTxRx(handler, selected_id, address, length)
+        details = {"servo_id": selected_id, "address": address, "data": list(data), "communication_result": result,
+                   "packet_error": error, "started_monotonic": started, "completed_monotonic": clock()}
+        if result != scs.COMM_SUCCESS or error or len(data) != length:
+            raise PhysicalGatewayError("Isolated hold read failed.", details=details)
+        return list(data)
+
+    def word(data: list[int], offset: int = 0) -> int:
+        return data[offset] | data[offset + 1] << 8
+
+    def signed(value: int, bit: int) -> int:
+        return -(value & ~(1 << bit)) if value & (1 << bit) else value
+
+    def write_value(address: int, value: int) -> None:
+        nonlocal pending_write, touched
+        if address == 40 and value == 0:
+            values = (0,)
+        elif address == 42 and value == target and report["goal_writes"] == 0:
+            values = (value & 255, value >> 8)
+            report["goal_writes"] += 1  # Consume before an uncertain transmission.
+        elif address == 48 and value in (output_limit, original_limit):
+            values = (value & 255, value >> 8)
+            report["setting_writes"].append(value)
+        else:
+            raise PhysicalGatewayError("Isolated hold write is outside its scope.")
+        touched = True
+        pending_write = (address, values)
+        try:
+            if len(values) == 1:
+                result, error = protocol.write1ByteTxRx(handler, servo_id, address, value)
+            else:
+                result, error = protocol.write2ByteTxRx(handler, servo_id, address, value)
+        finally:
+            pending_write = None
+        if result != scs.COMM_SUCCESS or error:
+            raise PhysicalGatewayError("Isolated hold write acknowledgement failed.", details={
+                "address": address, "value": value, "communication_result": result, "packet_error": error})
+
+    def feedback(label: str, baseline_voltage: float | None = None) -> dict[str, Any]:
+        started = clock()
+        try:
+            data = read_bytes(56, 15)
+        except PhysicalGatewayError as exc:
+            report["samples"].append({"stage": label, "error": str(exc), "details": exc.details})
+            raise
+        row = {"stage": label, "started_monotonic": started, "completed_monotonic": clock(),
+               "data": data, "position_raw": signed(word(data), 15), "voltage_volts": data[6] / 10,
+               "current_raw": signed(word(data, 13), 15), "status": data[9], "moving": data[10]}
+        report["samples"].append(row)
+        if (row["status"] or abs(row["current_raw"]) > 50 or not 10.5 <= row["voltage_volts"] <= 12.6
+            or (anchor is not None and (
+                not min(anchor, anchor + goal_offset_raw) - 5 <= row["position_raw"] <= max(anchor, anchor + goal_offset_raw) + 5
+                if bounded_sweep else abs(row["position_raw"] - anchor) > 11))
+            or not raw_limits[0] <= row["position_raw"] <= raw_limits[1]
+            or (baseline_voltage is not None and row["voltage_volts"] <= baseline_voltage - 0.5)):
+            raise PhysicalGatewayError("Isolated hold feedback guard tripped.", details=row)
+        return row
+
+    def check_peer(peer: int, label: str, *, verify_persistent: bool = False) -> dict[str, Any]:
+        data = read_bytes(56, 15, peer)
+        control = read_bytes(40, 10, peer)
+        row = {"servo_id": peer, "stage": label, "t": clock(), "data": data, "control": control,
+               "position_raw": signed(word(data), 15), "voltage_volts": data[6] / 10,
+               "current_raw": signed(word(data, 13), 15), "status": data[9], "moving": data[10]}
+        report["passive_peer_samples"].append(row)
+        limits, offset = peers[peer]
+        if (control[0] != 0 or word(control, 8) != 1000 or row["status"] or row["moving"]
+            or abs(row["current_raw"]) > 50 or not 10.5 <= row["voltage_volts"] <= 12.6
+            or not limits[0] <= row["position_raw"] <= limits[1]
+            or (peer in peer_anchors and abs(row["position_raw"] - peer_anchors[peer]) > 3)
+            or (peer in peer_baselines and row["voltage_volts"] <= peer_baselines[peer] - 0.5)):
+            raise PhysicalGatewayError("Passive peer guard tripped.", details=row)
+        if verify_persistent:
+            configuration = read_bytes(0, 40, peer)
+            if (configuration[:2] != [3, 9] or word(configuration, 3) != 777
+                or configuration[5] != peer or configuration[33] != 0
+                or (word(configuration, 9), word(configuration, 11)) != limits
+                or signed(word(configuration, 31), 11) != offset or word(configuration, 16) != 1000):
+                raise PhysicalGatewayError("Passive peer identity/calibration/mode mismatch.")
+            row["persistent"] = configuration
+        return row
+
+    try:
+        camera_guard()
+        if not handler.setBaudRate(1_000_000):
+            raise PhysicalGatewayError("Could not open isolated hold adapter.")
+        report["pings"] = {}
+        for candidate in range(1, 7):
+            reply = protocol.ping(handler, candidate)
+            report["pings"][candidate] = list(reply)
+            expected_present = candidate == servo_id or candidate in peers
+            if ((expected_present and reply != (777, scs.COMM_SUCCESS, 0))
+                or (not expected_present and reply[1] != scs.COMM_RX_TIMEOUT)):
+                raise PhysicalGatewayError("Probe requires exactly the declared connected arm IDs.")
+        for peer in peers:
+            peer_row = check_peer(peer, "admission", verify_persistent=True)
+            report["passive_peers_before"][peer] = peer_row
+            peer_anchors[peer] = peer_row["position_raw"]
+            peer_baselines[peer] = peer_row["voltage_volts"]
+        persistent = read_bytes(0, 40)
+        report["persistent_before"] = persistent
+        if (persistent[:2] != [3, 9] or word(persistent, 3) != 777 or persistent[5] != servo_id
+            or (word(persistent, 9), word(persistent, 11)) != raw_limits
+            or signed(word(persistent, 31), 11) != expected_homing_offset or persistent[33] != 0):
+            raise PhysicalGatewayError("Isolated hold identity/calibration/mode mismatch.")
+        control = read_bytes(40, 10)
+        report["control_before"] = control
+        original_limit = word(control, 8)
+        if control[0] != 0 or original_limit != 1000 or word(persistent, 16) != 1000:
+            raise PhysicalGatewayError("Isolated hold requires torque off and original limits 1000.")
+        first = feedback("stationary_check")
+        sleep(0.05)
+        second = feedback("stationary_check")
+        if first["moving"] or second["moving"] or abs(second["position_raw"] - first["position_raw"]) > 1:
+            raise PhysicalGatewayError("Isolated servo is not stationary.")
+        anchor = second["position_raw"]
+        target = anchor + goal_offset_raw
+        if not raw_limits[0] <= target <= raw_limits[1]:
+            raise PhysicalGatewayError("Isolated probe offset would exceed calibration.")
+        report["anchor_raw"] = anchor
+        report["target_raw"] = target
+        stage = "setting"
+        if output_limit != original_limit:
+            write_value(48, output_limit)
+        configured = read_bytes(40, 10)
+        expected = control[:8] + [output_limit & 255, output_limit >> 8]
+        if configured != expected or read_bytes(0, 40) != persistent:
+            raise PhysicalGatewayError("Isolated hold setting verification failed.")
+        report["control_configured"] = configured
+        stage = "baseline"
+        for sample_index in range(100):
+            camera_guard()
+            row = feedback("baseline")
+            if row["moving"] or abs(row["position_raw"] - anchor) > 1:
+                raise PhysicalGatewayError("Isolated hold baseline drifted.")
+            if sample_index % 10 == 0:
+                for peer in peers:
+                    check_peer(peer, "baseline")
+            sleep(max(0.0, row["started_monotonic"] + 0.002 - clock()))
+        baseline_voltage = min(r["voltage_volts"] for r in report["samples"] if r["stage"] == "baseline")
+        camera_guard()
+        control = read_bytes(40, 10)
+        fresh = feedback("pre_goal")
+        if control[0] != 0 or word(control, 8) != output_limit or fresh["position_raw"] != anchor or fresh["moving"]:
+            raise PhysicalGatewayError("Isolated hold state changed before goal.")
+        for peer in peers:
+            check_peer(peer, "pre_goal")
+        stage = "goal"
+        report["goal_started_monotonic"] = clock()
+        write_value(42, target)
+        report["goal_ack_monotonic"] = clock()
+        stage = "hold"
+        report["hold_control_checks"] = []
+        hold_samples = 0
+        while clock() - report["goal_ack_monotonic"] < observation_seconds:
+            row = feedback("hold", baseline_voltage)
+            hold_samples += 1
+            if hold_samples % 10 == 0:
+                camera_guard()
+                control = read_bytes(40, 10)
+                report["hold_control_checks"].append({"t": clock(), "data": control})
+                if control[0] != 1 or word(control, 2) != target or word(control, 8) != output_limit:
+                    raise PhysicalGatewayError("Isolated hold torque/goal/limit readback changed.")
+                for peer in peers:
+                    check_peer(peer, "hold")
+            sleep(max(0.0, row["started_monotonic"] + 0.002 - clock()))
+        if hold_samples < 100:
+            raise PhysicalGatewayError("Insufficient hold feedback.")
+        control = read_bytes(40, 10)
+        if control[0] != 1 or word(control, 2) != target or word(control, 8) != output_limit:
+            raise PhysicalGatewayError("Final isolated hold state mismatch.")
+        report["observed_final_delta_raw"] = row["position_raw"] - anchor
+        report["status"] = ("three_second_position_probe_completed" if observation_seconds == 3
+                            else "one_second_position_probe_completed" if goal_offset_raw else "one_second_hold_completed")
+    except Exception as exc:
+        report.update(error=str(exc), error_details=getattr(exc, "details", None), error_monotonic=clock())
+    finally:
+        stage = "shutdown"
+        report["shutdown_started_monotonic"] = clock()
+        if handler.is_open and touched:
+            for delay in (0.0, 0.05, 0.2):
+                sleep(delay)
+                attempt: dict[str, Any] = {"t": clock()}
+                report["shutdown_attempts"].append(attempt)
+                try:
+                    write_value(40, 0)
+                    if read_bytes(40, 1) != [0]:
+                        raise PhysicalGatewayError("Isolated shutdown did not verify torque off.")
+                    attempt["torque_off_verified"] = True
+                    break
+                except Exception as exc:
+                    attempt["error"] = str(exc)
+            stage = "restoration"
+            sleep(0.5)
+            try:
+                if read_bytes(40, 1) != [0]:
+                    raise PhysicalGatewayError("Restoration requires verified torque off.")
+                health = feedback("after_stop")
+                if health["moving"]:
+                    raise PhysicalGatewayError("Restoration requires stationary servo.")
+                before_restore = word(read_bytes(48, 2))
+                if before_restore != original_limit:
+                    write_value(48, original_limit)
+                if word(read_bytes(48, 2)) != original_limit or read_bytes(40, 1) != [0]:
+                    raise PhysicalGatewayError("Isolated hold restoration failed.")
+                if read_bytes(0, 40) != persistent:
+                    raise PhysicalGatewayError("Persistent settings changed during isolated hold.")
+                report["restoration"] = {"previous": before_restore, "restored": original_limit,
+                                         "write_sent": before_restore != original_limit, "torque_off": True}
+            except Exception as exc:
+                report["restoration_error"] = str(exc)
+            for peer in peers:
+                try:
+                    peer_row = check_peer(peer, "after_stop", verify_persistent=True)
+                    if peer_row["persistent"] != report["passive_peers_before"][peer]["persistent"]:
+                        raise PhysicalGatewayError("Passive peer persistent settings changed.")
+                    report["passive_peers_after"][peer] = peer_row
+                except Exception as exc:
+                    report.setdefault("passive_peer_restoration_errors", {})[peer] = {
+                        "error": str(exc), "details": getattr(exc, "details", None)}
+        if handler.is_open:
+            handler.closePort()
+        report["port_closed"] = not handler.is_open
+    return report
+
+
+def assign_isolated_servo_id(
+    port: str,
+    expected_serial_number: str,
+    *,
+    source_id: int = 1,
+    target_id: int = 3,
+) -> dict[str, Any]:
+    """Assign an explicitly authorized ID with torque already off, without motion.
+
+    The only permitted writes are the requested ID byte and, when needed,
+    temporarily unlocking and restoring the EEPROM lock. No baud, calibration,
+    torque, or position setting is written. Never retry the ID write after an
+    uncertain acknowledgement; determine the outcome through reads instead.
+    """
+    import scservo_sdk as scs
+
+    if (
+        type(source_id) is not int or type(target_id) is not int
+        or source_id == target_id
+        or not 0 <= source_id <= 253 or not 0 <= target_id <= 253
+    ):
+        raise PhysicalGatewayError("Require distinct source and target unicast IDs.")
+    candidates = tuple(sorted({*range(1, 7), source_id, target_id}))
+    before = inspect_isolated_servo_read_only(
+        port, expected_serial_number, candidate_ids=candidates,
+    )
+    responding = [p for p in before["probes"] if p["communication_result"] == 0]
+    if len(responding) != 1 or responding[0]["id"] != source_id:
+        raise PhysicalGatewayError("Expected only the isolated source motor to respond.")
+    source = responding[0]
+    registers = source.get("registers", {})
+    if (
+        source["model_number"] != 777 or source["device_error"] != 0
+        or len(registers) != 3
+        or any(not r["complete"] or r["device_error"] for r in registers.values())
+        or registers["torque_enable"]["data"] != [0]
+        or not 60 <= registers["present_telemetry"]["data"][6] <= 126
+        or registers["present_telemetry"]["data"][9:11] != [0, 0]
+    ):
+        raise PhysicalGatewayError("Require a fault-free stationary STS3215 with torque off.")
+
+    handler = scs.PortHandler(port)
+    protocol = scs.PacketHandler(0)
+    write_port = handler.writePort
+    sent: list[list[int]] = []
+    pending_write: tuple[int, int, int] | None = None
+    allowed_reads = {(3, 2), (5, 1), (40, 1), (55, 1), (62, 2), (65, 2)}
+
+    def guarded_transmit(packet: Any) -> int:
+        nonlocal pending_write
+        frame = list(packet)
+        valid = (
+            len(frame) >= 6 and frame[:2] == [255, 255]
+            and frame[2] in (source_id, target_id)
+            and len(frame) == frame[3] + 4 and sum(frame[2:]) & 255 == 255
+        )
+        ping = len(frame) == 6 and frame[3:5] == [2, 1]
+        read = len(frame) == 8 and frame[3:5] == [4, 2] and tuple(frame[5:7]) in allowed_reads
+        write = (
+            len(frame) == 8 and frame[3:5] == [4, 3]
+            and pending_write is not None
+            and (frame[2], frame[5], frame[6]) == pending_write
+        )
+        if not valid or not (ping or read or write):
+            raise PhysicalGatewayError("Servo ID gateway rejected an unapproved packet.")
+        if write:
+            pending_write = None  # Consume before sending: no implicit write retries.
+        sent.append(frame)
+        return write_port(packet)
+
+    def read_bytes(servo_id: int, address: int, length: int) -> list[int]:
+        data, result, error = protocol.readTxRx(handler, servo_id, address, length)
+        if result != scs.COMM_SUCCESS or error or len(data) != length:
+            raise PhysicalGatewayError(f"Could not verify register {address} at ID {servo_id}.")
+        return list(data)
+
+    def write_byte(servo_id: int, address: int, value: int) -> tuple[int, int]:
+        nonlocal pending_write
+        if not (
+            (servo_id == source_id and address == 5 and value == target_id)
+            or (address == 55 and value in (0, 1))
+        ):
+            raise PhysicalGatewayError("Only the requested ID and EEPROM lock may be written.")
+        pending_write = (servo_id, address, value)
+        try:
+            return protocol.write1ByteTxRx(handler, servo_id, address, value)
+        finally:
+            pending_write = None
+
+    handler.writePort = guarded_transmit
+    report: dict[str, Any] = {
+        "schema_version": "sim2claw.isolated_servo_id_assignment.v1",
+        "proof_class": "physical_servo_configuration_no_motion",
+        "source_id": source_id, "target_id": target_id, "before": before,
+        "status": "failed", "motion_commands_sent": 0, "torque_writes_sent": 0,
+    }
+    original_lock = None
+    lock_restore_needed = False
+    current_id = source_id
+    try:
+        if not handler.setBaudRate(1_000_000):
+            raise PhysicalGatewayError("Could not open the verified servo adapter.")
+        if protocol.ping(handler, source_id) != (777, scs.COMM_SUCCESS, 0):
+            raise PhysicalGatewayError("Source identity changed before ID assignment.")
+        if protocol.ping(handler, target_id)[1] != scs.COMM_RX_TIMEOUT:
+            raise PhysicalGatewayError("Target ID is occupied or could not be checked.")
+        if read_bytes(source_id, 40, 1) != [0] or read_bytes(source_id, 65, 2) != [0, 0]:
+            raise PhysicalGatewayError("Motor must remain stationary, fault-free, and torque off.")
+        if not 60 <= read_bytes(source_id, 62, 2)[0] <= 126:
+            raise PhysicalGatewayError("Supply voltage is outside the replacement specification.")
+        original_lock = read_bytes(source_id, 55, 1)[0]
+        if original_lock not in (0, 1):
+            raise PhysicalGatewayError("Unexpected EEPROM lock value.")
+        report["original_eeprom_lock"] = original_lock
+        if original_lock == 1:
+            lock_restore_needed = True
+            write_byte(source_id, 55, 0)
+            if read_bytes(source_id, 55, 1) != [0]:
+                raise PhysicalGatewayError("EEPROM unlock did not verify.")
+        report["id_write_acknowledgement"] = list(write_byte(source_id, 5, target_id))
+        time.sleep(0.02)
+        if protocol.ping(handler, target_id) != (777, scs.COMM_SUCCESS, 0):
+            raise PhysicalGatewayError("New ID did not verify; the ID write was not retried.")
+        current_id = target_id
+        if read_bytes(target_id, 5, 1) != [target_id]:
+            raise PhysicalGatewayError("ID register readback did not match.")
+        if protocol.ping(handler, source_id)[1] != scs.COMM_RX_TIMEOUT:
+            raise PhysicalGatewayError("Old ID still responds or absence could not be verified.")
+        if lock_restore_needed:
+            write_byte(target_id, 55, original_lock)
+            if read_bytes(target_id, 55, 1) != [original_lock]:
+                raise PhysicalGatewayError("EEPROM lock restoration did not verify.")
+            lock_restore_needed = False
+        if read_bytes(target_id, 40, 1) != [0] or read_bytes(target_id, 65, 2) != [0, 0]:
+            raise PhysicalGatewayError("Post-change torque/status verification failed.")
+        report["status"] = "assigned_and_verified"
+        report["verified_id"] = target_id
+        report["torque_enable"] = 0
+    except Exception as error:
+        report["error"] = str(error)
+    finally:
+        if handler.is_open and lock_restore_needed:
+            # Recover only the lock state, never retry an uncertain ID write.
+            try:
+                if protocol.ping(handler, target_id) == (777, scs.COMM_SUCCESS, 0):
+                    current_id = target_id
+                write_byte(current_id, 55, original_lock)
+                report["cleanup_lock_restored"] = read_bytes(current_id, 55, 1) == [original_lock]
+            except Exception as error:
+                report["cleanup_error"] = str(error)
+        if handler.is_open:
+            handler.closePort()
+    report["transmitted_packets"] = sent
+    report["port_closed"] = not handler.is_open
+    return report
 
 
 def synchronize_physical_gateway(
