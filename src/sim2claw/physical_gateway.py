@@ -76,6 +76,49 @@ DIGITAL_STARTUP_SETTLE_SAMPLES = 40
 DIGITAL_STARTUP_SAMPLE_INTERVAL_SECONDS = 0.01
 DIGITAL_RELEASE_OBSERVATION_SAMPLES = 40
 DIGITAL_RELEASE_SAMPLE_INTERVAL_SECONDS = 0.025
+# Only axes that carry no arm weight may be driven while their peers stay off.
+SINGLE_AXIS_JOINTS = ("wrist_roll",)
+SINGLE_AXIS_MAX_STEP_COUNTS = 2
+SINGLE_AXIS_RELEASE_SAMPLES = 20
+# The only output limit with assembled wrist-roll evidence.
+SINGLE_AXIS_CAP = 50
+SINGLE_AXIS_TRACKING_LIMIT_COUNTS = 12
+SINGLE_AXIS_RESERVE_SECONDS = 1.0
+SINGLE_AXIS_RELEASE_SECONDS = 0.5
+SINGLE_AXIS_RECOVER_SECONDS = 0.1
+
+
+def _announce_release_panic(message: str) -> None:
+    import sys
+
+    print("\a" + message, file=sys.stderr, flush=True)
+
+
+def single_axis_frame_allowed(frame: Any, servo_id: int, goals: set[int], caps: set[int]) -> bool:
+    """Transport allowlist for the single-axis follow.
+
+    Reads and pings pass. Any motor may be told torque-off or unlocked. Only
+    the one servo may receive an enable, a frozen goal count or a reviewed
+    output limit. Broadcast and group writes, staged writes and every other
+    register are refused.
+    """
+    frame = list(frame)
+    if len(frame) < 6 or frame[:2] != [255, 255] or len(frame) != frame[3] + 4:
+        return False
+    target, instruction, params = frame[2], frame[4], frame[5:-1]
+    if instruction in (1, 2, 0x82):
+        return True
+    if instruction != 3 or target == 0xFE or len(params) < 2:
+        return False
+    address, data = params[0], params[1:]
+    value = int.from_bytes(bytes(data), "little")
+    if address in (40, 55) and len(data) == 1 and value == 0:
+        return True
+    if target != servo_id:
+        return False
+    return ((address == 40 and len(data) == 1 and value == 1)
+            or (address == 42 and len(data) == 2 and value in goals)
+            or (address == 48 and len(data) == 2 and value in caps))
 LIVE_ANCHOR_SETTLE_SAMPLES = 4
 LIVE_ANCHOR_SETTLE_INTERVAL_SECONDS = 0.1
 LIVE_ANCHOR_MAX_BODY_EXCURSION_DEG = 15.0
@@ -2567,6 +2610,309 @@ class SO101PhysicalGateway:
             "physical_follower_torque_enabled": True,
             **registration,
         }
+
+    def follow_single_axis(
+        self,
+        joint: str,
+        targets_raw: list[int],
+        *,
+        start_raw: list[int],
+        retained_goals_raw: list[int],
+        original_caps: list[int],
+        cap: int,
+        corridor_raw: tuple[int, int],
+        tracking_limit_counts: int,
+        period_seconds: float,
+        clearance_guard: Callable[[], dict[str, float]],
+        activation_gate: Callable[[], Any] = lambda: None,
+        bus_check: Callable[[Any], Any] = lambda _bus: None,
+        on_sample: Callable[[dict[str, Any]], None] = lambda _row: None,
+        panic: Callable[[str], None] = _announce_release_panic,
+    ) -> dict[str, Any]:
+        """Drive wrist roll through frozen raw targets; five peers stay off.
+
+        After connection the serial transport passes only reads, torque-off
+        and unlock, and this joint's enable, frozen goals and reviewed output
+        limit, so no group or peer command can be sent. `clearance_guard`
+        returns fresh camera stamps or raises; it runs before the stopped
+        checks, at activation, every tick, before each change of direction and
+        after release. `activation_gate` runs immediately before the first
+        write that can energize. Each tick reads all six torque bits, goals,
+        limits, encoders and health. A peer that turns on or moves more than
+        one count, or any other fault, ends the run. Release is one unretried
+        torque-off write to this joint before any telemetry, inside a host
+        deadline; if all-off is not then read back, `panic` tells the operator
+        at once. Returns a report and never raises once the bus is owned.
+        """
+        from .id6_retained_start import host_deadline
+
+        index = ROBOT_JOINTS.index(joint) if joint in SINGLE_AXIS_JOINTS else -1
+        targets = list(targets_raw)
+        numbers = (*targets, *start_raw, *retained_goals_raw, *original_caps, cap,
+                   *corridor_raw, tracking_limit_counts)
+        if (index < 0 or not getattr(getattr(self.leader, "bus", None), "in_process_command_source", False)
+                or not self.exclusive_bus or not self.require_initial_follower_torque_off
+                or self.configure_devices or self.connected or not callable(clearance_guard)
+                or any(type(value) is not int for value in numbers)
+                or len(start_raw) != 6 or len(retained_goals_raw) != 6 or len(original_caps) != 6
+                or len(corridor_raw) != 2 or len(targets) < 2 or targets[0] != start_raw[index]
+                or max(abs(b - a) for a, b in zip(targets, targets[1:])) > SINGLE_AXIS_MAX_STEP_COUNTS
+                or not corridor_raw[0] <= min(targets) <= max(targets) <= corridor_raw[1]
+                or cap != SINGLE_AXIS_CAP or cap > original_caps[index]
+                or not 0 < tracking_limit_counts <= SINGLE_AXIS_TRACKING_LIMIT_COUNTS
+                or not 0.05 <= period_seconds <= 0.2):
+            raise PhysicalGatewayError("Single-axis follow request is outside its reviewed form.")
+        active = [0] * 6
+        active[index] = 1
+        report: dict[str, Any] = {
+            "joint": joint, "status": "refused_before_power", "stopped": [], "samples": [],
+            "phase_checks": [], "errors": [], "goal_writes": 0, "explicit_enable_writes": 0,
+            "rejected_frames": 0, "write_frames": [], "cap": cap,
+            "defensive_peer_writes": {
+                "on_connect": "Torque_Enable=0 and Lock=0 to all six",
+                "on_close": "Torque_Enable=0 and Lock=0 to all six",
+                "all_release_after_unexpected_mask": False,
+            },
+            "release": {"after": [], "all_off_sampled": False, "immediate_all_off": False},
+        }
+        staged = False
+        self._connect_torque_off()
+        bus = self.follower.bus
+        port = bus.port_handler
+        transmit = port.writePort
+        servo_id = bus.motors[joint].id
+        frozen_goals, reviewed_caps = set(targets), {cap, original_caps[index]}
+
+        def guarded_transmit(packet):
+            frame = list(packet)
+            if not single_axis_frame_allowed(frame, servo_id, frozen_goals, reviewed_caps):
+                report["rejected_frames"] += 1
+                raise PhysicalGatewayError("Transport refused a packet outside the frozen single-axis plan.")
+            if frame[4] == 3:
+                report["write_frames"].append(
+                    [frame[2], frame[5], int.from_bytes(bytes(frame[6:-1]), "little")])
+            return transmit(packet)
+
+        port.writePort = guarded_transmit
+
+        def recover_port():
+            # A refused or timed-out SDK call can leave its busy bit set.
+            port.is_using = False
+            try:
+                with host_deadline(self.clock, self.clock() + SINGLE_AXIS_RECOVER_SECONDS):
+                    port.ser.reset_input_buffer()
+            except Exception:
+                pass
+            port.is_using = False
+
+        def bank(register):
+            values = self._sync_hold_raw_bank(register)
+            return [values[name] for name in ROBOT_JOINTS]
+
+        last_goal = [retained_goals_raw[index]]
+        limited = list(original_caps)
+        limited[index] = cap
+
+        def observe(target, caps, exact_start=True):
+            row: dict[str, Any] = {"host_start_s": self.clock()}
+            row["torque"] = bank("Torque_Enable")
+            if row["torque"] != (active if target is not None else [0] * 6):
+                raise PhysicalGatewayError(f"Unexpected follower torque mask {row['torque']}.")
+            goals = list(retained_goals_raw)
+            goals[index] = last_goal[0] if target is None else target
+            if bank("Goal_Position") != goals or bank("Torque_Limit") != caps:
+                raise PhysicalGatewayError("A retained goal or output limit changed.")
+            motors = [self.read_motor_diagnostic_block(name) for name in ROBOT_JOINTS]
+            raw = [motor["position_raw"] for motor in motors]
+            row.update(raw=raw, load=[m["load_raw"] for m in motors],
+                       current=[m["current_raw"] for m in motors],
+                       volts=[m["voltage_volts"] for m in motors],
+                       speed=[int.from_bytes(bytes(m["data"][2:4]), "little") for m in motors],
+                       effective_target=[int.from_bytes(bytes(m["data"][11:13]), "little") for m in motors],
+                       host_end_s=self.clock())
+            for i, motor in enumerate(motors):
+                driven = i == index and target is not None
+                if not driven and i != index and abs(raw[i] - start_raw[i]) > 1:
+                    raise PhysicalGatewayError(f"Unpowered {ROBOT_JOINTS[i]} moved; stopping.")
+                if (motor["status"] or motor["data"][8] or abs(motor["current_raw"]) > 50
+                        or motor["temperature_c"] >= 50 or not 10.5 <= motor["voltage_volts"] <= 12.6
+                        or (abs(motor["load_raw"]) > cap if driven else motor["moving"] or motor["load_raw"])):
+                    raise PhysicalGatewayError(
+                        f"Health, pending-command or drive check failed at {ROBOT_JOINTS[i]}.")
+            row["goals"], row["caps"] = goals, list(caps)
+            if target is None and exact_start and raw != list(start_raw):
+                raise PhysicalGatewayError("The follower is not at the exact reviewed start. Nothing was written.")
+            if not corridor_raw[0] <= raw[index] <= corridor_raw[1]:
+                raise PhysicalGatewayError(f"{joint} left its reviewed corridor.")
+            return row
+
+        def direction_changes(tick):
+            if tick == 0 or targets[tick] == targets[tick - 1]:
+                return False
+            step = targets[tick] - targets[tick - 1]
+            earlier = next((targets[k] - targets[k - 1] for k in range(tick - 1, 0, -1)
+                            if targets[k] != targets[k - 1]), 0)
+            return earlier == 0 or (earlier > 0) != (step > 0)
+
+        try:
+            report["cameras_before"] = clearance_guard()
+            report["bus"] = {"class": f"{type(bus).__module__}.{type(bus).__qualname__}",
+                             "port": getattr(bus, "port", None), "check": bus_check(bus)}
+            for expected_id, name in enumerate(ROBOT_JOINTS, 1):
+                entry = self.follower.calibration[name]
+                if entry.id != expected_id or bus.motors[name].id != expected_id or entry.drive_mode != 0:
+                    raise PhysicalGatewayError("Servo IDs 1 to 6 do not match the joint names and calibration.")
+            entry = self.follower.calibration[joint]
+            if not entry.range_min <= corridor_raw[0] <= corridor_raw[1] <= entry.range_max:
+                raise PhysicalGatewayError("Reviewed corridor is outside the calibrated range.")
+            for register in ("Operating_Mode", "Acceleration", "Goal_Time", "Goal_Velocity"):
+                if bank(register) != [0] * 6:
+                    raise PhysicalGatewayError(f"Unexpected follower {register}.")
+            report["stopped"].append(observe(None, list(original_caps)))
+            staged = True
+            report["cap_staging"] = self.set_stopped_torque_limit(joint, cap)
+            report["stopped"].append(observe(None, limited))
+            with host_deadline(self.clock, self.clock() + SINGLE_AXIS_RESERVE_SECONDS):
+                # Camera liveness and operator freshness are judged at the first activating write.
+                report["cameras_at_activation"] = clearance_guard()
+                report["activation_gate"] = activation_gate()
+                self.goal_write_may_have_armed = True
+                report["status"] = "following"
+                start = self.clock()
+            end = start + len(targets) * period_seconds + SINGLE_AXIS_RESERVE_SECONDS
+            for tick, target in enumerate(targets):
+                due = start + tick * period_seconds
+                while (remaining := due - self.clock()) > 0:
+                    self.sleep(min(remaining, 0.005))
+                if self.clock() - due > period_seconds:
+                    raise PhysicalGatewayError("The controller fell behind its schedule.")
+                # Serial writes have no timeout of their own: bound each powered tick, cameras
+                # and bus together, as well as the whole program.
+                with host_deadline(self.clock, min(due + 2 * period_seconds, end)):
+                    cameras = clearance_guard()
+                    if direction_changes(tick):
+                        check = observe(targets[tick - 1], limited)
+                        check.update(tick=tick, first_target=target, cameras=cameras)
+                        report["phase_checks"].append(check)
+                    if tick == 0 or target != targets[tick - 1]:
+                        # Immediately before every changed goal: reduced limit, and only this joint on.
+                        if (bank("Torque_Enable") != ([0] * 6 if tick == 0 else active)
+                                or bank("Torque_Limit") != limited):
+                            raise PhysicalGatewayError("Torque mask or output limit changed before a goal write.")
+                        report["goal_writes"] += 1
+                        if tick == 0:
+                            report["first_write_host_s"] = self.clock()
+                        last_goal[0] = target
+                        bus.write("Goal_Position", joint, target, normalize=False, num_retry=0)
+                    if tick == 0 and bank("Torque_Enable") == [0] * 6:
+                        # Some goal packets energize this firmware; enable only if this one did not,
+                        # and only with the reduced limit, the staged goal and a healthy stopped bank.
+                        report["pre_enable"] = observe(None, limited)
+                        report["explicit_enable_writes"] += 1
+                        bus.write("Torque_Enable", joint, 1, normalize=False, num_retry=0)
+                    row = observe(target, limited)
+                    row.update(t=tick * period_seconds, target=target, cameras=cameras)
+                    report["samples"].append(row)
+                    if abs(row["raw"][index] - target) > tracking_limit_counts:
+                        raise PhysicalGatewayError(f"{joint} stopped tracking its target.")
+                    on_sample(row)
+            report["status"] = "completed"
+        except BaseException as error:
+            if report["status"] == "following":
+                report["status"] = "fault"
+            report["errors"].append(f"{type(error).__name__}: {error}")
+            report["interrupted"] = not isinstance(error, Exception)
+        finally:
+            release = report["release"]
+
+            def release_once(label):
+                # Priority release: one unretried torque-off write to this joint before any read.
+                recover_port()
+                try:
+                    with host_deadline(self.clock, self.clock() + SINGLE_AXIS_RELEASE_SECONDS):
+                        release[f"{label}_call_started"] = self.clock()
+                        bus.write("Torque_Enable", joint, 0, normalize=False, num_retry=0)
+                        release[f"{label}_call_completed"] = self.clock()
+                        mask = bank("Torque_Enable")
+                        release.setdefault("masks_after_release", []).append(mask)
+                        if any(mask):
+                            # Includes an unexpected peer: turn every motor off now.
+                            report["defensive_peer_writes"]["all_release_after_unexpected_mask"] = True
+                            bus.disable_torque(num_retry=0)
+                            mask = bank("Torque_Enable")
+                            release["masks_after_release"].append(mask)
+                        if mask == [0] * 6:
+                            release["immediate_all_off_host_s"] = self.clock()
+                        return mask == [0] * 6
+                except BaseException as error:
+                    report["errors"].append(f"release {label}: {type(error).__name__}: {error}")
+                    return False
+
+            if self.goal_write_may_have_armed:
+                release["immediate_all_off"] = release_once("priority")
+                if not release["immediate_all_off"]:
+                    # Tell the operator first, whatever the state of the USB link, then try once more.
+                    release["panic_announced"] = True
+                    try:
+                        panic("Wrist-roll release is unverified. Operator: use the independent supply cutoff now.")
+                    except Exception as error:
+                        report["errors"].append(f"release: panic notice: {error}")
+                    release["fallback_all_off"] = release_once("fallback")
+                recover_port()
+                try:
+                    release["cameras_after_release"] = clearance_guard()
+                except Exception as error:
+                    report["errors"].append(f"release: cameras: {error}")
+            try:
+                if bus.is_connected:
+                    if report["samples"]:
+                        release["last_powered_raw"] = report["samples"][-1]["raw"]
+                    masks = []
+                    for _ in range(SINGLE_AXIS_RELEASE_SAMPLES):
+                        row = self._timed_raw_positions()
+                        row["torque"] = bank("Torque_Enable")
+                        masks.append(row["torque"])
+                        release["after"].append(row)
+                        if any(row["torque"]):
+                            # Torque is on after release: tell the operator once and release again.
+                            report["errors"].append(f"release: torque on after release: {row['torque']}")
+                            if not release.get("panic_announced"):
+                                release["panic_announced"] = True
+                                try:
+                                    panic("Follower torque is on after release. "
+                                          "Operator: use the independent supply cutoff now.")
+                                except Exception as error:
+                                    report["errors"].append(f"release: panic notice: {error}")
+                            release["reappeared_all_off"] = release_once("reappeared")
+                        self.sleep(DIGITAL_RELEASE_SAMPLE_INTERVAL_SECONDS)
+                    release["all_off_sampled"] = all(mask == [0] * 6 for mask in masks)
+                    travel = [row["raw"] for row in release["after"]]
+                    release["trajectory_in_corridor_and_peers_still"] = all(
+                        corridor_raw[0] <= raw[index] <= corridor_raw[1]
+                        and all(abs(raw[i] - start_raw[i]) <= 1 for i in range(6) if i != index)
+                        for raw in travel)
+                    if not release["trajectory_in_corridor_and_peers_still"]:
+                        report["errors"].append("release: a joint left its reviewed band after torque-off.")
+                    if release["all_off_sampled"]:
+                        caps_now = limited if "cap_staging" in report else list(original_caps)
+                        try:
+                            release["stopped_after_release"] = observe(None, caps_now, exact_start=False)
+                        except Exception as error:
+                            report["errors"].append(f"release: stopped check: {error}")
+                        if staged:
+                            self.goal_write_may_have_armed = False
+                            report["cap_restore"] = self.set_stopped_torque_limit(joint, original_caps[index])
+                            release["stopped_after_restore"] = observe(
+                                None, list(original_caps), exact_start=False)
+            except Exception as error:
+                recover_port()
+                report["errors"].append(f"release: {type(error).__name__}: {error}")
+            try:
+                self.close()
+            except Exception as error:
+                report["errors"].append(f"close: {error}")
+            port.writePort = transmit
+        return report
 
     def _timed_raw_positions(self) -> dict[str, Any]:
         started = self.clock()
