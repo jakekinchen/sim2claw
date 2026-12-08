@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import ipaddress
 import hashlib
 import json
@@ -1026,12 +1027,21 @@ def serve_studio(
     read_only: bool = False,
     enable_physical_demo: bool = False,
 ) -> None:
-    server = create_server(
-        host,
-        port,
-        read_only=read_only,
-        enable_physical_demo=enable_physical_demo,
-    )
+    try:
+        server = create_server(
+            host,
+            port,
+            read_only=read_only,
+            enable_physical_demo=enable_physical_demo,
+        )
+    except OSError as error:
+        if error.errno == errno.EADDRINUSE:
+            raise OSError(
+                error.errno,
+                f"Studio port {host}:{port} is already in use; pass --port <free-port> "
+                "(or --port 0 for an ephemeral port) to avoid disrupting an active Studio instance",
+            ) from error
+        raise
     actual_port = int(server.server_address[1])
     url = f"http://{host}:{actual_port}"
     print(f"sim2claw studio: {url}", flush=True)

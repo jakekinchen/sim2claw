@@ -2681,7 +2681,8 @@ body[data-view="record"] [data-view-panel="record"] {
 }
 
 body[data-studio-mode="read_only_evidence"] .record-route,
-body[data-studio-mode="read_only_evidence"] .live-trigger {
+body[data-studio-mode="read_only_evidence"] .live-trigger,
+body[data-studio-mode="read_only_evidence"] .authority-state {
   display: none;
 }
 
@@ -4600,10 +4601,6 @@ body[data-studio-mode="read_only_evidence"] .live-trigger {
   display: none;
   overflow: hidden;
   background: #111315;
-}
-
-.episode-stage.has-three[data-replay-mode="three"] .three-replay {
-  display: block;
 }
 
 /* Twin is an actual simulator scene, not a filtered copy of the video. */
@@ -9059,7 +9056,7 @@ body[data-studio-mode="read_only_evidence"] .live-trigger {
     max-width: calc(100vw - 24px);
   }
 
-  .episode-stage.has-three[data-replay-mode="three"] {
+  .episode-stage.has-three:not(.has-video, .has-frames)[data-replay-mode="visual"] {
     aspect-ratio: 0.92;
     max-height: min(66dvh, 480px);
   }
