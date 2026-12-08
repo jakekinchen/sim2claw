@@ -1940,6 +1940,73 @@ class StudioCatalogTest(unittest.TestCase):
                 artifact["sha256"],
             )
 
+    def test_offline_read_only_viewer_restores_standalone_threejs_replay_mode(
+        self,
+    ) -> None:
+        from sim2claw.paths import REPO_ROOT
+
+        server = create_server("127.0.0.1", 0, repo_root=REPO_ROOT, read_only=True)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        try:
+            with urlopen(f"{base}/api/health", timeout=3) as response:
+                health = json.load(response)
+            self.assertTrue(health["read_only"])
+            self.assertEqual(health["mode"], "read_only_evidence")
+            self.assertEqual(health["recorder_control"], "disabled")
+            self.assertEqual(health["live_workspace"], "disabled")
+            self.assertFalse(health["physical_authority"])
+
+            with urlopen(f"{base}/api/catalog", timeout=3) as response:
+                catalog = json.load(response)
+            bundled = [
+                ep
+                for ep in catalog.get("episodes", [])
+                if ep.get("task_id") == "pawn_bg_ranked_grasp_v3"
+            ]
+            self.assertGreaterEqual(len(bundled), 1)
+            first = bundled[0]
+            self.assertEqual(first["inspection"]["kind"], "threejs_state_trace")
+            with urlopen(f"{base}{first['inspection']['trace_url']}", timeout=3) as tr:
+                self.assertEqual(tr.status, 200)
+            with urlopen(f"{base}{first['inspection']['scene_url']}", timeout=3) as sc:
+                self.assertEqual(sc.status, 200)
+
+            with urlopen(f"{base}/studio.js", timeout=3) as response:
+                javascript = response.read().decode("utf-8")
+            self.assertNotIn('setReplayMode("three"', javascript)
+            self.assertIn('setReplayMode("visual", { pauseCurrent: false })', javascript)
+            self.assertIn('"Read-only Studio"', javascript)
+            self.assertIn('"SIMULATION REPLAY"', javascript)
+
+            with urlopen(f"{base}/studio.css", timeout=3) as response:
+                css = response.read().decode("utf-8")
+            self.assertNotIn('[data-replay-mode="three"]', css)
+            self.assertIn('body[data-studio-mode="read_only_evidence"] .authority-state', css)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=3)
+
+    def test_serve_studio_reports_clear_error_when_port_is_in_use(self) -> None:
+        from sim2claw.studio_server import serve_studio
+
+        occupant = create_server("127.0.0.1", 0, repo_root=self.root, read_only=True)
+        port = occupant.server_address[1]
+        try:
+            with self.assertRaises(OSError) as raised:
+                serve_studio(
+                    host="127.0.0.1",
+                    port=port,
+                    open_browser=False,
+                    read_only=True,
+                )
+            self.assertIn("already in use", str(raised.exception))
+            self.assertIn("--port", str(raised.exception))
+        finally:
+            occupant.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

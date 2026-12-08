@@ -78,6 +78,7 @@ const state = {
 
 const elements = {
   connection: document.querySelector("#connection-state"),
+  studioModeLabel: document.querySelector("#studio-mode-label"),
   mobileNavToggle: document.querySelector("#mobile-nav-toggle"),
   mobileNavLabel: document.querySelector("#mobile-nav-label"),
   campaign: document.querySelector("#campaign-label"),
@@ -484,6 +485,7 @@ async function fetchHealth() {
     state.serverHealth = await response.json();
     state.readOnly = Boolean(state.serverHealth.read_only);
     document.body.dataset.studioMode = state.serverHealth.mode || "interactive";
+    text(elements.studioModeLabel, state.readOnly ? "Read-only Studio" : "Visual Studio");
   } catch (_error) {
     state.serverHealth = null;
     state.readOnly = null;
@@ -2115,21 +2117,18 @@ function selectEpisode(identifier, { updateRoute = true } = {}) {
     preloadFrameWindow(episode, 0);
   }
 
-  if (episode.inspection?.kind === "threejs_state_trace") {
-    elements.stage.classList.add("has-three");
-    if (!episodeComparison(episode)) {
-      loadThreeEpisode(episode, state.threeLoadId);
-    }
-  }
   const hasRecordedMedia = ["video", "frames"].includes(episode.media.kind);
+  const hasSimulation = episode.inspection?.kind === "threejs_state_trace";
+  const comparison = episodeComparison(episode);
+  elements.stage.classList.toggle("has-three", hasSimulation);
   elements.replayModeSwitch.hidden = !(
-    episodeComparison(episode)
-    || (hasRecordedMedia && episode.inspection)
+    comparison
+    || (hasRecordedMedia && hasSimulation)
   );
-  if (episodeComparison(episode)) {
+  if (comparison) {
     setReplayMode("compare", { pauseCurrent: false });
-  } else if (episode.inspection?.kind === "threejs_state_trace") {
-    setReplayMode("three", { pauseCurrent: false });
+  } else if (hasSimulation && !hasRecordedMedia) {
+    setReplayMode("visual", { pauseCurrent: false });
   } else {
     setReplayMode("recorded", { pauseCurrent: false });
   }
@@ -2650,7 +2649,11 @@ function setReplayMode(mode, { pauseCurrent = true } = {}) {
         : "Generate source-command replay",
     );
   }
-  if (next === "visual") {
+  if (next === "visual" && !comparison) {
+    text(elements.cameraSourceLabel, "SIMULATION REPLAY");
+    text(elements.cameraName, "MUJOCO / STATE TRACE");
+    void loadThreeEpisode(episode, state.threeLoadId);
+  } else if (next === "visual") {
     text(elements.cameraSourceLabel, "SIMULATOR TWIN");
     text(
       elements.cameraName,

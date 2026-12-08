@@ -1216,6 +1216,61 @@ def build_parser() -> argparse.ArgumentParser:
     iphone_3dgs.add_argument("--training-steps", type=int, default=30_000)
     iphone_3dgs.add_argument("--max-splats", type=int, default=2_000_000)
     iphone_3dgs.add_argument("--seed", type=int, default=42)
+
+    neon_board_pawn = subparsers.add_parser(
+        "neon-board-pawn",
+        help="offline saved-image dark-pawn localization using verified SkillBridge plane geometry",
+    )
+    neon_board_pawn_sub = neon_board_pawn.add_subparsers(
+        dest="neon_action",
+        required=True,
+    )
+
+    neon_observe = neon_board_pawn_sub.add_parser(
+        "observe",
+        help="localize dark pawns on A1..C4 in one saved 1280x720 C922 still",
+    )
+    neon_observe.add_argument("frame", type=Path)
+    neon_observe.add_argument("output", type=Path)
+    neon_observe.add_argument("--runs", type=Path, default=None)
+    neon_observe.add_argument("--reference-image", type=Path, default=None)
+    neon_observe.add_argument("--board-pose-fit", type=Path, default=None)
+    neon_observe.add_argument("--expected-reference-sha256", default=None)
+    neon_observe.add_argument("--expected-fit-sha256", default=None)
+    neon_observe.add_argument("--skill-bridge-src", type=Path, default=None)
+    neon_observe.add_argument("--expected-skill-bridge-sha256", default=None)
+    neon_observe.add_argument("--threshold", type=float, default=0.80)
+    neon_observe.add_argument("--max-held-out-error-px", type=float, default=3.0)
+
+    neon_verify = neon_board_pawn_sub.add_parser(
+        "verify",
+        help="verify saved captures and shifted-registration abstention offline",
+    )
+    neon_verify.add_argument("--input-dir", type=Path, required=True)
+    neon_verify.add_argument("--output-dir", type=Path, required=True)
+    neon_verify.add_argument("--runs", type=Path, default=None)
+    neon_verify.add_argument("--reference-image", type=Path, default=None)
+    neon_verify.add_argument("--board-pose-fit", type=Path, default=None)
+    neon_verify.add_argument("--expected-reference-sha256", default=None)
+    neon_verify.add_argument("--expected-fit-sha256", default=None)
+    neon_verify.add_argument("--skill-bridge-src", type=Path, default=None)
+    neon_verify.add_argument("--expected-skill-bridge-sha256", default=None)
+    neon_verify.add_argument(
+        "--expected-pawns",
+        nargs="+",
+        default=["A2", "B1", "C2"],
+    )
+    neon_verify.add_argument(
+        "--captures",
+        nargs="+",
+        default=["capture-1.jpg", "capture-2.jpg", "capture-3.jpg"],
+    )
+    neon_verify.add_argument(
+        "--shifted-control",
+        default="registration-shift.png",
+    )
+    neon_verify.add_argument("--threshold", type=float, default=0.80)
+    neon_verify.add_argument("--max-held-out-error-px", type=float, default=3.0)
     return parser
 
 
@@ -3056,6 +3111,73 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         )
         print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    if args.command == "neon-board-pawn":
+        from .neon_board_pawn import (
+            DEFAULT_FIT_SHA256,
+            DEFAULT_REFERENCE_SHA256,
+            NeonBoardPawnError,
+            observe_saved_frame,
+            verify_saved_bundle,
+        )
+
+        expected_ref_sha = (
+            args.expected_reference_sha256
+            if args.expected_reference_sha256 is not None
+            else DEFAULT_REFERENCE_SHA256
+        )
+        expected_fit_sha = (
+            args.expected_fit_sha256
+            if args.expected_fit_sha256 is not None
+            else DEFAULT_FIT_SHA256
+        )
+        try:
+            if args.neon_action == "observe":
+                report = observe_saved_frame(
+                    args.frame,
+                    args.output,
+                    runs_dir=args.runs,
+                    reference_image=args.reference_image,
+                    board_pose_fit=args.board_pose_fit,
+                    expected_reference_sha256=expected_ref_sha,
+                    expected_fit_sha256=expected_fit_sha,
+                    skill_bridge_src=args.skill_bridge_src,
+                    expected_skill_bridge_sha256=args.expected_skill_bridge_sha256,
+                    min_match=args.threshold,
+                    max_held_out_error_px=args.max_held_out_error_px,
+                )
+            elif args.neon_action == "verify":
+                report = verify_saved_bundle(
+                    args.input_dir,
+                    args.output_dir,
+                    runs_dir=args.runs,
+                    reference_image=args.reference_image,
+                    board_pose_fit=args.board_pose_fit,
+                    expected_reference_sha256=expected_ref_sha,
+                    expected_fit_sha256=expected_fit_sha,
+                    expected_pawns=tuple(args.expected_pawns),
+                    captures=tuple(args.captures),
+                    shifted_control=args.shifted_control,
+                    skill_bridge_src=args.skill_bridge_src,
+                    expected_skill_bridge_sha256=args.expected_skill_bridge_sha256,
+                    min_match=args.threshold,
+                    max_held_out_error_px=args.max_held_out_error_px,
+                )
+            else:
+                raise AssertionError(f"unhandled neon-board-pawn action: {args.neon_action}")
+        except NeonBoardPawnError as error:
+            print(
+                json.dumps(
+                    {"status": "error", "error": str(error)},
+                    indent=2,
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(report, indent=2, sort_keys=True))
+        if args.neon_action == "verify":
+            return 0 if report["status"] == "pass" else 1
         return 0
     raise AssertionError(f"unhandled command: {args.command}")
 
