@@ -1271,6 +1271,51 @@ def build_parser() -> argparse.ArgumentParser:
     )
     neon_verify.add_argument("--threshold", type=float, default=0.80)
     neon_verify.add_argument("--max-held-out-error-px", type=float, default=3.0)
+
+    id2_review = subparsers.add_parser(
+        "id2-review",
+        help="offline data validation, dry-run, and synthesis for the three ID2 independent-review gates",
+    )
+    id2_review_sub = id2_review.add_subparsers(dest="id2_action", required=True)
+
+    id2_side = id2_review_sub.add_parser(
+        "check-side-view",
+        help="analyze a saved scaled side view of the elbow gap and cable routing offline",
+    )
+    id2_side.add_argument("--input", type=Path, required=True)
+    id2_side.add_argument("--output", type=Path, required=True)
+    id2_side.add_argument("--min-cable-clearance-mm", type=float, default=3.0)
+
+    id2_force = id2_review_sub.add_parser(
+        "check-force-gauge",
+        help="analyze saved torque-off force-gauge trials with synchronized encoders and side video offline",
+    )
+    id2_force.add_argument("--input", type=Path, required=True)
+    id2_force.add_argument("--output", type=Path, required=True)
+
+    id2_fw39 = id2_review_sub.add_parser(
+        "check-fw39-bench",
+        help="analyze saved contained firmware-3.9 bench servo characterization offline",
+    )
+    id2_fw39.add_argument("--input", type=Path, required=True)
+    id2_fw39.add_argument("--output", type=Path, required=True)
+
+    id2_eval = id2_review_sub.add_parser(
+        "evaluate-reopen",
+        help="synthesize all three offline gate receipts into a non-authorizing independent-review packet",
+    )
+    id2_eval.add_argument("--side-view", type=Path, required=True)
+    id2_eval.add_argument("--force-gauge", type=Path, required=True)
+    id2_eval.add_argument("--fw39-bench", type=Path, required=True)
+    id2_eval.add_argument("--output", type=Path, required=True)
+    id2_eval.add_argument("--torque-margin-factor", type=float, default=1.25)
+
+    id2_dry = id2_review_sub.add_parser(
+        "dry-run",
+        help="execute offline dry runs (synthetic + saved Dec 5 baselines) for all three ID2 review gates",
+    )
+    id2_dry.add_argument("--output", type=Path, required=True)
+    id2_dry.add_argument("--runs", type=Path, default=None)
     return parser
 
 
@@ -3179,6 +3224,56 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.neon_action == "verify":
             return 0 if report["status"] == "pass" else 1
         return 0
+    if args.command == "id2-review":
+        from .id2_review_evidence import (
+            ReviewEvidenceError,
+            analyze_fw39_servo_characterization,
+            analyze_scaled_side_view,
+            analyze_torque_off_force_gauge,
+            evaluate_reopen_readiness,
+            run_offline_dry_run,
+        )
+
+        try:
+            if args.id2_action == "check-side-view":
+                report = analyze_scaled_side_view(
+                    args.input,
+                    args.output,
+                    min_cable_clearance_mm=args.min_cable_clearance_mm,
+                )
+                rc = 0 if report["gate_passed"] else 1
+            elif args.id2_action == "check-force-gauge":
+                report = analyze_torque_off_force_gauge(args.input, args.output)
+                rc = 0 if report["gate_passed"] else 1
+            elif args.id2_action == "check-fw39-bench":
+                report = analyze_fw39_servo_characterization(args.input, args.output)
+                rc = 0 if report["gate_passed"] else 1
+            elif args.id2_action == "evaluate-reopen":
+                report = evaluate_reopen_readiness(
+                    args.side_view,
+                    args.force_gauge,
+                    args.fw39_bench,
+                    args.output,
+                    torque_margin_factor=args.torque_margin_factor,
+                )
+                rc = 0 if report["ready_for_independent_physical_review"] else 1
+            elif args.id2_action == "dry-run":
+                report = run_offline_dry_run(args.output, runs_dir=args.runs)
+                rc = 0 if report["status"] == "pass" else 1
+            else:
+                raise AssertionError(f"unhandled id2-review action: {args.id2_action}")
+        except (ReviewEvidenceError, OSError, ValueError, KeyError, json.JSONDecodeError) as error:
+            print(
+                json.dumps(
+                    {"status": "error", "error": str(error)},
+                    indent=2,
+                    sort_keys=True,
+                ),
+                file=sys.stderr,
+            )
+            return 1
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return rc
     raise AssertionError(f"unhandled command: {args.command}")
 
 
