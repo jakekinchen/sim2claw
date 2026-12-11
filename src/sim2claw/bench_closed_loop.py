@@ -1341,38 +1341,42 @@ class LiveSession:
                 cmd = desired.copy()
 
             cmd = np.clip(cmd, self._lower, self._upper)
+            # Validate candidate command against the current observed folded-rest floor
+            # without letting an unexecuted command prematurely ratchet _rest_departure_min_gap_m
+            # ahead of the physical servos (e.g. during initial deadband breakaway).
+            saved_cmd_gap = getattr(self._route, "_rest_departure_min_gap_m", None)
             try:
-                self._route.check_observation(cmd)
-            except ValueError:
-                # If uncompensated desired pose is strictly SyncRoute-safe (e.g. entering folded
-                # park_rest where feedforward/lead would overshoot into housing clearance), cleanly
-                # attenuate ONLY the feedforward offset to the largest safe alpha in [0, 1] without
-                # ever relaxing SyncRoute clearance. If desired itself is unsafe, re-raise fail-closed.
-                if self._ff is None:
-                    raise
-                self._route.check_observation(desired)
-                lo_a, hi_a = 0.0, 1.0
-                safe_cmd = desired.copy()
-                delta_ff = cmd - desired
-                saved_probe_gap = getattr(self._route, "_rest_departure_min_gap_m", None)
                 try:
+                    self._route.check_observation(cmd)
+                except ValueError:
+                    # If uncompensated desired pose is strictly SyncRoute-safe (e.g. entering folded
+                    # park_rest where feedforward/lead would overshoot into housing clearance), cleanly
+                    # attenuate ONLY the feedforward offset to the largest safe alpha in [0, 1] without
+                    # ever relaxing SyncRoute clearance. If desired itself is unsafe, re-raise fail-closed.
+                    if self._ff is None:
+                        raise
+                    if hasattr(self._route, "_rest_departure_min_gap_m"):
+                        self._route._rest_departure_min_gap_m = saved_cmd_gap
+                    self._route.check_observation(desired)
+                    lo_a, hi_a = 0.0, 1.0
+                    safe_cmd = desired.copy()
+                    delta_ff = cmd - desired
                     for _ in range(10):
                         mid_a = 0.5 * (lo_a + hi_a)
                         cand = np.clip(desired + mid_a * delta_ff, self._lower, self._upper)
                         if hasattr(self._route, "_rest_departure_min_gap_m"):
-                            self._route._rest_departure_min_gap_m = saved_probe_gap
+                            self._route._rest_departure_min_gap_m = saved_cmd_gap
                         try:
                             self._route.check_observation(cand)
                             safe_cmd = cand
                             lo_a = mid_a
                         except ValueError:
                             hi_a = mid_a
-                finally:
-                    if hasattr(self._route, "_rest_departure_min_gap_m"):
-                        self._route._rest_departure_min_gap_m = saved_probe_gap
-                self._route.check_observation(safe_cmd)
-                cmd = safe_cmd
-                self.ff_route_attenuated_steps = getattr(self, "ff_route_attenuated_steps", 0) + 1
+                    cmd = safe_cmd
+                    self.ff_route_attenuated_steps = getattr(self, "ff_route_attenuated_steps", 0) + 1
+            finally:
+                if hasattr(self._route, "_rest_departure_min_gap_m"):
+                    self._route._rest_departure_min_gap_m = saved_cmd_gap
 
             elapsed = self._step_k * self.dt
             self._gateway.leader.set_target(cmd)
