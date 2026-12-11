@@ -293,6 +293,8 @@ def run_single_physical_ab_trial(
     open_grip_pct: float = 26.0,
     allow_visual_servo: bool = False,
     apply_pre_trial_localization: bool | None = None,
+    visual_servo_cams: Sequence[str] = ("logitech_overhead", "innomaker_833"),
+    enable_retry_retrack: bool = True,
     max_visual_servo_iters: int = 2,
     max_grasp_retries: int = 1,
     place_tolerance_m: float = 0.015,
@@ -343,7 +345,9 @@ def run_single_physical_ab_trial(
         mass_profile_path=mass_profile_path,
         expected_calibration_sha256s=expected_shas,
         open_grip_pct=float(open_grip_pct),
+        visual_servo_cams=tuple(visual_servo_cams),
         apply_pre_trial_localization=apply_pre_trial_localization,
+        enable_retry_retrack=bool(enable_retry_retrack),
         controller_id=(
             "so101_closed_loop_pinch_sysid_v2_on"
             if use_sysid_v2

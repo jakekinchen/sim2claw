@@ -469,6 +469,7 @@ class SO101PhysicalBenchAdapter:
         controller_id: str = "so101_closed_loop_pinch_v1",
         alignment_policy: AlignmentPolicy | None = None,
         target_uv_by_cam: Mapping[str, Sequence[float]] | None = None,
+        visual_servo_cams: Sequence[str] = ("logitech_overhead", "innomaker_833"),
         enable_pre_trial_localization: bool = True,
         apply_pre_trial_localization: bool | None = None,
         enable_retry_retrack: bool = True,
@@ -501,6 +502,7 @@ class SO101PhysicalBenchAdapter:
             if target_uv_by_cam is None
             else {str(k): (float(v[0]), float(v[1])) for k, v in target_uv_by_cam.items()}
         )
+        self.visual_servo_cams: tuple[str, ...] = tuple(str(c) for c in visual_servo_cams)
         self.enable_pre_trial_localization = bool(enable_pre_trial_localization)
         self.apply_pre_trial_localization = apply_pre_trial_localization
         self.enable_retry_retrack = bool(enable_retry_retrack)
@@ -1211,9 +1213,9 @@ class SO101PhysicalBenchAdapter:
                 )
                 self._safe_move(hold_lbl, None, hold_s=0.20)
                 snap_cams = (
-                    ("logitech_overhead", "innomaker_833", "innomaker_312")
+                    tuple(dict.fromkeys((*self.visual_servo_cams, "innomaker_312")))
                     if self._fiducial_map is not None
-                    else ("logitech_overhead", "innomaker_833")
+                    else self.visual_servo_cams
                 )
                 snaps = sess.snapshot_live(
                     cams=snap_cams,
@@ -1270,7 +1272,7 @@ class SO101PhysicalBenchAdapter:
                 cam_diag: dict[str, dict[str, Any]] = {}
                 ov_det: dict[str, Any] | None = None
                 ov_stamp: float | None = None
-                for cam in ("logitech_overhead", "innomaker_833"):
+                for cam in self.visual_servo_cams:
                     if cam not in snaps or cam not in self._cam_cal.projections:
                         continue
                     pred_open_uv = self._cam_cal.project(cam, open_mid_fk)
