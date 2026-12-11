@@ -257,6 +257,7 @@ class RobotKinematics:
             sync_ok, sync_err = False, str(exc)
         return {
             "jaw_xyz_m": jaw_xyz.tolist(),
+            "jaw_xmat_3x3": jaw_R.tolist(),
             "jaw_point_axis": jaw_R[:, 0].tolist(),
             "jaw_open_axis": jaw_R[:, 2].tolist(),
             "fixed_tip_xyz_m": fixed_tip.tolist(),
@@ -430,6 +431,7 @@ class SysIDv2Feedforward:
         integral_limit_deg: float = 2.5,
         integral_deadband_deg: float = 0.25,
         max_ff_offset_deg: float = 5.5,
+        gravity_assist_lead_scale: float = 0.35,
     ) -> None:
         m = model_payload["model"] if "model" in model_payload else model_payload
         pj = m["per_joint"]
@@ -452,6 +454,7 @@ class SysIDv2Feedforward:
         self.integral_limit_deg = float(integral_limit_deg)
         self.integral_deadband_deg = float(integral_deadband_deg)
         self.max_ff_offset_deg = float(max_ff_offset_deg)
+        self.gravity_assist_lead_scale = float(np.clip(gravity_assist_lead_scale, 0.0, 1.0))
         self.trim_deg = np.zeros(6, dtype=np.float64)
 
     @classmethod
@@ -523,7 +526,8 @@ class SysIDv2Feedforward:
 
         q_lead_mod = self._to_model_units(q_lead)
         qdot_mod = self._to_model_units(qdot_lead)
-        eq_mod = self.bias + self._gravity_sag_model_units(q_lead_mod)
+        grav_mod = self._gravity_sag_model_units(q_lead_mod)
+        eq_mod = self.bias + grav_mod
 
         # Residual error drives smooth stick-slip direction + tiny bounded trim
         err_deg = q_now - q_meas_deg
@@ -534,6 +538,15 @@ class SysIDv2Feedforward:
         drive_signal = qdot_mod + 2.0 * err_mod
         db_comp_mod = self.deadband_gain * self.deadband * np.tanh(drive_signal / 0.04)
         vel_comp_mod = self.vel_lead_gain * self.tau_s * qdot_mod
+
+        # When static equilibrium compensation (-eq_mod) already drives a planar joint in
+        # the same direction as desired velocity qdot_mod, static torque already assists
+        # Coulomb breakaway; damp velocity & deadband lead so FF does not double-count
+        # breakaway and overshoot (e.g. elbow unfolding downward at deep reach).
+        for j in (1, 2, 3):
+            if (-eq_mod[j]) * qdot_mod[j] > 1e-6:
+                vel_comp_mod[j] *= self.gravity_assist_lead_scale
+                db_comp_mod[j] *= self.gravity_assist_lead_scale
 
         ff_offset_deg = self._from_model_units(-eq_mod + vel_comp_mod + db_comp_mod)
         # Bound pure feedforward offset symmetrically so model extrapolation can never jump
@@ -623,8 +636,13 @@ def compile_trajectory(
         max_grip = float(delta[5])
 
         if max_body > 1e-6 or max_grip > 1e-6:
+            # Cubic smoothstep w(s) = 3s^2 - 2s^3 has peak derivative w'(0.5) = 1.5.
+            # Scale arm-body duration by 1.5 so actual peak arm joint velocity never exceeds
+            # max_speed_deg_s (preventing saturation against SO101PhysicalGateway's per-tick arm cap),
+            # while preserving nominal gripper closing speed relative to contact-stall thresholds.
+            smoothstep_peak_factor = 1.5
             min_dur = max(
-                max_body / max(wp.max_speed_deg_s, 1.0),
+                smoothstep_peak_factor * max_body / max(wp.max_speed_deg_s, 1.0),
                 max_grip / max(wp.max_gripper_speed_pct_s, 1.0),
                 0.15,
             )

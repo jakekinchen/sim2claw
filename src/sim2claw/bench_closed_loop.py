@@ -743,6 +743,166 @@ def solve_pinch_ik(
     return q_cur
 
 
+def compile_cartesian_z_waypoints(
+    kin: RobotKinematics,
+    p_start_m: Sequence[float],
+    p_end_m: Sequence[float],
+    *,
+    gripper_pct: float,
+    seed_deg: Sequence[float],
+    pitch_deg: float = 10.0,
+    wrist_roll_deg: float = -15.0,
+    pinch_ref_grip_pct: float = 6.0,
+    n_steps: int = 8,
+    max_speed_deg_s: float = 11.0,
+    hold_s: float = 0.0,
+    label: str = "cartesian_z",
+) -> list[Waypoint]:
+    """Solve a straight constant-pitch Cartesian Z path to eliminate joint-space XY bow."""
+    p0 = np.asarray(p_start_m, dtype=np.float64).reshape(3)
+    p1 = np.asarray(p_end_m, dtype=np.float64).reshape(3)
+    steps = max(2, int(n_steps))
+    wps: list[Waypoint] = []
+    q_prev = list(seed_deg)
+    for idx in range(1, steps + 1):
+        alpha = idx / float(steps)
+        p_i = (1.0 - alpha) * p0 + alpha * p1
+        q_i = solve_pinch_ik(
+            kin,
+            p_i,
+            gripper_pct=float(gripper_pct),
+            seed_deg=q_prev,
+            pitch_deg=float(pitch_deg),
+            wrist_roll_deg=float(wrist_roll_deg),
+            pinch_ref_grip_pct=float(pinch_ref_grip_pct),
+        )
+        wps.append(
+            Waypoint(
+                label=label if idx == steps else f"{label}_s{idx}",
+                target_deg=q_i,
+                max_speed_deg_s=float(max_speed_deg_s),
+                hold_s=float(hold_s) if idx == steps else 0.0,
+            )
+        )
+        q_prev = q_i
+    return wps
+
+
+def detect_wrist_jaw_and_target(
+    img_bgr: np.ndarray,
+    *,
+    camera_id: str = "innomaker_312",
+    observed_monotonic_s: float = 0.0,
+    dwell_elapsed_s: float = 0.0,
+    min_jaw_area_px: int = 1500,
+    min_target_area_px: int = 12000,
+    max_target_area_px: int = 155000,
+) -> "WristFeatureObservation":
+    """Detect visible pink jaw tip(s) and dark target centroid directly in wrist-cam pixels."""
+    from .action_harness.wrist_ibvs import WristFeatureObservation
+
+    h_img, w_img = img_bgr.shape[:2]
+    b = img_bgr[:, :, 0].astype(np.int16)
+    g = img_bgr[:, :, 1].astype(np.int16)
+    r = img_bgr[:, :, 2].astype(np.int16)
+
+    pink = ((r > 65) & (r - g > 20) & (r - b > 6) & (b >= g - 22)).astype(np.uint8) * 255
+    pink = cv2.morphologyEx(pink, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    pink = cv2.morphologyEx(pink, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n_p, _, st_p, c_p = cv2.connectedComponentsWithStats(pink)
+
+    fixed_cands: list[tuple[int, float, float]] = []
+    moving_cands: list[tuple[int, float, float]] = []
+    for i in range(1, n_p):
+        area = int(st_p[i, cv2.CC_STAT_AREA])
+        if area < int(min_jaw_area_px):
+            continue
+        cu, cv_ = float(c_p[i][0]), float(c_p[i][1])
+        if cv_ < 0.78 * h_img:
+            fixed_cands.append((area, cu, cv_))
+        else:
+            moving_cands.append((area, cu, cv_))
+    fixed_cands.sort(key=lambda item: -item[0])
+    moving_cands.sort(key=lambda item: -item[0])
+
+    if not fixed_cands:
+        return WristFeatureObservation(
+            camera_id=camera_id,
+            jaw_ref_uv=None,
+            target_uv=None,
+            jaw_area_px=0,
+            target_area_px=0,
+            confidence=0.0,
+            observed_monotonic_s=float(observed_monotonic_s),
+            dwell_elapsed_s=float(dwell_elapsed_s),
+            abstention_reason="wrist_fixed_jaw_not_detected",
+        )
+
+    jaw_area, ju, jv = fixed_cands[0]
+    jaw_fixed_uv = (ju, jv)
+    jaw_moving_uv = (moving_cands[0][1], moving_cands[0][2]) if moving_cands else None
+
+    # Jet-dark object core separates dark wooden pawns (gray < 34) from dark wood squares (~55-75).
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    dark = (gray < 34).astype(np.uint8) * 255
+    dark[:, : int(0.18 * w_img)] = 0
+    dark = cv2.bitwise_and(dark, cv2.bitwise_not(cv2.dilate(pink, np.ones((11, 11), np.uint8))))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+
+    # Restrict target search to the capture corridor in front of / above the fixed jaw tip
+    # (excluding lower-frame foreground fixtures such as the scale buttons below v > jv + 65).
+    roi_mask = np.zeros_like(dark)
+    u_lo = max(0, int(round(ju + 80.0)))
+    u_hi = min(w_img, int(round(ju + 480.0)))
+    v_lo = max(0, int(round(jv - 260.0)))
+    v_hi = min(h_img, int(round(jv + 65.0)))
+    roi_mask[v_lo:v_hi, u_lo:u_hi] = dark[v_lo:v_hi, u_lo:u_hi]
+
+    n_d, _, st_d, c_d = cv2.connectedComponentsWithStats(roi_mask)
+    best_tgt: tuple[float, int, float, float] | None = None
+    for i in range(1, n_d):
+        area = int(st_d[i, cv2.CC_STAT_AREA])
+        if area < int(min_target_area_px) or area > int(max_target_area_px):
+            continue
+        cu, cv_ = float(c_d[i][0]), float(c_d[i][1])
+        dist = float(np.hypot(cu - ju, cv_ - jv))
+        if best_tgt is None or dist < best_tgt[0]:
+            best_tgt = (dist, area, cu, cv_)
+
+    if best_tgt is None:
+        return WristFeatureObservation(
+            camera_id=camera_id,
+            jaw_ref_uv=jaw_fixed_uv,
+            jaw_fixed_uv=jaw_fixed_uv,
+            jaw_moving_uv=jaw_moving_uv,
+            target_uv=None,
+            jaw_area_px=jaw_area,
+            target_area_px=0,
+            confidence=0.0,
+            observed_monotonic_s=float(observed_monotonic_s),
+            dwell_elapsed_s=float(dwell_elapsed_s),
+            abstention_reason="wrist_target_not_detected",
+        )
+
+    _, tgt_area, tu, tv = best_tgt
+    jaw_conf = min(1.0, jaw_area / 8000.0)
+    tgt_conf = min(1.0, tgt_area / 12000.0)
+    return WristFeatureObservation(
+        camera_id=camera_id,
+        jaw_ref_uv=jaw_fixed_uv,
+        jaw_fixed_uv=jaw_fixed_uv,
+        jaw_moving_uv=jaw_moving_uv,
+        target_uv=(tu, tv),
+        jaw_area_px=jaw_area,
+        target_area_px=tgt_area,
+        confidence=float(min(jaw_conf, tgt_conf)),
+        observed_monotonic_s=float(observed_monotonic_s),
+        dwell_elapsed_s=float(dwell_elapsed_s),
+        abstention_reason=None,
+    )
+
+
 # --- One-time 10-point 3D camera calibration sweep ---------------------------
 
 
@@ -1275,7 +1435,6 @@ class LiveSession:
         grip_contact_latch: bool = False,
     ) -> dict[str, Any]:
         """Validate and execute one smoothstep segment + optional hold at 20 Hz."""
-        assert self._gateway is not None and self._route is not None and self.kin is not None
         wp = Waypoint(
             label=label,
             target_deg=target_deg,
@@ -1285,7 +1444,18 @@ class LiveSession:
             max_gripper_speed_pct_s=max_gripper_speed_pct_s,
             grip_contact_latch=grip_contact_latch,
         )
-        compiled = compile_trajectory(self._cur_desired, [wp], control_hz=self.control_hz)
+        return self.move_waypoints(label, [wp], grip_contact_latch=grip_contact_latch)
+
+    def move_waypoints(
+        self,
+        label: str,
+        waypoints: Sequence[Waypoint],
+        *,
+        grip_contact_latch: bool = False,
+    ) -> dict[str, Any]:
+        """Validate and execute one or more chained waypoints continuously at 20 Hz."""
+        assert self._gateway is not None and self._route is not None and self.kin is not None
+        compiled = compile_trajectory(self._cur_desired, list(waypoints), control_hz=self.control_hz)
         q_des = compiled["q_des"]
         labels = compiled["labels"]
         self._validate_segment(q_des[1:], label)
