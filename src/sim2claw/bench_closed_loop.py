@@ -1291,10 +1291,9 @@ def detect_wrist_jaw_and_target(
         cu, cv_ = float(c_p[i][0]), float(c_p[i][1])
         if cv_ < 0.78 * h_img:
             fixed_cands.append((area, cu, cv_))
-        else:
+        elif cv_ <= 0.975 * h_img:
             moving_cands.append((area, cu, cv_))
     fixed_cands.sort(key=lambda item: -item[0])
-    moving_cands.sort(key=lambda item: -item[0])
 
     if not fixed_cands:
         return WristFeatureObservation(
@@ -1311,15 +1310,46 @@ def detect_wrist_jaw_and_target(
 
     jaw_area, ju, jv = fixed_cands[0]
     jaw_fixed_uv = (ju, jv)
+    # Moving jaw always sits in the vertical column beneath fixed jaw (|u - ju| <= 140 px);
+    # allow a slightly dimmer shadow pink mask ONLY inside that narrow lower-jaw column so
+    # evening/warm-lamp shading never drops the moving jaw or matches unrelated wood squares.
+    moving_cands = [m for m in moving_cands if abs(m[1] - ju) <= 140.0]
+    moving_cands.sort(key=lambda item: -item[0])
+    if not moving_cands:
+        u0_m = max(0, int(round(ju - 120.0)))
+        u1_m = min(w_img, int(round(ju + 140.0)))
+        v0_m = int(0.78 * h_img)
+        if u1_m > u0_m and h_img > v0_m:
+            sub = (
+                (r[v0_m:, u0_m:u1_m] > 52)
+                & ((r[v0_m:, u0_m:u1_m] - g[v0_m:, u0_m:u1_m]) > 12)
+                & ((r[v0_m:, u0_m:u1_m] - b[v0_m:, u0_m:u1_m]) > 4)
+                & (b[v0_m:, u0_m:u1_m] >= g[v0_m:, u0_m:u1_m] - 22)
+            ).astype(np.uint8) * 255
+            sub = cv2.morphologyEx(sub, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+            sub = cv2.morphologyEx(sub, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+            pink_low = np.zeros_like(pink)
+            pink_low[v0_m:, u0_m:u1_m] = sub
+            n_m, _, st_m, c_m = cv2.connectedComponentsWithStats(pink_low)
+            for i in range(1, n_m):
+                area = int(st_m[i, cv2.CC_STAT_AREA])
+                cu, cv_ = float(c_m[i][0]), float(c_m[i][1])
+                if area >= 1200 and cv_ <= 0.975 * h_img:
+                    moving_cands.append((area, cu, cv_))
+            moving_cands.sort(key=lambda item: -item[0])
+            if moving_cands:
+                pink = np.maximum(pink, pink_low)
+
     jaw_moving_uv = (moving_cands[0][1], moving_cands[0][2]) if moving_cands else None
 
     # Jet-dark object core separates dark wooden pawns (gray < 34) from dark wood squares (~55-75).
+    # Use a gentle (5,5) close rather than (11,11) so neighboring rank pawns do not bridge.
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
     dark = (gray < 34).astype(np.uint8) * 255
     dark[:, : int(0.18 * w_img)] = 0
     dark = cv2.bitwise_and(dark, cv2.bitwise_not(cv2.dilate(pink, np.ones((11, 11), np.uint8))))
     dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
-    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
 
     # Widen search vertically across the full dual-claw corridor when both claws are visible;
     # keep lower-frame exclusion when only the fixed claw is visible (e.g., wide-open 21 deg hover
@@ -1343,7 +1373,7 @@ def detect_wrist_jaw_and_target(
     ref_u = ju + float(pocket_rel[0])
     ref_v = jv + float(pocket_rel[1])
 
-    n_d, _, st_d, c_d = cv2.connectedComponentsWithStats(roi_mask)
+    n_d, labels_d, st_d, c_d = cv2.connectedComponentsWithStats(roi_mask)
     best_tgt: tuple[float, int, float, float] | None = None
     for i in range(1, n_d):
         area = int(st_d[i, cv2.CC_STAT_AREA])
@@ -1353,10 +1383,52 @@ def detect_wrist_jaw_and_target(
         bh = int(st_d[i, cv2.CC_STAT_HEIGHT])
         if area < int(min_target_area_px) or area > int(max_target_area_px):
             continue
-        # Reject wide dark board-border strips hugging the top/right edge of the ROI
+        # Progressive distance-transform core split separates adjacent rank pawns bridged by
+        # narrow dark-square shadows BEFORE applying single-object width filters.
+        comp_mask = (labels_d == i).astype(np.uint8) * 255
+        valid_cores: list[tuple[int, float, float]] = []
+        if bw > 310 or area > 55000:
+            dt = cv2.distanceTransform(comp_mask, cv2.DIST_L2, 5)
+            dt_max = float(dt.max())
+            for frac in (0.55, 0.62, 0.68):
+                thr = max(24.0, frac * dt_max)
+                cores = (dt >= thr).astype(np.uint8) * 255
+                nc, _, cst, cc = cv2.connectedComponentsWithStats(cores)
+                vc = [
+                    (int(cst[k, cv2.CC_STAT_AREA]), float(cc[k][0]), float(cc[k][1]))
+                    for k in range(1, nc)
+                    if int(cst[k, cv2.CC_STAT_AREA]) >= 350
+                ]
+                vc.sort(key=lambda item: -item[0])
+                kept: list[tuple[int, float, float]] = []
+                for item in vc:
+                    if all(np.hypot(item[1] - k[1], item[2] - k[2]) >= 110.0 for k in kept):
+                        kept.append(item)
+                if len(kept) >= 2:
+                    valid_cores = kept
+                    break
+
+        if len(valid_cores) >= 2:
+            ys, xs = np.where(comp_mask > 0)
+            dists = np.stack(
+                [(xs - cu_c) ** 2 + (ys - cv_c) ** 2 for _, cu_c, cv_c in valid_cores], axis=0
+            )
+            owner = np.argmin(dists, axis=0)
+            for k in range(len(valid_cores)):
+                m_k = owner == k
+                ak = int(np.sum(m_k))
+                if ak < int(min_target_area_px):
+                    continue
+                cu, cv_ = float(xs[m_k].mean()), float(ys[m_k].mean())
+                dist = float(np.hypot(cu - ref_u, cv_ - ref_v))
+                if best_tgt is None or dist < best_tgt[0]:
+                    best_tgt = (dist, ak, cu, cv_)
+            continue
+
+        # Reject wide dark board-border strips hugging the top edge of the ROI
         if bw > max_dim_px or bh > max_dim_px:
             continue
-        if jaw_moving_uv is not None and by <= v_lo + 2 and bw >= 370 and bh <= 250:
+        if jaw_moving_uv is not None and by <= v_lo + 2 and bw >= 400 and bh <= 235:
             continue
         cu, cv_ = float(c_d[i][0]), float(c_d[i][1])
         dist = float(np.hypot(cu - ref_u, cv_ - ref_v))

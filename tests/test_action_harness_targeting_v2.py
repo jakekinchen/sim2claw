@@ -668,6 +668,46 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
     assert fr2_ret is not None
     assert detect_wrist_grasp_retention(_orient_camera_frame("innomaker_312", fr2_ret)).object_retained is False
 
+    # 4. Live evening merged-pawn regression (in_place_benchmark_c2_20261211_1743):
+    #    both fixed & shaded moving claws detected, and touching d2+c2 pawns split cleanly onto c2!
+    live_dir = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "in_place_benchmark_c2_20261211_1743"
+    if (live_dir / "live_session" / "receipt.json").is_file():
+        ls_l = json.loads((live_dir / "live_session" / "receipt.json").read_text(encoding="utf-8"))
+        rows_l = [
+            json.loads(ln)
+            for ln in (live_dir / "live_session" / "telemetry.jsonl").read_text().splitlines()
+            if ln.strip()
+        ]
+        sr_l0 = [r for r in rows_l if r.get("phase") == "wrist_ibvs_dwell_a0_i0_hold"][-1]
+        fr_l0, _, _ = extract_frame_nearest_host_s(
+            Path(ls_l["camera_bundle"]) / "innomaker_312", float(sr_l0["host_monotonic_s"])
+        )
+        assert fr_l0 is not None
+        obs_l0 = detect_wrist_jaw_and_target(
+            _orient_camera_frame("innomaker_312", fr_l0),
+            observed_monotonic_s=100.0,
+            dwell_elapsed_s=0.40,
+            expected_rel_uv=(350.8, 10.6),
+        )
+        assert obs_l0.abstention_reason is None
+        assert obs_l0.jaw_moving_uv is not None
+        assert obs_l0.target_uv is not None and 970.0 <= obs_l0.target_uv[0] <= 1030.0
+        fk_l0 = kin.fk(sr_l0["measured_deg"])
+        j_l0 = compute_jaw_frame_wrist_jacobian(fk_l0["jaw_open_axis"][:2])
+        _, dec_l0 = compute_wrist_ibvs_decision(
+            anchor_target_m=[-0.04823, 0.65100, 0.8230],
+            current_target_m=[-0.04823, 0.65100, 0.8230],
+            obs=obs_l0,
+            expected_rel_uv=(350.8, 10.6),
+            jacobian_xy_m_per_px=j_l0,
+            expected_calibration_sha256=cal_sha,
+            now_monotonic_s=100.1,
+            policy=pol,
+        )
+        assert dec_l0.action == "apply_correction"
+        # Cleanly trims purely forward (+Y) onto c2 without sideways (-X) drift into d2 gap!
+        assert abs(dec_l0.delta_xyz_m[0]) < 0.0025 and dec_l0.delta_xyz_m[1] > 0.006
+
 
 def test_step3_zero_skew_brown_conrady_calibration_and_board_plane(tmp_path: Path) -> None:
     p6_tel = Path(
