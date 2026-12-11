@@ -73,6 +73,14 @@ from ..contracts import (
     sha256_file,
     sha256_of,
 )
+from ..fiducial_calibration import (
+    DynamicCameraExtrinsics,
+    WorkspaceFiducialMap,
+    calibrate_wrist_camera_from_apriltags,
+    check_and_recalibrate_fixed_camera,
+    default_pinhole_intrinsics,
+    make_se3,
+)
 from ..workcell_loader import load_and_verify_workcell
 
 
@@ -126,8 +134,9 @@ def _find_diff_pawn_blob(
     raw = cv2.morphologyEx(
         raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
     )
-    num, _labels, stats, cents = cv2.connectedComponentsWithStats(raw)
+    num, labels, stats, cents = cv2.connectedComponentsWithStats(raw)
     best: dict[str, Any] | None = None
+    best_idx = -1
     for i in range(1, num):
         area = int(stats[i, cv2.CC_STAT_AREA])
         if area < 280 or area > 14000:
@@ -135,6 +144,7 @@ def _find_diff_pawn_blob(
         if best is None or area > best["area"]:
             x, y, bw, bh, _ = stats[i]
             cx, cy = float(cents[i][0]), float(cents[i][1])
+            best_idx = i
             best = {
                 "area": area,
                 "cx": round(cx, 2),
@@ -143,6 +153,20 @@ def _find_diff_pawn_blob(
                 "top_uv": [round(cx, 2), float(y)],
                 "bot_uv": [round(cx, 2), float(y + bh)],
             }
+    if best is not None and best_idx > 0:
+        # Refine base & top contact pixels to the actual dark-wood pawn silhouette
+        # (suppressing diffuse board shadows that inflate bounding-box stereo reprojection error).
+        g_target = g0 if mode == "removed" else g1_adj
+        blob_mask = labels == best_idx
+        dark_core = blob_mask & (g_target < 68.0)
+        ys, xs = np.where(dark_core if int(np.sum(dark_core)) >= 180 else blob_mask)
+        if len(ys) > 0:
+            v_bot = float(ys.max())
+            v_top = float(ys.min())
+            u_bot = float(xs[ys >= v_bot - 5.0].mean())
+            u_top = float(xs[ys <= v_top + 6.0].mean())
+            best["bot_uv"] = [round(u_bot, 2), round(v_bot, 2)]
+            best["top_uv"] = [round(u_top, 2), round(v_top, 2)]
     return best
 
 
@@ -228,18 +252,44 @@ def measure_independent_pawn_placement(
 
     start_bot: np.ndarray | None = None
     end_bot: np.ndarray | None = None
+    position_sources: dict[str, str] = {}
     if b_ov_rem is not None and b_833_rem is not None:
-        start_bot, rp_s = cal.triangulate(b_ov_rem["bot_uv"], b_833_rem["bot_uv"])
-        result["start_xyz_m"] = [round(float(v), 5) for v in start_bot]
+        start_tri, rp_s = cal.triangulate(b_ov_rem["bot_uv"], b_833_rem["bot_uv"])
         result["stereo_reproj_px"]["start_bot"] = round(float(rp_s), 2)
+        if rp_s > 10.0:
+            # Match detect_dark_pawns_epipolar's waist-center ray-plane intersection (~9 px above base rim
+            # at 15.5 mm grasp waist height) to remove front-rim perspective bias on the 9.5 mm base radius.
+            uv_w = [b_ov_rem["bot_uv"][0], b_ov_rem["bot_uv"][1] - 9.0]
+            start_bot = cal.intersect_board("logitech_overhead", uv_w, height_above_board_m=0.0155)
+            start_bot[2] = float(cal.board_top_z_m)
+            position_sources["start"] = "overhead_board_plane_fallback"
+        else:
+            start_bot = start_tri
+            position_sources["start"] = "stereo_triangulated"
+    elif b_ov_rem is not None:
+        uv_w = [b_ov_rem["bot_uv"][0], b_ov_rem["bot_uv"][1] - 9.0]
+        start_bot = cal.intersect_board("logitech_overhead", uv_w, height_above_board_m=0.0155)
+        start_bot[2] = float(cal.board_top_z_m)
+        position_sources["start"] = "overhead_board_plane_single_cam_side833_unmatched"
+
+    if start_bot is not None:
+        result["start_xyz_m"] = [round(float(v), 5) for v in start_bot]
         result["start_offset_from_pick_target_mm"] = round(
             float(np.linalg.norm(start_bot[:2] - pick_xy) * 1000.0), 2
         )
 
     if b_ov_add is not None and b_833_add is not None:
-        end_bot, rp_eb = cal.triangulate(b_ov_add["bot_uv"], b_833_add["bot_uv"])
+        end_tri, rp_eb = cal.triangulate(b_ov_add["bot_uv"], b_833_add["bot_uv"])
         end_top, rp_et = cal.triangulate(b_ov_add["top_uv"], b_833_add["top_uv"])
-        h_mm = float((end_top[2] - end_bot[2]) * 1000.0)
+        if rp_eb > 10.0:
+            uv_w = [b_ov_add["bot_uv"][0], b_ov_add["bot_uv"][1] - 9.0]
+            end_bot = cal.intersect_board("logitech_overhead", uv_w, height_above_board_m=0.0155)
+            end_bot[2] = float(cal.board_top_z_m)
+            position_sources["end"] = "overhead_board_plane_fallback"
+        else:
+            end_bot = end_tri
+            position_sources["end"] = "stereo_triangulated"
+        h_mm = float((end_top[2] - end_tri[2]) * 1000.0)
         err_mm = float(np.linalg.norm(end_bot[:2] - place_xy) * 1000.0)
         result["moved_detected"] = True
         result["end_xyz_m"] = [round(float(v), 5) for v in end_bot]
@@ -249,6 +299,7 @@ def measure_independent_pawn_placement(
         result["upright"] = bool(h_mm >= 26.0 and b_833_add["bbox"][3] >= b_833_add["bbox"][2] * 1.15)
         result["stereo_reproj_px"]["end_bot"] = round(float(rp_eb), 2)
         result["stereo_reproj_px"]["end_top"] = round(float(rp_et), 2)
+        result["position_sources"] = position_sources
         if start_bot is not None:
             result["displacement_mm"] = round(
                 float(np.linalg.norm(end_bot[:2] - start_bot[:2]) * 1000.0), 2
@@ -257,8 +308,28 @@ def measure_independent_pawn_placement(
             f"Stereo pawn move detected: end_err={err_mm:.1f} mm, height={h_mm:.1f} mm, "
             f"upright={result['upright']}."
         )
+    elif b_ov_add is not None:
+        end_bot = cal.intersect_board("logitech_overhead", b_ov_add["bot_uv"], height_above_board_m=0.0)
+        position_sources["end"] = "overhead_board_plane_single_cam_side833_unmatched"
+        err_mm = float(np.linalg.norm(end_bot[:2] - place_xy) * 1000.0)
+        result["method"] = "overhead_board_plane_single_cam_side833_unmatched"
+        result["moved_detected"] = True
+        result["end_xyz_m"] = [round(float(v), 5) for v in end_bot]
+        result["placement_error_mm"] = round(err_mm, 2)
+        result["end_height_mm"] = None
+        result["upright"] = bool(b_ov_add["bbox"][3] >= 35 and b_ov_add["bbox"][3] >= b_ov_add["bbox"][2] * 1.15)
+        result["position_sources"] = position_sources
+        if start_bot is not None:
+            result["displacement_mm"] = round(
+                float(np.linalg.norm(end_bot[:2] - start_bot[:2]) * 1000.0), 2
+            )
+        result["notes"] = (
+            f"Overhead calibrated board-plane move detected (side-833 shifted/unmatched): "
+            f"end_err={err_mm:.1f} mm, upright_ov_est={result['upright']}."
+        )
     else:
         result["moved_detected"] = False
+        result["position_sources"] = position_sources
         result["notes"] = "No significant pawn displacement detected between before and after frames."
 
     if out_proof_path is not None:
@@ -401,6 +472,11 @@ class SO101PhysicalBenchAdapter:
         enable_pre_trial_localization: bool = True,
         apply_pre_trial_localization: bool | None = None,
         enable_retry_retrack: bool = True,
+        fiducial_map_path: Path | None = None,
+        fiducial_map: WorkspaceFiducialMap | None = None,
+        wrist_intrinsics_K: np.ndarray | None = None,
+        wrist_dist_coeffs: Sequence[float] | np.ndarray | None = None,
+        T_gripper_cam_prior: np.ndarray | None = None,
         session_factory: Callable[..., Any] = LiveSession,
         live_session_kwargs: Mapping[str, Any] | None = None,
         now_utc: str | None = None,
@@ -428,6 +504,26 @@ class SO101PhysicalBenchAdapter:
         self.enable_pre_trial_localization = bool(enable_pre_trial_localization)
         self.apply_pre_trial_localization = apply_pre_trial_localization
         self.enable_retry_retrack = bool(enable_retry_retrack)
+        self.fiducial_map_path = None if fiducial_map_path is None else Path(fiducial_map_path)
+        self._fiducial_map: WorkspaceFiducialMap | None = fiducial_map
+        if self._fiducial_map is None and self.fiducial_map_path is not None and self.fiducial_map_path.is_file():
+            self._fiducial_map = WorkspaceFiducialMap.load(self.fiducial_map_path)
+        if wrist_intrinsics_K is not None:
+            self._wrist_K = np.asarray(wrist_intrinsics_K, dtype=np.float64).reshape(3, 3)
+            self._wrist_dist = (
+                np.zeros(5, dtype=np.float64)
+                if wrist_dist_coeffs is None
+                else np.asarray(wrist_dist_coeffs, dtype=np.float64).reshape(-1)
+            )
+        else:
+            self._wrist_K, self._wrist_dist = default_pinhole_intrinsics()
+        self._T_gripper_cam_prior = (
+            None
+            if T_gripper_cam_prior is None
+            else np.asarray(T_gripper_cam_prior, dtype=np.float64).reshape(4, 4)
+        )
+        self._fixed_camera_drift_reports: dict[str, dict[str, Any]] = {}
+        self._dynamic_wrist_extrinsics: list[DynamicCameraExtrinsics] = []
         self._session_factory = session_factory
         self._live_session_kwargs = dict(live_session_kwargs or {})
         self._now_utc = now_utc
@@ -937,6 +1033,32 @@ class SO101PhysicalBenchAdapter:
         self._post_grasp_verification = None
 
         now_mono = time.monotonic()
+        # Optional pre-trial fixed-camera AprilTag drift audit & dynamic re-anchoring
+        if (
+            self._fiducial_map is not None
+            and self._cam_cal is not None
+            and "logitech_overhead" in self._before_frames
+            and "logitech_overhead" in self._cam_cal.projections
+        ):
+            ov_K, ov_dist = default_pinhole_intrinsics(
+                width=int(self._before_frames["logitech_overhead"].shape[1]),
+                height=int(self._before_frames["logitech_overhead"].shape[0]),
+                hfov_deg=70.4,
+            )
+            drift_rep = check_and_recalibrate_fixed_camera(
+                self._before_frames["logitech_overhead"],
+                camera_id="logitech_overhead",
+                P_current_3x4=self._cam_cal.projections["logitech_overhead"],
+                K=ov_K,
+                dist_coeffs=ov_dist,
+                fiducial_map=self._fiducial_map,
+            )
+            self._fixed_camera_drift_reports["logitech_overhead"] = drift_rep
+            if drift_rep.get("status") == "recalibrated" and drift_rep.get("P_updated_3x4") is not None:
+                self._cam_cal.projections["logitech_overhead"] = np.asarray(
+                    drift_rep["P_updated_3x4"], dtype=np.float64
+                )
+
         if (
             self.enable_pre_trial_localization
             and self._cam_cal is not None
@@ -1088,13 +1210,43 @@ class SO101PhysicalBenchAdapter:
                     else f"servo_settle_a{attempt}_i{iter_i}"
                 )
                 self._safe_move(hold_lbl, None, hold_s=0.20)
+                snap_cams = (
+                    ("logitech_overhead", "innomaker_833", "innomaker_312")
+                    if self._fiducial_map is not None
+                    else ("logitech_overhead", "innomaker_833")
+                )
                 snaps = sess.snapshot_live(
-                    cams=("logitech_overhead", "innomaker_833"),
+                    cams=snap_cams,
                     min_host_s=t_probe,
                     wait_timeout_s=0.55,
                 )
                 now_mono = time.monotonic()
                 fk_now = sess.kin.fk(sess.measured_deg)
+                # Online dynamic AprilTag hand-eye recalibration for rubber-band wrist camera
+                if (
+                    self._fiducial_map is not None
+                    and "innomaker_312" in snaps
+                    and snaps["innomaker_312"].get("image") is not None
+                    and "jaw_xmat_3x3" in fk_now
+                ):
+                    T_wg = make_se3(
+                        np.asarray(fk_now["jaw_xmat_3x3"], dtype=np.float64),
+                        np.asarray(fk_now["jaw_xyz_m"], dtype=np.float64),
+                    )
+                    dyn_wrist = calibrate_wrist_camera_from_apriltags(
+                        snaps["innomaker_312"]["image"],
+                        camera_id="innomaker_312",
+                        parent_link_frame="left_gripper",
+                        T_world_parent_4x4=T_wg,
+                        fiducial_map=self._fiducial_map,
+                        K=self._wrist_K,
+                        dist_coeffs=self._wrist_dist,
+                        T_parent_cam_prior=self._T_gripper_cam_prior,
+                        observed_monotonic_s=float(snaps["innomaker_312"].get("host_monotonic_s") or now_mono),
+                    )
+                    self._dynamic_wrist_extrinsics.append(dyn_wrist)
+                    if dyn_wrist.valid and dyn_wrist.T_parent_cam_4x4 is not None:
+                        self._T_gripper_cam_prior = np.asarray(dyn_wrist.T_parent_cam_4x4, dtype=np.float64)
                 open_mid_fk = 0.5 * (
                     np.asarray(fk_now["fixed_tip_xyz_m"], dtype=np.float64)
                     + np.asarray(fk_now["moving_tip_xyz_m"], dtype=np.float64)
@@ -1741,6 +1893,25 @@ class SO101PhysicalBenchAdapter:
                     encoding="utf-8",
                 )
 
+            if self._fixed_camera_drift_reports or self._dynamic_wrist_extrinsics:
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                (self.out_dir / "dynamic_camera_calibration.json").write_text(
+                    json.dumps(
+                        {
+                            "fiducial_map_sha256": (
+                                None if self._fiducial_map is None else self._fiducial_map.map_sha256
+                            ),
+                            "fixed_camera_drift_reports": self._fixed_camera_drift_reports,
+                            "wrist_camera_recalibrations": [
+                                ext.to_json() for ext in self._dynamic_wrist_extrinsics
+                            ],
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
             if self._pre_servo_health is not None or self._post_servo_health is not None:
                 (self.out_dir / "servo_health.json").write_text(
                     json.dumps(

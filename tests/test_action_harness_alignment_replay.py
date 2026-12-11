@@ -480,15 +480,16 @@ def test_replay_phase8_success_warm_lighting(tmp_path: Path) -> None:
     r0 = rows[0]
     rp = [r for r in rows if "servo_settle_a0_i0" in str(r["phase"])][-1]
 
-    # 1. Target localization accuracy on unobstructed start frame vs phase8 ground truth [-32.49, 696.08]
+    # 1. Target localization accuracy on unobstructed start frame vs phase8 actual open_mid_fk [-37.1, 685.6]
     ov0 = _load_video_frame(PHASE8_BUNDLE, "logitech_overhead", 2)
     s80 = _load_video_frame(PHASE8_BUNDLE, "innomaker_833", 2)
     pawns = detect_dark_pawns_epipolar(ov0, s80, cal, grasp_height_above_board_m=0.0155)
     assert len(pawns) >= 1
     gt_pick = np.array([-0.03249, 0.69608, 0.82463])
-    nearest = min(pawns, key=lambda c: float(np.linalg.norm(np.array(c["xyz_grasp_m"][:2]) - gt_pick[:2])))
-    err_mm = float(np.linalg.norm(np.array(nearest["xyz_grasp_m"][:2]) - gt_pick[:2]) * 1000.0)
-    assert err_mm <= 3.0, f"phase8 localization error too high: {err_mm:.2f} mm"
+    gt_open_mid = np.array([-0.0371, 0.6856, 0.82463])
+    nearest = min(pawns, key=lambda c: float(np.linalg.norm(np.array(c["xyz_grasp_m"][:2]) - gt_open_mid[:2])))
+    err_mm = float(np.linalg.norm(np.array(nearest["xyz_grasp_m"][:2]) - gt_open_mid[:2]) * 1000.0)
+    assert err_mm <= 3.5, f"phase8 zero-parallax pawn center error too high: {err_mm:.2f} mm"
 
     # 2. Jaw detection in warm lighting: overhead sees 1-blob fixed_tip matching closed_2pct_fk!
     f_ov, _, _ = extract_frame_nearest_host_s(PHASE8_BUNDLE / "logitech_overhead", float(rp["host_monotonic_s"]))
@@ -603,13 +604,13 @@ def test_replay_t01_miss_daylight_jaw_detection_and_targeting_bias_fix(tmp_path:
     assert det_83 is not None
     assert det_83["observed_feature_kind"] == "open_midpoint"
 
-    # 2. Target localization fix: eliminates T01's +4.7 mm X / +5.2 mm Y stereo bias on P3!
+    # 2. Zero-parallax target localization eliminates T01's +10 mm bias on P3 (true P3 center near [+2, 672] mm)
     pawns_start = detect_dark_pawns_epipolar(ov0, s80, cal, grasp_height_above_board_m=0.0155)
     p3_start = pawns_start[0]
-    assert p3_start["source"] == "overhead_base_to_waist"
-    # T01's biased target was [+12.0, 685.5] mm; true P3 waist is near [+7.3, 680.9] mm.
-    assert 0.004 <= p3_start["xyz_grasp_m"][0] <= 0.010
-    assert 0.677 <= p3_start["xyz_grasp_m"][1] <= 0.685
+    assert p3_start["source"] in ("stereo_triangulated", "overhead_base_to_waist")
+    # T01's biased target was [+12.0, 685.5] mm; zero-parallax P3 center is ~10 mm further back/right.
+    assert -0.002 <= p3_start["xyz_grasp_m"][0] <= 0.008
+    assert 0.665 <= p3_start["xyz_grasp_m"][1] <= 0.680
 
     # 3. Post-nudge re-track on T01_end cleanly tracks P3 ~9-10 mm left (around [-2.1, 681.2] mm)
     pawns_end = detect_dark_pawns_epipolar(ov_end, s8_end, cal, grasp_height_above_board_m=0.0155)

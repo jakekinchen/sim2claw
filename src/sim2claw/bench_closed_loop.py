@@ -488,15 +488,16 @@ def detect_pink_jaw_centroid(
         blobs = _extract_blobs(warm_mask, max_area=3500)
         lighting_branch = "warm_crimson"
         if not blobs:
-            # Branch 2 (cool natural daylight): pink rubber sleeve shifts to higher G/B (~135, 65, 70)
-            # while maintaining strong R-G (> 38), R-B (> 25), and B >= G - 8 (rejecting orange wood).
+            # Branch 2 (cool/bright natural daylight): pink rubber sleeve shifts to higher G/B
+            # (~140, 74, 66-72) while maintaining strong R-G (> 36), R-B (> 24), and B >= G - 16
+            # (rejecting warm orange wood squares where B << G and neutral gray scale).
             day_mask = (
                 (r > 95.0)
-                & ((r - g) > 38.0)
-                & (r > 1.55 * (g + 4.0))
-                & (b >= g - 8.0)
-                & ((r - b) > 25.0)
-                & (g < 105.0)
+                & ((r - g) > 36.0)
+                & (r > 1.50 * (g + 4.0))
+                & (b >= g - 16.0)
+                & ((r - b) > 24.0)
+                & (g < 120.0)
             ).astype(np.uint8) * 255
             if roi_center is None:
                 day_mask[:, :580] = 0
@@ -550,7 +551,9 @@ def detect_pink_jaw_centroid(
         feature_kind = "fixed_tip"
     else:
         feature_kind = "single_tip"
-    confidence = round(float(min(1.0, total_area / 900.0)), 4)
+    # Overhead sees a single compact pink tip (~220-750 px); side-833 sees two larger tips (~900-4500 px).
+    area_norm = 450.0 if cam == "logitech_overhead" else 900.0
+    confidence = round(float(min(1.0, total_area / area_norm)), 4)
 
     return {
         "u": u_mid,
@@ -608,11 +611,18 @@ def detect_dark_pawns_epipolar(
         v_bot = float(ys.max())
         u_bot = float(xs[ys >= v_bot - 6].mean())
         uv_ov_base = np.array([u_bot, v_bot], dtype=np.float64)
-        # Grasp waist sits ~9 px up from base edge along pawn axis in overhead view
-        uv_ov_waist = np.array([u_bot, v_bot - 9.0], dtype=np.float64)
-        xyz_waist = cal.intersect_board(
-            "logitech_overhead", uv_ov_waist, height_above_board_m=grasp_height_above_board_m
+        # Zero-parallax vertical pawn axis intersection: blob centroid (cx, cy) corresponds to
+        # pawn mid-height (~0.5 * pawn_height_m above board_top_z_m); projecting the resulting
+        # vertical axis at grasp_height_above_board_m eliminates overhead Z-ray parallax bias.
+        uv_ov_cent = np.array([float(centroids[i][0]), float(centroids[i][1])], dtype=np.float64)
+        xyz_mid = cal.intersect_board(
+            "logitech_overhead", uv_ov_cent, height_above_board_m=0.5 * float(pawn_height_m)
         )
+        xyz_waist = np.array(
+            [xyz_mid[0], xyz_mid[1], cal.board_top_z_m + grasp_height_above_board_m],
+            dtype=np.float64,
+        )
+        uv_ov_waist = cal.project("logitech_overhead", xyz_waist)
 
         # Project expected 833 silhouette column around xyz_waist (head top to base)
         uv833_top = cal.project("innomaker_833", [xyz_waist[0], xyz_waist[1], cal.board_top_z_m + pawn_height_m])
@@ -1323,7 +1333,30 @@ class LiveSession:
                 cmd = desired.copy()
 
             cmd = np.clip(cmd, self._lower, self._upper)
-            self._route.check_observation(cmd)
+            try:
+                self._route.check_observation(cmd)
+            except ValueError:
+                # If uncompensated desired pose is strictly SyncRoute-safe (e.g. entering folded
+                # park_rest where feedforward/lead would overshoot into housing clearance), cleanly
+                # attenuate ONLY the feedforward offset to the largest safe alpha in [0, 1] without
+                # ever relaxing SyncRoute clearance. If desired itself is unsafe, re-raise fail-closed.
+                if self._ff is None:
+                    raise
+                self._route.check_observation(desired)
+                lo_a, hi_a = 0.0, 1.0
+                safe_cmd = desired.copy()
+                delta_ff = cmd - desired
+                for _ in range(10):
+                    mid_a = 0.5 * (lo_a + hi_a)
+                    cand = np.clip(desired + mid_a * delta_ff, self._lower, self._upper)
+                    try:
+                        self._route.check_observation(cand)
+                        safe_cmd = cand
+                        lo_a = mid_a
+                    except ValueError:
+                        hi_a = mid_a
+                cmd = safe_cmd
+                self.ff_route_attenuated_steps = getattr(self, "ff_route_attenuated_steps", 0) + 1
 
             elapsed = self._step_k * self.dt
             self._gateway.leader.set_target(cmd)
