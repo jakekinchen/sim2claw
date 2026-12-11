@@ -24,6 +24,11 @@ from typing import Any, Callable, Mapping, Sequence
 import cv2
 import numpy as np
 
+from .action_harness.contracts import sha256_file, sha256_of
+from .action_harness.workcell_loader import (
+    load_and_verify_workcell,
+    verify_world_bundle_dir,
+)
 from .digital_follower import (
     CONTROL_HZ,
     ROOT,
@@ -38,6 +43,8 @@ from .physical_gateway import (
     shortest_delta_degrees,
 )
 from .robot_bench import (
+    DEFAULT_CALIBRATION_PATH,
+    DEFAULT_MASS_PROFILE_INNOMAKER,
     DEFAULT_SYSID_V2_MODEL,
     RobotKinematics,
     SysIDv2Feedforward,
@@ -271,6 +278,7 @@ class BenchCameraCalibration:
     bundle_path: str | None = None
     num_points: int = 0
     notes: str = ""
+    source_path: str | None = None
 
     def project(self, cam: str, xyz_m: Sequence[float]) -> np.ndarray:
         return project_points(self.projections[cam], np.asarray(xyz_m, dtype=np.float64))
@@ -372,7 +380,8 @@ class BenchCameraCalibration:
 
     @classmethod
     def load(cls, path: Path = DEFAULT_BENCH_CAM_CAL) -> "BenchCameraCalibration":
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        resolved = Path(path).resolve()
+        data = json.loads(resolved.read_text(encoding="utf-8"))
         return cls(
             projections={k: np.asarray(v, dtype=np.float64) for k, v in data["projections"].items()},
             board_top_z_m=float(data["board_top_z_m"]),
@@ -382,6 +391,7 @@ class BenchCameraCalibration:
             bundle_path=data.get("bundle_path"),
             num_points=int(data.get("num_points", 0)),
             notes=str(data.get("notes", "")),
+            source_path=str(resolved),
         )
 
 
@@ -863,6 +873,11 @@ class LiveSession:
         *,
         use_sysid_v2: bool = True,
         sysid_model_path: Path = DEFAULT_SYSID_V2_MODEL,
+        strict_calibrated: bool = True,
+        cam_cal_path: Path | None = None,
+        workcell_path: Path | None = None,
+        world_bundle_dir: Path | None = None,
+        controller_id: str = "so101_closed_loop_pinch_v1",
         record_cameras: bool = True,
         camera_ready_timeout_s: float = 35.0,
         control_hz: float = CONTROL_HZ,
@@ -881,8 +896,13 @@ class LiveSession:
     ) -> None:
         self.out_dir = Path(out_dir)
         self.out_dir.mkdir(parents=True, exist_ok=True)
-        self.use_sysid_v2 = use_sysid_v2
+        self.use_sysid_v2 = bool(use_sysid_v2)
         self.sysid_model_path = Path(sysid_model_path)
+        self.strict_calibrated = bool(strict_calibrated)
+        self.cam_cal_path = None if cam_cal_path is None else Path(cam_cal_path)
+        self.workcell_path = None if workcell_path is None else Path(workcell_path)
+        self.world_bundle_dir = None if world_bundle_dir is None else Path(world_bundle_dir)
+        self.controller_id = str(controller_id)
         self.record_cameras = record_cameras
         self.camera_ready_timeout_s = camera_ready_timeout_s
         self.control_hz = float(control_hz)
@@ -911,6 +931,11 @@ class LiveSession:
         self.registration: dict[str, Any] | None = None
         self.release: dict[str, Any] | None = None
         self.receipt: dict[str, Any] | None = None
+        self._sysid_model_sha256: str | None = None
+        self._sysid_fallback_reason: str | None = None
+        self._calibrations_provenance: dict[str, dict[str, Any]] = {}
+        self._workcell_info: dict[str, Any] | None = None
+        self._world_bundle_info: dict[str, Any] | None = None
 
         self._excl_cm = None
         self._capture = None
@@ -955,13 +980,124 @@ class LiveSession:
             )
 
     def __enter__(self) -> "LiveSession":
+        # Fail-closed prerequisite checks BEFORE opening any exclusive lock, camera, or serial port.
+        self._ff = None
+        self._sysid_model_sha256 = None
+        self._sysid_fallback_reason = None
+        if self.use_sysid_v2:
+            if not self.sysid_model_path.is_file():
+                if self.strict_calibrated:
+                    raise FileNotFoundError(
+                        f"SysID v2 actuator model required (use_sysid_v2=True, strict_calibrated=True) "
+                        f"but missing at: {self.sysid_model_path}"
+                    )
+                self._sysid_fallback_reason = f"missing_model_file:{self.sysid_model_path}"
+            else:
+                try:
+                    self._ff = SysIDv2Feedforward.from_json(self.sysid_model_path)
+                    self._sysid_model_sha256 = sha256_file(self.sysid_model_path)
+                except Exception as exc:
+                    if self.strict_calibrated:
+                        raise ValueError(
+                            f"Failed to load SysID v2 actuator model at {self.sysid_model_path}: {exc}"
+                        ) from exc
+                    self._ff = None
+                    self._sysid_fallback_reason = f"load_error:{type(exc).__name__}:{exc}"
+
+        # Verify optional workcell description & world bundle freshness fail-closed.
+        self._workcell_info = None
+        self._world_bundle_info = None
+        if self.workcell_path is not None:
+            wc_payload, bundle_info, _ = load_and_verify_workcell(
+                self.workcell_path,
+                bundle_dir_override=self.world_bundle_dir,
+                strict_calibrated=self.strict_calibrated,
+            )
+            self._workcell_info = {
+                "workcell_id": str(wc_payload["workcell_id"]),
+                "workcell_sha256": str(wc_payload["workcell_sha256"]),
+                "path": str(self.workcell_path.resolve()),
+            }
+            self._world_bundle_info = {
+                "world_id": str(bundle_info["world_id"]),
+                "bundle_sha256": str(bundle_info["bundle_sha256"]),
+                "compiled_mjb_sha256": bundle_info.get("compiled_mjb_sha256"),
+                "is_stale": bool(bundle_info["is_stale"]),
+            }
+        elif self.world_bundle_dir is not None:
+            bundle_info = verify_world_bundle_dir(self.world_bundle_dir)
+            self._world_bundle_info = {
+                "world_id": str(bundle_info["world_id"]),
+                "bundle_sha256": str(bundle_info["bundle_sha256"]),
+                "compiled_mjb_sha256": bundle_info.get("compiled_mjb_sha256"),
+                "is_stale": bool(bundle_info["is_stale"]),
+            }
+
+        # Hash bench camera calibration if bound; fail closed when missing under strict_calibrated.
+        if self.cam_cal_path is not None:
+            if not self.cam_cal_path.is_file():
+                if self.strict_calibrated:
+                    raise FileNotFoundError(
+                        f"Bench camera calibration file missing at: {self.cam_cal_path}"
+                    )
+                bench_cam_cal_info = {
+                    "path": str(self.cam_cal_path),
+                    "sha256": None,
+                    "status": "missing",
+                }
+            else:
+                bench_cam_cal_info = {
+                    "path": str(self.cam_cal_path.resolve()),
+                    "sha256": sha256_file(self.cam_cal_path),
+                    "status": "verified",
+                }
+        else:
+            bench_cam_cal_info = {
+                "path": None,
+                "sha256": None,
+                "status": "not_bound",
+            }
+
+        if self._cal_override is not None:
+            motor_cal_info = {
+                "path": None,
+                "sha256": sha256_of(dict(self._cal_override)),
+                "status": "injected_override",
+            }
+        elif DEFAULT_CALIBRATION_PATH.is_file():
+            motor_cal_info = {
+                "path": str(DEFAULT_CALIBRATION_PATH),
+                "sha256": sha256_file(DEFAULT_CALIBRATION_PATH),
+                "status": "verified",
+            }
+        else:
+            if self.strict_calibrated:
+                raise FileNotFoundError(
+                    f"Follower motor calibration missing at: {DEFAULT_CALIBRATION_PATH}"
+                )
+            motor_cal_info = {
+                "path": str(DEFAULT_CALIBRATION_PATH),
+                "sha256": None,
+                "status": "missing",
+            }
+
+        mass_profile_info = {
+            "path": str(DEFAULT_MASS_PROFILE_INNOMAKER),
+            "sha256": (
+                sha256_file(DEFAULT_MASS_PROFILE_INNOMAKER)
+                if DEFAULT_MASS_PROFILE_INNOMAKER.is_file()
+                else None
+            ),
+            "status": "verified" if DEFAULT_MASS_PROFILE_INNOMAKER.is_file() else "missing",
+        }
+        self._calibrations_provenance = {
+            "motor_eeprom": motor_cal_info,
+            "bench_cameras": bench_cam_cal_info,
+            "mass_profile": mass_profile_info,
+        }
+
         if self.record_cameras:
             ensure_live_camera_helper_env()
-        self._ff = (
-            SysIDv2Feedforward.from_json(self.sysid_model_path)
-            if (self.use_sysid_v2 and self.sysid_model_path.exists())
-            else None
-        )
         self._excl_cm = self.exclusive_ctx(ROOT)
         self._excl_cm.__enter__()
         try:
@@ -1180,6 +1316,7 @@ class LiveSession:
                     self.grip_events.append(seg_grip_event)
 
             fk_now = self.kin.fk(self._measured)
+            ff_offset_deg = (cmd - desired).tolist() if self._ff is not None else [0.0] * 6
             row = {
                 "step": self._step_k,
                 "t": elapsed,
@@ -1189,6 +1326,8 @@ class LiveSession:
                 "command_deg": sent.tolist(),
                 "measured_deg": self._measured.tolist(),
                 "desired_minus_measured_deg": (desired - self._measured).tolist(),
+                "sysid_active": bool(self._ff is not None),
+                "ff_offset_deg": ff_offset_deg,
                 "jaw_xyz_m": fk_now["jaw_xyz_m"],
                 "jaw_above_board_mm": fk_now["jaw_above_board_mm"],
                 "current_raw": sample.get("available_motor_current_raw"),
@@ -1327,6 +1466,55 @@ class LiveSession:
                 "per_joint_max_abs_deg": [round(float(x), 3) for x in np.max(np.abs(errs), axis=0)],
             }
 
+        controller_settings: dict[str, Any] = {
+            "control_hz": float(self.control_hz),
+            "body_excursion_limit_deg": float(self.body_excursion_limit_deg),
+            "grip_contact_error_pct": float(self.grip_contact_error_pct),
+            "grip_hold_squeeze_pct": float(self.grip_hold_squeeze_pct),
+            "grip_contact_settle_ticks": int(self.grip_contact_settle_ticks),
+            "grip_progress_epsilon_pct": float(self.grip_progress_epsilon_pct),
+            "grip_contact_current_threshold": float(self.grip_contact_current_threshold),
+            "use_sysid_v2_requested": bool(self.use_sysid_v2),
+            "strict_calibrated": bool(self.strict_calibrated),
+        }
+        if self._ff is not None:
+            controller_settings["sysid_ff"] = {
+                "deadband_gain": self._ff.deadband_gain,
+                "vel_lead_gain": self._ff.vel_lead_gain,
+                "integral_gain": self._ff.integral_gain,
+                "integral_limit_deg": self._ff.integral_limit_deg,
+                "integral_deadband_deg": self._ff.integral_deadband_deg,
+                "max_ff_offset_deg": self._ff.max_ff_offset_deg,
+            }
+        controller_config_sha256 = sha256_of(
+            {
+                "controller_id": self.controller_id,
+                "controller_settings": controller_settings,
+            }
+        )
+        sysid_path_out = str(self.sysid_model_path) if self.use_sysid_v2 else None
+        provenance_block: dict[str, Any] = {
+            "use_sysid_v2_requested": bool(self.use_sysid_v2),
+            "use_sysid_v2_active": bool(self._ff is not None),
+            "sysid_model_path": sysid_path_out,
+            "sysid_model_sha256": self._sysid_model_sha256,
+            "sysid_fallback_reason": self._sysid_fallback_reason,
+            "controller_id": self.controller_id,
+            "controller_settings": controller_settings,
+            "controller_config_sha256": controller_config_sha256,
+            "calibrations": dict(self._calibrations_provenance),
+            "world_bundle": self._world_bundle_info,
+            "workcell": self._workcell_info,
+            "gateway_schema_version": (
+                None if self.registration is None else self.registration.get("schema_version")
+            ),
+            "gateway_shadow_gravity_lag_compensation": (
+                None
+                if self.registration is None
+                else self.registration.get("gravity_lag_compensation")
+            ),
+        }
+
         self.receipt = {
             "schema": "sim2claw.closed_loop_run.v1",
             "proof_class": "physical_robot_bench",
@@ -1338,6 +1526,18 @@ class LiveSession:
                 and (self.release is None or self.release.get("all_off_sampled", False))
             ),
             "errors": self.errors,
+            "use_sysid_v2_requested": bool(self.use_sysid_v2),
+            "use_sysid_v2_active": bool(self._ff is not None),
+            "sysid_model_path": sysid_path_out,
+            "sysid_model_sha256": self._sysid_model_sha256,
+            "sysid_fallback_reason": self._sysid_fallback_reason,
+            "controller_id": self.controller_id,
+            "controller_settings": controller_settings,
+            "controller_config_sha256": controller_config_sha256,
+            "calibrations": dict(self._calibrations_provenance),
+            "world_bundle": self._world_bundle_info,
+            "workcell": self._workcell_info,
+            "provenance": provenance_block,
             "before_passive": self.before_passive,
             "after_passive": self.after_passive,
             "tracking_summary": tracking_summary,
@@ -1361,6 +1561,10 @@ def pick_and_place_closed_loop(
     *,
     out_dir: Path,
     cam_cal: BenchCameraCalibration | None = None,
+    cam_cal_path: Path | None = None,
+    workcell_path: Path | None = None,
+    world_bundle_dir: Path | None = None,
+    strict_calibrated: bool = True,
     target_uv_by_cam: Mapping[str, Sequence[float]] | None = None,
     open_grip_pct: float = 26.0,
     pre_grasp_clearance_m: float = 0.044,
@@ -1389,6 +1593,29 @@ def pick_and_place_closed_loop(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     kwargs = dict(live_session_kwargs or {})
+
+    effective_cam_cal_path: Path | None = (
+        Path(cam_cal_path)
+        if cam_cal_path is not None
+        else (
+            Path(kwargs["cam_cal_path"])
+            if kwargs.get("cam_cal_path") is not None
+            else (
+                Path(cam_cal.source_path)
+                if (cam_cal is not None and cam_cal.source_path is not None)
+                else None
+            )
+        )
+    )
+    if cam_cal is None and effective_cam_cal_path is not None:
+        cam_cal = BenchCameraCalibration.load(effective_cam_cal_path)
+    if effective_cam_cal_path is not None:
+        kwargs["cam_cal_path"] = effective_cam_cal_path
+    if workcell_path is not None:
+        kwargs["workcell_path"] = Path(workcell_path)
+    if world_bundle_dir is not None:
+        kwargs["world_bundle_dir"] = Path(world_bundle_dir)
+    kwargs.setdefault("strict_calibrated", bool(strict_calibrated))
 
     tracked_target = np.asarray(pick_xyz_m, dtype=np.float64).reshape(3).copy()
     cur_pick = tracked_target.copy()

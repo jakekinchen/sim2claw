@@ -38,6 +38,7 @@ import cv2
 import mujoco
 import numpy as np
 
+from .action_harness.contracts import sha256_file, sha256_of
 from .digital_follower import (
     CONTROL_HZ,
     ROOT,
@@ -65,6 +66,9 @@ DEFAULT_SYSID_V2_MODEL = Path(
 )
 DEFAULT_CALIBRATION_PATH = Path.home() / (
     ".cache/huggingface/lerobot/calibration/robots/so_follower/so101_follower.json"
+)
+DEFAULT_MASS_PROFILE_INNOMAKER = (
+    ROOT / "calibration/so101/follower_mass_profile_innomaker_v1.json"
 )
 SYSID_JOINT_ORDER: tuple[str, ...] = (
     "rotation",
@@ -989,6 +993,8 @@ def execute_plan(
     out_dir: Path,
     use_sysid_v2: bool = True,
     sysid_model_path: Path = DEFAULT_SYSID_V2_MODEL,
+    strict_calibrated: bool = True,
+    controller_id: str = "so101_robot_bench_plan_v1",
     record_cameras: bool = True,
     camera_ready_timeout_s: float = 35.0,
     control_hz: float = CONTROL_HZ,
@@ -1019,11 +1025,29 @@ def execute_plan(
     if record_cameras:
         _ensure_camera_helper_env()
 
-    ff = (
-        SysIDv2Feedforward.from_json(sysid_model_path)
-        if (use_sysid_v2 and Path(sysid_model_path).exists())
-        else None
-    )
+    model_path = Path(sysid_model_path)
+    ff: SysIDv2Feedforward | None = None
+    sysid_model_sha256: str | None = None
+    sysid_fallback_reason: str | None = None
+    if use_sysid_v2:
+        if not model_path.is_file():
+            if strict_calibrated:
+                raise FileNotFoundError(
+                    f"SysID v2 actuator model required (use_sysid_v2=True, strict_calibrated=True) "
+                    f"but missing at: {model_path}"
+                )
+            sysid_fallback_reason = f"missing_model_file:{model_path}"
+        else:
+            try:
+                ff = SysIDv2Feedforward.from_json(model_path)
+                sysid_model_sha256 = sha256_file(model_path)
+            except Exception as exc:
+                if strict_calibrated:
+                    raise ValueError(
+                        f"Failed to load SysID v2 actuator model at {model_path}: {exc}"
+                    ) from exc
+                ff = None
+                sysid_fallback_reason = f"load_error:{type(exc).__name__}:{exc}"
 
     telemetry_rows: list[dict[str, Any]] = []
     errors: list[str] = []
@@ -1229,6 +1253,7 @@ def execute_plan(
                             )
 
                     fk_now = kin.fk(measured)
+                    ff_offset_deg = (cmd - desired).tolist() if ff is not None else [0.0] * 6
                     row = {
                         "step": k,
                         "t": elapsed,
@@ -1238,6 +1263,8 @@ def execute_plan(
                         "command_deg": sent.tolist(),
                         "measured_deg": measured.tolist(),
                         "desired_minus_measured_deg": (desired - measured).tolist(),
+                        "sysid_active": bool(ff is not None),
+                        "ff_offset_deg": ff_offset_deg,
                         "jaw_xyz_m": fk_now["jaw_xyz_m"],
                         "jaw_above_board_mm": fk_now["jaw_above_board_mm"],
                         "current_raw": sample.get("available_motor_current_raw"),
@@ -1300,6 +1327,72 @@ def execute_plan(
             "per_joint_max_abs_deg": [round(float(x), 3) for x in np.max(np.abs(errs), axis=0)],
         }
 
+    controller_settings: dict[str, Any] = {
+        "control_hz": float(control_hz),
+        "body_excursion_limit_deg": float(body_excursion_limit_deg),
+        "grip_contact_error_pct": float(grip_contact_error_pct),
+        "grip_hold_squeeze_pct": float(grip_hold_squeeze_pct),
+        "grip_contact_settle_ticks": int(grip_contact_settle_ticks),
+        "grip_progress_epsilon_pct": float(grip_progress_epsilon_pct),
+        "grip_contact_current_threshold": float(grip_contact_current_threshold),
+        "use_sysid_v2_requested": bool(use_sysid_v2),
+        "strict_calibrated": bool(strict_calibrated),
+    }
+    if ff is not None:
+        controller_settings["sysid_ff"] = {
+            "deadband_gain": ff.deadband_gain,
+            "vel_lead_gain": ff.vel_lead_gain,
+            "integral_gain": ff.integral_gain,
+            "integral_limit_deg": ff.integral_limit_deg,
+            "integral_deadband_deg": ff.integral_deadband_deg,
+            "max_ff_offset_deg": ff.max_ff_offset_deg,
+        }
+    controller_config_sha256 = sha256_of(
+        {"controller_id": controller_id, "controller_settings": controller_settings}
+    )
+    motor_cal_info = (
+        {
+            "path": None,
+            "sha256": sha256_of(dict(calibration)),
+            "status": "injected_override",
+        }
+        if calibration is not None
+        else {
+            "path": str(DEFAULT_CALIBRATION_PATH),
+            "sha256": sha256_file(DEFAULT_CALIBRATION_PATH)
+            if DEFAULT_CALIBRATION_PATH.is_file()
+            else None,
+            "status": "verified" if DEFAULT_CALIBRATION_PATH.is_file() else "missing",
+        }
+    )
+    mass_profile_info = {
+        "path": str(DEFAULT_MASS_PROFILE_INNOMAKER),
+        "sha256": (
+            sha256_file(DEFAULT_MASS_PROFILE_INNOMAKER)
+            if DEFAULT_MASS_PROFILE_INNOMAKER.is_file()
+            else None
+        ),
+        "status": "verified" if DEFAULT_MASS_PROFILE_INNOMAKER.is_file() else "missing",
+    }
+    calibrations_prov = {
+        "motor_eeprom": motor_cal_info,
+        "mass_profile": mass_profile_info,
+    }
+    provenance_block = {
+        "use_sysid_v2_requested": bool(use_sysid_v2),
+        "use_sysid_v2_active": bool(ff is not None),
+        "sysid_model_path": str(model_path) if use_sysid_v2 else None,
+        "sysid_model_sha256": sysid_model_sha256,
+        "sysid_fallback_reason": sysid_fallback_reason,
+        "controller_id": controller_id,
+        "controller_settings": controller_settings,
+        "controller_config_sha256": controller_config_sha256,
+        "calibrations": calibrations_prov,
+        "gateway_schema_version": (
+            None if registration is None else registration.get("schema_version")
+        ),
+    }
+
     receipt = {
         "schema": "sim2claw.robot_bench_run.v1",
         "proof_class": "physical_robot_bench",
@@ -1312,6 +1405,16 @@ def execute_plan(
         ),
         "errors": errors,
         "use_sysid_v2": bool(ff is not None),
+        "use_sysid_v2_requested": bool(use_sysid_v2),
+        "use_sysid_v2_active": bool(ff is not None),
+        "sysid_model_path": str(model_path) if use_sysid_v2 else None,
+        "sysid_model_sha256": sysid_model_sha256,
+        "sysid_fallback_reason": sysid_fallback_reason,
+        "controller_id": controller_id,
+        "controller_settings": controller_settings,
+        "controller_config_sha256": controller_config_sha256,
+        "calibrations": calibrations_prov,
+        "provenance": provenance_block,
         "before_passive": before_passive,
         "after_passive": after_passive,
         "preview": {k: v for k, v in preview.items() if k != "compiled"},
