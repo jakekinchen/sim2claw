@@ -118,16 +118,42 @@ class SyncRoute:
             if distance <= 0 and all(
                 self.model.geom_type[g] == mujoco.mjtGeom.mjGEOM_BOX for g in (a, b)
             ):
-                # MuJoCo can return zero for two demonstrably disjoint boxes.
-                # Distance between their enclosing world-aligned boxes is a
-                # lower bound. Overlapping enclosures leave contact in force.
-                extents = [
-                    np.abs(data.geom_xmat[g].reshape(3, 3)) @ self.model.geom_size[g]
-                    for g in (a, b)
-                ]
-                separation = np.abs(data.geom_xpos[a] - data.geom_xpos[b]) - sum(extents)
+                # MuJoCo can return zero or a negated distance for two demonstrably
+                # disjoint oriented boxes. Any unit separating axis gives a
+                # mathematically exact lower bound on Euclidean separation; overlapping
+                # boxes yield <= 0 on all 15 SAT axes and leave contact in force.
+                c1 = data.geom_xpos[a]
+                c2 = data.geom_xpos[b]
+                r1 = data.geom_xmat[a].reshape(3, 3)
+                r2 = data.geom_xmat[b].reshape(3, 3)
+                s1 = self.model.geom_size[a]
+                s2 = self.model.geom_size[b]
+                delta = c1 - c2
+                best_sep = 0.0
+                axes = [r1[:, 0], r1[:, 1], r1[:, 2], r2[:, 0], r2[:, 1], r2[:, 2]]
+                for i in range(3):
+                    for j in range(3):
+                        axes.append(np.cross(r1[:, i], r2[:, j]))
+                for ax in axes:
+                    norm = float(np.linalg.norm(ax))
+                    if norm < 1e-12:
+                        continue
+                    u = ax / norm
+                    margin = float(
+                        abs(delta @ u)
+                        - np.sum(np.abs(r1.T @ u) * s1)
+                        - np.sum(np.abs(r2.T @ u) * s2)
+                    )
+                    if margin > best_sep:
+                        best_sep = margin
+                extents = [np.abs(r1) @ s1, np.abs(r2) @ s2]
+                separation = np.abs(delta) - (extents[0] + extents[1])
                 if np.any(separation > 0):
-                    distance = np.linalg.norm(np.maximum(separation, 0))
+                    aabb_sep = float(np.linalg.norm(np.maximum(separation, 0)))
+                    if aabb_sep > best_sep:
+                        best_sep = aabb_sep
+                if best_sep > 0.0:
+                    distance = best_sep
             distances.append(distance)
         return min(distances)
 

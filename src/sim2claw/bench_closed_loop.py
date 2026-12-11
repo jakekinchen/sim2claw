@@ -1244,16 +1244,24 @@ class LiveSession:
 
     def _validate_segment(self, q_seg: np.ndarray, label: str) -> None:
         assert self._route is not None
-        for idx, q in enumerate(q_seg):
-            if np.any(q < self._lower - 1e-6) or np.any(q > self._upper + 1e-6):
-                raise PhysicalGatewayError(f"Segment {label}[{idx}] exceeds calibrated limits: {q.tolist()}")
-            self._route.check_observation(q)
-            exc = np.abs(q[:5] - self._start_deg[:5])
-            exc[4] = abs(shortest_delta_degrees(float(q[4]), float(self._start_deg[4])))
-            if float(np.max(exc)) > self.body_excursion_limit_deg - 1.0:
-                raise PhysicalGatewayError(
-                    f"Segment {label}[{idx}] exceeds excursion margin ({float(np.max(exc)):.1f} deg)"
-                )
+        # Lookahead pre-validation must verify the entire planned segment monotonically
+        # without permanently ratcheting the live folded-rest departure floor before the
+        # robot has physically moved off its starting pose.
+        saved_min_gap = getattr(self._route, "_rest_departure_min_gap_m", None)
+        try:
+            for idx, q in enumerate(q_seg):
+                if np.any(q < self._lower - 1e-6) or np.any(q > self._upper + 1e-6):
+                    raise PhysicalGatewayError(f"Segment {label}[{idx}] exceeds calibrated limits: {q.tolist()}")
+                self._route.check_observation(q)
+                exc = np.abs(q[:5] - self._start_deg[:5])
+                exc[4] = abs(shortest_delta_degrees(float(q[4]), float(self._start_deg[4])))
+                if float(np.max(exc)) > self.body_excursion_limit_deg - 1.0:
+                    raise PhysicalGatewayError(
+                        f"Segment {label}[{idx}] exceeds excursion margin ({float(np.max(exc)):.1f} deg)"
+                    )
+        finally:
+            if hasattr(self._route, "_rest_departure_min_gap_m"):
+                self._route._rest_departure_min_gap_m = saved_min_gap
 
     def move_to(
         self,
@@ -1346,15 +1354,23 @@ class LiveSession:
                 lo_a, hi_a = 0.0, 1.0
                 safe_cmd = desired.copy()
                 delta_ff = cmd - desired
-                for _ in range(10):
-                    mid_a = 0.5 * (lo_a + hi_a)
-                    cand = np.clip(desired + mid_a * delta_ff, self._lower, self._upper)
-                    try:
-                        self._route.check_observation(cand)
-                        safe_cmd = cand
-                        lo_a = mid_a
-                    except ValueError:
-                        hi_a = mid_a
+                saved_probe_gap = getattr(self._route, "_rest_departure_min_gap_m", None)
+                try:
+                    for _ in range(10):
+                        mid_a = 0.5 * (lo_a + hi_a)
+                        cand = np.clip(desired + mid_a * delta_ff, self._lower, self._upper)
+                        if hasattr(self._route, "_rest_departure_min_gap_m"):
+                            self._route._rest_departure_min_gap_m = saved_probe_gap
+                        try:
+                            self._route.check_observation(cand)
+                            safe_cmd = cand
+                            lo_a = mid_a
+                        except ValueError:
+                            hi_a = mid_a
+                finally:
+                    if hasattr(self._route, "_rest_departure_min_gap_m"):
+                        self._route._rest_departure_min_gap_m = saved_probe_gap
+                self._route.check_observation(safe_cmd)
                 cmd = safe_cmd
                 self.ff_route_attenuated_steps = getattr(self, "ff_route_attenuated_steps", 0) + 1
 
