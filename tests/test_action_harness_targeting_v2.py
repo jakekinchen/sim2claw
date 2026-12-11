@@ -22,33 +22,47 @@ import pytest
 
 from sim2claw.action_harness import (
     ActionHarnessRunner,
+    InPlaceBenchmarkConfig,
     PhysicalExecutionAuthorization,
     PickPlaceTaskRequest,
+    ProofClass,
     SetOfMarkSelector,
     StationaryDwellGate,
     WristIBVSPolicy,
+    build_in_place_task_request,
     build_som_prompt_payload,
+    classify_grasp_latch,
+    compute_grasp_aperture_band,
     compute_release_command_from_latch,
     compute_twin_grasp_spec,
     compute_wrist_ibvs_decision,
+    evaluate_in_place_benchmark,
     evaluate_wrist_corridor_gate,
     parse_and_validate_som_selection,
     render_set_of_mark_overlay,
 )
 from sim2claw.action_harness.adapters.so101_physical import (
     SO101PhysicalBenchAdapter,
+    measure_in_place_pawn_return,
     measure_independent_pawn_placement,
     propose_som_candidates_from_overhead,
     so101_aperture_to_grip_pct,
 )
+from sim2claw.action_harness.physical_ab_runner import run_physical_in_place_benchmark
 from sim2claw.bench_closed_loop import (
     DEFAULT_BENCH_CAM_CAL,
     BenchCameraCalibration,
     RobotKinematics,
+    build_board_grounded_zero_skew_calibration,
     compile_cartesian_z_waypoints,
     compile_trajectory,
+    compute_jaw_frame_wrist_jacobian,
+    detect_pink_jaw_centroid,
+    detect_wrist_grasp_retention,
     detect_wrist_jaw_and_target,
     extract_frame_nearest_host_s,
+    fit_board_plane_abc,
+    fit_zero_skew_pinhole_projection,
     load_calibration,
     solve_pinch_ik,
 )
@@ -56,9 +70,10 @@ from sim2claw.physical_gateway import GATEWAY_SCHEMA
 from sim2claw.robot_bench import (
     DEFAULT_SYSID_V2_MODEL,
     SysIDv2Feedforward,
+    Waypoint,
     _orient_camera_frame,
 )
-from sim2claw.sync_route import RECALIBRATED_FOLLOWER_PROFILE
+from sim2claw.sync_route import RECALIBRATED_FOLLOWER_PROFILE, SyncRoute
 
 SIM2CLAW_WT = Path(__file__).resolve().parents[1]
 WF_BUNDLES = Path("/Users/kelly/Developer/action-harness-worktrees/world-forge/outputs/bundles")
@@ -437,3 +452,485 @@ def test_offline_adapter_uses_twin_release_aperture_and_vertical_clear(tmp_path:
     # Vertical clear executed strictly BEFORE retreat_up
     labels = [lbl for lbl, _ in move_log]
     assert labels.index("retreat_vertical_clear") < labels.index("retreat_up")
+
+
+def test_step1_auto_square_wrist_roll_and_sync_route_across_board() -> None:
+    kin = RobotKinematics(RECALIBRATED_FOLLOWER_PROFILE, calibration=load_calibration())
+    q_park = [-0.5, -101.0, 88.0, -95.0, -75.0, 2.0]
+    q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, 18.1]
+    q_seed = [-25.0, -16.0, 22.0, 70.0, 0.0, 18.1]
+
+    for sq_name, xy, require_sync in (
+        ("c1", (-0.0410, 0.7100), True),
+        ("c2", (-0.0435, 0.6570), True),
+        ("d2", (-0.0820, 0.6670), False),
+        ("e2", (-0.1250, 0.6830), True),
+    ):
+        p_pick = np.array([xy[0], xy[1], 0.8230], dtype=np.float64)
+        p_pre = p_pick + np.array([0.0, 0.0, 0.044], dtype=np.float64)
+        p_lift = p_pick + np.array([0.0, 0.0, 0.086], dtype=np.float64)
+
+        q_legacy = solve_pinch_ik(
+            kin, p_pick, gripper_pct=18.1, seed_deg=q_seed, pitch_deg=10.0, align_jaw_to_board_y=False
+        )
+        fk_leg = kin.fk(q_legacy)
+        leg_twist = abs(
+            float(np.degrees(np.arctan2(fk_leg["jaw_open_axis"][0], -fk_leg["jaw_open_axis"][1])))
+        )
+        assert leg_twist > 20.0, f"Expected >20 deg legacy twist at {sq_name}, got {leg_twist:.2f}"
+
+        q_pre = solve_pinch_ik(
+            kin, p_pre, gripper_pct=18.1, seed_deg=q_seed, pitch_deg=10.0, align_jaw_to_board_y=True
+        )
+        desc_wps = compile_cartesian_z_waypoints(
+            kin,
+            p_pre,
+            p_pick,
+            gripper_pct=18.1,
+            seed_deg=q_pre,
+            pitch_deg=10.0,
+            align_jaw_to_board_y=True,
+            n_steps=6,
+            label="descend",
+        )
+        q_desc = list(desc_wps[-1].target_deg)  # type: ignore[arg-type]
+        fk_sq = kin.fk(q_desc)
+        sq_twist = abs(
+            float(np.degrees(np.arctan2(fk_sq["jaw_open_axis"][0], -fk_sq["jaw_open_axis"][1])))
+        )
+        assert sq_twist < 0.35, f"Squared twist at {sq_name} too large: {sq_twist:.3f} deg"
+
+        # Verify rotated jaw-frame Jacobian aligns squarely with world (+X, -Y) when squared
+        J_sq = compute_jaw_frame_wrist_jacobian(fk_sq["jaw_open_axis"][:2])
+        assert J_sq[0, 0] > 0.00010 and J_sq[1, 1] < -0.00010
+        assert abs(J_sq[0, 1]) < 0.00002 and abs(J_sq[1, 0]) < 0.00002
+
+        if require_sync:
+            q_close = q_desc[:5] + [9.0]
+            q_lift = solve_pinch_ik(
+                kin, p_lift, gripper_pct=9.0, seed_deg=q_pre, pitch_deg=33.0, align_jaw_to_board_y=True
+            )
+            q_dn = solve_pinch_ik(
+                kin,
+                p_pick + np.array([0.0, 0.0, 0.003]),
+                gripper_pct=9.0,
+                seed_deg=q_lift,
+                pitch_deg=12.0,
+                pinch_ref_grip_pct=9.0,
+                align_jaw_to_board_y=True,
+            )
+            q_rel = q_dn[:5] + [13.5]
+            clr_wps = compile_cartesian_z_waypoints(
+                kin,
+                p_pick + np.array([0.0, 0.0, 0.003]),
+                p_pick + np.array([0.0, 0.0, 0.047]),
+                gripper_pct=13.5,
+                seed_deg=q_rel,
+                pitch_deg=12.0,
+                pinch_ref_grip_pct=9.0,
+                align_jaw_to_board_y=True,
+                n_steps=4,
+                label="clear",
+            )
+            q_ret = solve_pinch_ik(
+                kin,
+                p_pick + np.array([0.0, 0.0, 0.070]),
+                gripper_pct=13.5,
+                seed_deg=list(clr_wps[-1].target_deg),  # type: ignore[arg-type]
+                pitch_deg=26.0,
+                align_jaw_to_board_y=True,
+            )
+            wps = [
+                Waypoint("unfold", q_unfold, 24.0, 0.15),
+                Waypoint("pre", q_pre, 20.0, 0.15),
+                *desc_wps,
+                Waypoint("close", q_close, 12.0, 0.15),
+                Waypoint("lift", q_lift, 13.0, 0.15),
+                Waypoint("dn", q_dn, 11.0, 0.15),
+                Waypoint("rel", q_rel, 14.0, 0.15),
+                *clr_wps,
+                Waypoint("ret", q_ret, 18.0, 0.15),
+                Waypoint("unfold_ret", q_unfold, 24.0, 0.15),
+                Waypoint("park", q_park, 22.0, 0.15),
+            ]
+            q_traj = compile_trajectory(q_park, wps, control_hz=20.0)["q_des"]
+            route = SyncRoute(RECALIBRATED_FOLLOWER_PROFILE)
+            for row in q_traj:
+                route.check_observation(row)
+
+
+def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> None:
+    r1_dir = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "targeting_v2_validation_c2_to_c1"
+    r2_dir = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "targeting_v2_validation_c1_to_c2_waistfix"
+    p8_cb = Path("/Users/kelly/Developer/sim2claw/runs/sync-button/recordings/20261211T093311Z-0f621be0fa")
+    p8_tel = Path(
+        "/Users/kelly/Developer/skill-bridge/runs/live-readonly-inspection-20261211/"
+        "phase8_freeze_stall_pick_place/telemetry.jsonl"
+    )
+    if not (r1_dir / "live_session" / "receipt.json").is_file() or not (r2_dir / "live_session" / "receipt.json").is_file():
+        pytest.skip("Saved Targeting v2 Run 1 / Run 2 bundles unavailable")
+
+    kin = RobotKinematics(RECALIBRATED_FOLLOWER_PROFILE, calibration=load_calibration())
+    pol = WristIBVSPolicy()
+    cal_sha = "ab6c661f20acfdc0a0e64337fc0838e444e4bd3e5471f9faa3250d512b9c583d"
+
+    # 1. Run 2 dual-claw corridor recovery (previously clipped by v_hi = jv + 65!)
+    ls2 = json.loads((r2_dir / "live_session" / "receipt.json").read_text(encoding="utf-8"))
+    rows2 = [json.loads(ln) for ln in (r2_dir / "live_session" / "telemetry.jsonl").read_text().splitlines() if ln.strip()]
+    sr2 = [r for r in rows2 if r.get("phase") == "pre_grasp_a0"][-1]
+    fr2, _, _ = extract_frame_nearest_host_s(Path(ls2["camera_bundle"]) / "innomaker_312", float(sr2["host_monotonic_s"]))
+    assert fr2 is not None
+    obs2 = detect_wrist_jaw_and_target(
+        _orient_camera_frame("innomaker_312", fr2),
+        observed_monotonic_s=100.0,
+        dwell_elapsed_s=0.40,
+        expected_rel_uv=(350.8, 10.6),
+    )
+    assert obs2.abstention_reason is None
+    assert obs2.jaw_fixed_uv is not None and obs2.jaw_moving_uv is not None
+    assert obs2.target_uv is not None and 560.0 <= obs2.target_uv[1] <= 630.0  # c1 pawn inside [fx_v=506, mv_v=1039]
+    fk2 = kin.fk(sr2["measured_deg"])
+    j2 = compute_jaw_frame_wrist_jacobian(fk2["jaw_open_axis"][:2])
+    gate2, dec2 = compute_wrist_ibvs_decision(
+        anchor_target_m=[-0.0372, 0.7193, 0.8230],
+        current_target_m=[-0.0372, 0.7193, 0.8230],
+        obs=obs2,
+        expected_rel_uv=(350.8, 10.6),
+        jacobian_xy_m_per_px=j2,
+        expected_calibration_sha256=cal_sha,
+        now_monotonic_s=100.1,
+        policy=pol,
+    )
+    assert dec2.action == "apply_correction"
+    # Run 2 aimed +4..+6mm too +X and +8..+10mm too +Y -> wrist IBVS trims cleanly in (-X, -Y)!
+    assert dec2.delta_xyz_m[0] < -0.002 and dec2.delta_xyz_m[1] < -0.002
+
+    # 2. Run 1 off-target front miss caught BEFORE descending AND trimmed in (-X, +Y)!
+    ls1 = json.loads((r1_dir / "live_session" / "receipt.json").read_text(encoding="utf-8"))
+    rows1 = [json.loads(ln) for ln in (r1_dir / "live_session" / "telemetry.jsonl").read_text().splitlines() if ln.strip()]
+    sr1 = [r for r in rows1 if r.get("phase") == "pre_grasp_a0"][-1]
+    fr1, _, _ = extract_frame_nearest_host_s(Path(ls1["camera_bundle"]) / "innomaker_312", float(sr1["host_monotonic_s"]))
+    assert fr1 is not None
+    obs1 = detect_wrist_jaw_and_target(
+        _orient_camera_frame("innomaker_312", fr1),
+        observed_monotonic_s=100.0,
+        dwell_elapsed_s=0.40,
+        expected_rel_uv=(350.8, 10.6),
+    )
+    assert obs1.abstention_reason is None
+    fk1 = kin.fk(sr1["measured_deg"])
+    j1 = compute_jaw_frame_wrist_jacobian(fk1["jaw_open_axis"][:2])
+    gate1, dec1 = compute_wrist_ibvs_decision(
+        anchor_target_m=[-0.0450, 0.6540, 0.8230],
+        current_target_m=[-0.0450, 0.6540, 0.8230],
+        obs=obs1,
+        expected_rel_uv=(350.8, 10.6),
+        jacobian_xy_m_per_px=j1,
+        expected_calibration_sha256=cal_sha,
+        now_monotonic_s=100.1,
+        policy=pol,
+    )
+    assert not gate1.ok and gate1.corridor_margin_px is not None and gate1.corridor_margin_px < 0.0
+    assert dec1.action == "apply_correction"
+    assert dec1.delta_xyz_m[0] < -0.002 and dec1.delta_xyz_m[1] > 0.005
+
+    # 3. Warm-lamp nighttime recall (phase8 03:33 AM) + post-lift wrist retention discrimination (N4)
+    if p8_cb.is_dir() and p8_tel.is_file():
+        rows_p8 = [json.loads(ln) for ln in p8_tel.read_text().splitlines() if ln.strip()]
+        sr_p8_pre = [r for r in rows_p8 if r.get("phase") == "pre_grasp_a0"][-1]
+        fr_p8_pre, _, _ = extract_frame_nearest_host_s(p8_cb / "innomaker_312", float(sr_p8_pre["host_monotonic_s"]))
+        assert fr_p8_pre is not None
+        obs_p8 = detect_wrist_jaw_and_target(
+            _orient_camera_frame("innomaker_312", fr_p8_pre), observed_monotonic_s=100.0, dwell_elapsed_s=0.40
+        )
+        assert obs_p8.abstention_reason is None and obs_p8.jaw_area_px >= 12000 and obs_p8.target_area_px >= 20000
+
+        sr_p8_lift = [r for r in rows_p8 if str(r.get("phase")).startswith("lift_high")][-1]
+        fr_p8_lift, _, _ = extract_frame_nearest_host_s(p8_cb / "innomaker_312", float(sr_p8_lift["host_monotonic_s"]))
+        assert fr_p8_lift is not None
+        ret_p8 = detect_wrist_grasp_retention(_orient_camera_frame("innomaker_312", fr_p8_lift))
+        assert ret_p8.object_retained is True and ret_p8.object_area_px >= 30000
+
+        sr_p8_ret = [r for r in rows_p8 if str(r.get("phase")).startswith("retreat_up")][-1]
+        fr_p8_ret, _, _ = extract_frame_nearest_host_s(p8_cb / "innomaker_312", float(sr_p8_ret["host_monotonic_s"]))
+        assert fr_p8_ret is not None
+        ret_p8_empty = detect_wrist_grasp_retention(_orient_camera_frame("innomaker_312", fr_p8_ret))
+        assert ret_p8_empty.object_retained is False
+
+    # Retention true positive on Run 2 lift_high & true negative on Run 2 unfold_high / retreat_up
+    sr2_lift = [r for r in rows2 if r.get("phase") == "lift_high"][-1]
+    fr2_lift, _, _ = extract_frame_nearest_host_s(Path(ls2["camera_bundle"]) / "innomaker_312", float(sr2_lift["host_monotonic_s"]))
+    assert fr2_lift is not None
+    assert detect_wrist_grasp_retention(_orient_camera_frame("innomaker_312", fr2_lift)).object_retained is True
+
+    sr2_ret = [r for r in rows2 if r.get("phase") == "retreat_up"][-1]
+    fr2_ret, _, _ = extract_frame_nearest_host_s(Path(ls2["camera_bundle"]) / "innomaker_312", float(sr2_ret["host_monotonic_s"]))
+    assert fr2_ret is not None
+    assert detect_wrist_grasp_retention(_orient_camera_frame("innomaker_312", fr2_ret)).object_retained is False
+
+
+def test_step3_zero_skew_brown_conrady_calibration_and_board_plane(tmp_path: Path) -> None:
+    p6_tel = Path(
+        "/Users/kelly/Developer/skill-bridge/runs/live-readonly-inspection-20261211/"
+        "phase6_bench_camera_calibration/telemetry.jsonl"
+    )
+    p6_cb = Path("/Users/kelly/Developer/sim2claw/runs/sync-button/recordings/20261211T091217Z-66741848f0")
+    t1_dir = STUDY_DIR / "trial_01_b0_p0_c1_to_c2_B_ff_on"
+    t4_dir = STUDY_DIR / "trial_04_b0_p1_c2_to_c1_B_ff_on"
+    if not (BENCH_CAM_CAL.is_file() and p6_tel.is_file() and p6_cb.is_dir() and t1_dir.is_dir() and t4_dir.is_dir()):
+        pytest.skip("Saved calibration sweep or Trial 1/4 recordings unavailable")
+
+    kin = RobotKinematics(RECALIBRATED_FOLLOWER_PROFILE, calibration=load_calibration())
+    base_cal = BenchCameraCalibration.load(BENCH_CAM_CAL)
+
+    p6_rows = [json.loads(ln) for ln in p6_tel.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    park_sr = [r for r in p6_rows if str(r.get("phase")).startswith("park_rest")][-1]
+    bg6, _, _ = extract_frame_nearest_host_s(p6_cb / "logitech_overhead", float(park_sr["host_monotonic_s"]))
+    assert bg6 is not None
+    bg6 = _orient_camera_frame("logitech_overhead", bg6)
+
+    elev_X, elev_U = [], []
+    for idx in range(1, 11):
+        prs = [r for r in p6_rows if r.get("phase") == f"cal_p{idx:02d}_hold"]
+        sr = prs[len(prs) // 2]
+        fk = kin.fk(sr["measured_deg"])
+        mid = 0.5 * (np.asarray(fk["fixed_tip_xyz_m"]) + np.asarray(fk["moving_tip_xyz_m"]))
+        pred_uv = base_cal.project("logitech_overhead", mid)
+        fr, _, _ = extract_frame_nearest_host_s(p6_cb / "logitech_overhead", float(sr["host_monotonic_s"]))
+        assert fr is not None
+        det = detect_pink_jaw_centroid(
+            _orient_camera_frame("logitech_overhead", fr),
+            "logitech_overhead",
+            roi_center=(float(pred_uv[0]), float(pred_uv[1])),
+            roi_radius_px=40,
+            bg_bgr=bg6,
+        )
+        if det is not None and float(np.hypot(det["u"] - pred_uv[0], det["v"] - pred_uv[1])) < 4.0:
+            elev_X.append(mid)
+            elev_U.append([det["u"], det["v"]])
+    assert len(elev_X) == 10
+
+    def _collect_unoccluded(rdir: Path, phases: tuple[str, ...]) -> list[tuple[np.ndarray, np.ndarray]]:
+        ls = json.loads((rdir / "live_session" / "receipt.json").read_text(encoding="utf-8"))
+        cb = Path(ls["camera_bundle"])
+        bg = cv2.imread(str(rdir / "before_logitech_overhead.jpg"))
+        rows = [json.loads(ln) for ln in (rdir / "live_session" / "telemetry.jsonl").read_text().splitlines() if ln.strip()]
+        out: list[tuple[np.ndarray, np.ndarray]] = []
+        for ph in phases:
+            prs = [r for r in rows if r.get("phase") == ph]
+            if not prs:
+                continue
+            sr = prs[-1]
+            fk2 = kin.fk(list(sr["measured_deg"][:5]) + [2.0])
+            mid2 = 0.5 * (np.asarray(fk2["fixed_tip_xyz_m"]) + np.asarray(fk2["moving_tip_xyz_m"]))
+            pred_uv = base_cal.project("logitech_overhead", mid2)
+            fr, _, _ = extract_frame_nearest_host_s(cb / "logitech_overhead", float(sr["host_monotonic_s"]))
+            if fr is None:
+                continue
+            det = detect_pink_jaw_centroid(
+                _orient_camera_frame("logitech_overhead", fr),
+                "logitech_overhead",
+                roi_center=(float(pred_uv[0]), float(pred_uv[1])),
+                roi_radius_px=80,
+                bg_bgr=bg,
+            )
+            if det is not None and det["total_area"] >= 350:
+                out.append((mid2, np.array([det["u"], det["v"]], dtype=np.float64)))
+        return out
+
+    t1_board = _collect_unoccluded(t1_dir, ("descend_a0", "lower_to_place"))
+    held_pts = _collect_unoccluded(t1_dir, ("pre_grasp_a0",)) + _collect_unoccluded(t4_dir, ("pre_grasp_a0",))
+    assert len(t1_board) == 2 and len(held_pts) == 2
+
+    train_X = np.vstack([np.asarray(elev_X), np.asarray([p[0] for p in t1_board])])
+    train_U = np.vstack([np.asarray(elev_U), np.asarray([p[1] for p in t1_board])])
+    held_X = np.asarray([p[0] for p in held_pts])
+    held_U = np.asarray([p[1] for p in held_pts])
+
+    plane_abc = fit_board_plane_abc(
+        np.array(
+            [
+                [-0.08, 0.72, base_cal.board_top_z_m],
+                [0.04, 0.72, base_cal.board_top_z_m],
+                [-0.04, 0.62, base_cal.board_top_z_m],
+            ]
+        )
+    )
+    v2_path = tmp_path / "bench_cameras_v2_zeroskew.json"
+    cal_v2 = build_board_grounded_zero_skew_calibration(
+        base_cal,
+        cam="logitech_overhead",
+        train_xyz_m=train_X,
+        train_uv_px=train_U,
+        held_out_xyz_m=held_X,
+        held_out_uv_px=held_U,
+        board_plane_abc=plane_abc,
+        save_path=v2_path,
+    )
+    assert cal_v2.schema == "sim2claw.bench_cameras.v2"
+    assert cal_v2.has_zero_skew_pinhole("logitech_overhead") is True
+    assert cal_v2.source_calibration_sha256 is not None
+    # Tier 1 gate: held-out board-grounded RMSE <= 2.5 mm and skew == 0.0!
+    assert cal_v2.held_out_board_rmse_mm is not None and cal_v2.held_out_board_rmse_mm <= 2.5
+
+    # Round-trip load and verify exact ray-plane round-trip & tamper rejection on non-zero skew
+    reloaded = BenchCameraCalibration.load(v2_path)
+    assert reloaded.has_zero_skew_pinhole("logitech_overhead") is True
+    p_test = np.array([-0.0435, 0.6570, reloaded.board_top_z_m + 0.0155])
+    uv_rt = reloaded.project("logitech_overhead", p_test)
+    p_back = reloaded.intersect_board("logitech_overhead", uv_rt, height_above_board_m=0.0155)
+    assert float(np.linalg.norm(p_back - p_test) * 1000.0) < 0.05
+
+    tampered = json.loads(v2_path.read_text(encoding="utf-8"))
+    tampered["pinhole_models"]["logitech_overhead"]["K"][0][1] = -81.37
+    bad_path = tmp_path / "bad_skew.json"
+    bad_path.write_text(json.dumps(tampered), encoding="utf-8")
+    with pytest.raises(ValueError, match="zero-skew"):
+        BenchCameraCalibration.load(bad_path)
+
+
+def test_step4_aperture_band_and_in_place_benchmark_offline(tmp_path: Path) -> None:
+    if not SO101_WORKCELL.is_file() or not GANTRY_WORKCELL.is_file() or not BENCH_CAM_CAL.is_file():
+        pytest.skip("Workcell bundles or camera calibration unavailable")
+
+    kin = RobotKinematics(RECALIBRATED_FOLLOWER_PROFILE, calibration=load_calibration())
+    so101_wc = json.loads(SO101_WORKCELL.read_text(encoding="utf-8"))
+    spec = compute_twin_grasp_spec(
+        so101_wc,
+        "pawn_target",
+        aperture_to_command_fn=lambda w_m: so101_aperture_to_grip_pct(kin, w_m),
+        command_units_override="pct",
+    )
+    band = compute_grasp_aperture_band(spec)
+    assert classify_grasp_latch(spec, 1.2, band=band)["classification"] == "empty_air"
+    assert classify_grasp_latch(spec, 3.9, band=band)["classification"] == "edge_pinch"  # Run 2 edge pinch!
+    assert classify_grasp_latch(spec, 9.0, band=band)["classification"] == "full_waist"  # T1 / Phase8 full waist!
+    assert classify_grasp_latch(spec, 18.5, band=band)["classification"] == "oversized_jam"
+
+    gantry_wc = json.loads(GANTRY_WORKCELL.read_text(encoding="utf-8"))
+    g_spec = compute_twin_grasp_spec(gantry_wc, "target_puck")
+    assert classify_grasp_latch(g_spec, 1.0)["classification"] == "suction_engaged"
+    assert classify_grasp_latch(g_spec, 0.0)["classification"] == "suction_missed"
+
+    # Real-image same-square metrology check (0.0 mm shift on identical unobstructed before frames,
+    # where pixel differencing would report moved_detected=False!)
+    r2_dir = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "targeting_v2_validation_c1_to_c2_waistfix"
+    if (r2_dir / "after_logitech_overhead.jpg").is_file():
+        cal = BenchCameraCalibration.load(BENCH_CAM_CAL)
+        ov_after = cv2.imread(str(r2_dir / "after_logitech_overhead.jpg"))
+        assert ov_after is not None
+        ip_res = measure_in_place_pawn_return(
+            before_frames={"logitech_overhead": ov_after},
+            after_frames={"logitech_overhead": ov_after},
+            cal=cal,
+            pick_target_m=(-0.0620, 0.6550, 0.8230),
+            place_target_m=(-0.0620, 0.6550, 0.8230),
+            out_proof_path=tmp_path / "in_place_proof.jpg",
+        )
+        assert ip_res["available"] is True
+        assert ip_res["upright"] is True
+        assert ip_res["displacement_mm"] == pytest.approx(0.0, abs=1e-3)
+        assert ip_res["return_pixel_shift_px"] == [0.0, 0.0]
+        assert (tmp_path / "in_place_proof.jpg").is_file()
+
+    # End-to-end offline run_physical_in_place_benchmark() with mock session & perturbed hint
+    cfg = InPlaceBenchmarkConfig(
+        benchmark_id="c2_in_place_v1",
+        object_id="pawn_target",
+        target_slot_label="c2",
+        nominal_pose_m=(-0.0435, 0.6570, 0.8230),
+        hint_perturbation_xy_m=(0.008, -0.006),
+        return_tolerance_mm=8.0,
+        require_full_waist_latch=True,
+    )
+    req = build_in_place_task_request(cfg)
+    assert req.pick_pose_hint_m[0] == pytest.approx(-0.0355, abs=1e-6)
+    assert req.place_pose_target_m == (-0.0435, 0.6570, 0.8230)
+
+    # Verify fail-closed evaluation rejects edge_pinch even when displacement is 0.5 mm
+    edge_eval = evaluate_in_place_benchmark(
+        cfg,
+        proof_class=ProofClass.SIMULATION_NOMINAL,
+        physical_validated=False,
+        grasp_succeeded=True,
+        lift_succeeded=True,
+        slip_detected=False,
+        grasp_latch_command=3.9,
+        grasp_aperture_class="edge_pinch",
+        before_xy_m=(-0.0435, 0.6570),
+        after_xy_m=(-0.0430, 0.6570),
+        upright=True,
+    )
+    assert not edge_eval.passed
+    assert any("grasp_aperture_not_full_waist" in r for r in edge_eval.failure_reasons)
+
+    class _MockInPlaceSess:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            del args, kwargs
+            self.kin = kin
+            self.record_cameras = False
+            self.measured_deg = [-0.5, -101.0, 88.0, -95.0, -75.0, 2.0]
+            self.latched_grip_pct: float | None = None
+            self.servo_events: list[dict[str, Any]] = []
+            self.errors: list[str] = []
+            self.receipt: dict[str, Any] = {
+                "passed": True,
+                "errors": [],
+                "use_sysid_v2_active": True,
+                "tracking_summary": {
+                    "arm5_rmse_deg": 0.43,
+                    "per_joint_rmse_deg": {},
+                    "per_joint_max_abs_deg": {},
+                    "duration_s": 27.5,
+                },
+                "after_passive": {"all_six_torque_off": True},
+            }
+
+        def __enter__(self) -> "_MockInPlaceSess":
+            return self
+
+        def __exit__(self, *args: Any) -> None:
+            return None
+
+        def move_to(self, label: str, target_deg: Any = None, **kwargs: Any) -> dict[str, Any]:
+            if target_deg is not None:
+                self.measured_deg = list(target_deg)
+                if label.startswith("grasp_close"):
+                    self.measured_deg[5] = 9.05
+                    self.latched_grip_pct = 7.10
+                elif kwargs.get("grip_contact_latch") and self.latched_grip_pct is not None:
+                    self.measured_deg[5] = 9.05
+            return {
+                "measured_deg": list(self.measured_deg),
+                "latched_grip_pct": self.latched_grip_pct,
+                "grip_event": None,
+            }
+
+        def move_waypoints(self, label: str, waypoints: Any, **kwargs: Any) -> dict[str, Any]:
+            return self.move_to(label, waypoints[-1].target_deg, **kwargs)
+
+    now = datetime.now(UTC)
+    auth = PhysicalExecutionAuthorization(
+        authorization_id="test-in-place-offline",
+        operator_id="unit_test",
+        operator_ready=True,
+        reviewed_gateway_schema=GATEWAY_SCHEMA,
+        allowed_workcell_sha256=so101_wc["workcell_sha256"],
+        issued_utc=now.isoformat().replace("+00:00", "Z"),
+        expires_utc=(now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+        max_trials=1,
+    )
+    res = run_physical_in_place_benchmark(
+        config=cfg,
+        out_dir=tmp_path / "in_place_offline_run",
+        workcell_path=SO101_WORKCELL,
+        physical_auth=auth,
+        cam_cal_path=BENCH_CAM_CAL,
+        session_factory=_MockInPlaceSess,
+    )
+    assert res.passed is True
+    assert res.physical_validated is False
+    assert res.proof_class == ProofClass.SIMULATION_NOMINAL
+    assert res.grasp_aperture_class == "full_waist"
+    assert res.return_displacement_mm is not None and res.return_displacement_mm < 1.0
+    assert (tmp_path / "in_place_offline_run" / "in_place_benchmark_result.json").is_file()

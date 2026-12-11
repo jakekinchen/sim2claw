@@ -59,6 +59,12 @@ from .contracts import (
     sha256_file,
     sha256_of,
 )
+from .in_place_benchmark import (
+    InPlaceBenchmarkConfig,
+    InPlaceBenchmarkResult,
+    build_in_place_task_request,
+    evaluate_in_place_benchmark,
+)
 from .lifecycle import ActionHarnessRunner
 
 PHYSICAL_AB_TRIAL_SCHEMA = "action_harness.physical_ab_trial.v1"
@@ -701,6 +707,154 @@ def summarize_physical_ab_study(
     return summary
 
 
+def run_physical_in_place_benchmark(
+    *,
+    config: InPlaceBenchmarkConfig,
+    out_dir: Path,
+    workcell_path: Path,
+    physical_auth: PhysicalExecutionAuthorization,
+    cam_cal_path: Path = DEFAULT_BENCH_CAM_CAL,
+    motor_cal_path: Path = DEFAULT_CALIBRATION_PATH,
+    mass_profile_path: Path = DEFAULT_MASS_PROFILE_INNOMAKER,
+    sysid_model_path: Path = DEFAULT_SYSID_V2_MODEL,
+    use_sysid_v2: bool = True,
+    open_grip_pct: float = 18.1,
+    align_jaw_to_board_y: bool = True,
+    enable_wrist_ibvs: bool = True,
+    require_wrist_corridor_clear: bool = True,
+    apply_pre_trial_localization: bool | None = None,
+    visual_servo_cams: Sequence[str] = ("logitech_overhead",),
+    session_factory: Any = None,
+) -> InPlaceBenchmarkResult:
+    """Execute one authorized physical In-Place Pick-and-Replace Benchmark (``P -> lift -> P``).
+
+    Routes strictly through ``SO101PhysicalBenchAdapter -> ActionHarnessRunner -> LiveSession ->
+    SO101PhysicalGateway`` with auto-squared ``wrist_roll``, constant-pitch Cartesian Z,
+    twin-derived tight release aperture, active closed-loop wrist IBVS, post-lift wrist retention
+    verification, and independent same-square before/mid-lift/after vision metrology.
+    """
+    ensure_live_camera_helper_env()
+    out_path = Path(out_dir)
+    out_path.mkdir(parents=True, exist_ok=True)
+    if (out_path / "in_place_benchmark_result.json").exists():
+        raise PrerequisiteError(
+            f"Refusing to overwrite existing completed in-place benchmark directory: {out_path}"
+        )
+
+    adapter_kwargs: dict[str, Any] = {
+        "out_dir": out_path,
+        "workcell_path": Path(workcell_path),
+        "use_sysid_v2": bool(use_sysid_v2),
+        "sysid_model_path": Path(sysid_model_path),
+        "cam_cal_path": Path(cam_cal_path),
+        "motor_cal_path": Path(motor_cal_path),
+        "mass_profile_path": Path(mass_profile_path),
+        "open_grip_pct": float(open_grip_pct),
+        "visual_servo_cams": tuple(visual_servo_cams),
+        "apply_pre_trial_localization": apply_pre_trial_localization,
+        "use_twin_grasp_spec": True,
+        "use_constant_pitch_cartesian_z": True,
+        "align_jaw_to_board_y": bool(align_jaw_to_board_y),
+        "enable_wrist_ibvs": bool(enable_wrist_ibvs),
+        "require_wrist_corridor_clear": bool(require_wrist_corridor_clear),
+        "controller_id": (
+            "so101_targeting_v2_in_place_sysid_v2"
+            if use_sysid_v2
+            else "so101_targeting_v2_in_place_ff_off"
+        ),
+    }
+    if session_factory is not None:
+        adapter_kwargs["session_factory"] = session_factory
+
+    adapter = SO101PhysicalBenchAdapter(**adapter_kwargs)
+    req = build_in_place_task_request(config)
+    runner = ActionHarnessRunner()
+    receipt = runner.run(
+        adapter,
+        req,
+        out_dir=out_path,
+        strict_calibrated=True,
+        physical_auth=physical_auth,
+        emit_failure_feedback=True,
+    )
+
+    live_rec = (adapter._session.receipt if adapter._session is not None else None) or {}
+    metro = adapter._independent_metrology or {}
+    post_health = adapter._post_servo_health or {}
+    is_mock = bool(getattr(adapter, "_is_mock_injected", False))
+    all_six_torque_off = bool(
+        (live_rec.get("after_passive") or {}).get("all_six_torque_off", False)
+        and (True if is_mock else post_health.get("all_six_torque_off", False))
+    )
+    gateway_clean = bool(live_rec.get("passed", False)) and not adapter._faulted
+
+    start_xyz = metro.get("start_xyz_m")
+    end_xyz = metro.get("end_xyz_m")
+    px_shift = metro.get("return_pixel_shift_px")
+    upright = metro.get("upright")
+    mid_vac = metro.get("mid_lift_surface_vacated")
+    meas_src = str(metro.get("method", "independent_vision_unavailable"))
+
+    # In offline unit tests without live camera frames, allow explicit encoder-proxy fallback
+    # while tagging proof_class/physical_validated honestly as non-physical!
+    if is_mock and (start_xyz is None or end_xyz is None):
+        start_xyz = list(config.nominal_pose_m)
+        end_xyz = (
+            [float(v) for v in adapter._release_pinch_xyz]
+            if adapter._release_pinch_xyz is not None
+            else list(config.nominal_pose_m)
+        )
+        upright = True if (receipt.metrics.grasp_succeeded and receipt.metrics.lift_succeeded) else False
+        meas_src = "offline_mock_session_fk_proxy"
+
+    wrist_ret = adapter._last_wrist_retention
+    result = evaluate_in_place_benchmark(
+        config,
+        proof_class=(
+            ProofClass.SIMULATION_NOMINAL if is_mock else ProofClass.PHYSICAL_ROBOT_BENCH
+        ),
+        physical_validated=not is_mock,
+        grasp_succeeded=receipt.metrics.grasp_succeeded,
+        lift_succeeded=receipt.metrics.lift_succeeded,
+        slip_detected=receipt.metrics.slip_detected,
+        grasp_latch_command=adapter._last_measured_grip_pct,
+        grasp_aperture_class=adapter._last_grasp_aperture_class,
+        before_xy_m=None if start_xyz is None else start_xyz[:2],
+        after_xy_m=None if end_xyz is None else end_xyz[:2],
+        return_pixel_shift_px=px_shift,
+        upright=upright,
+        wrist_retention_passed=None if wrist_ret is None else bool(wrist_ret.object_retained),
+        mid_lift_surface_vacated=mid_vac,
+        pre_close_alignment_error_mm=adapter._last_pre_close_wrist_error_mm,
+        corridor_margin_px=adapter._last_wrist_corridor_margin_px,
+        tracking_primary_rmse=receipt.metrics.tracking_primary_rmse,
+        cycle_duration_s=receipt.metrics.duration_s,
+        gateway_clean=gateway_clean,
+        all_actuators_disarmed=all_six_torque_off,
+        measurement_source=meas_src,
+        extra={
+            "align_jaw_to_board_y": bool(align_jaw_to_board_y),
+            "enable_wrist_ibvs": bool(enable_wrist_ibvs),
+            "use_sysid_v2": bool(use_sysid_v2),
+            "cam_cal_path": str(Path(cam_cal_path).resolve()),
+            "workcell_sha256": receipt.provenance.workcell_sha256,
+            "gateway_schema_version": receipt.provenance.gateway_schema_version,
+            "authorization_id": physical_auth.authorization_id,
+            "grasp_aperture_info": adapter._last_grasp_aperture_info,
+            "wrist_retention": None if wrist_ret is None else wrist_ret.to_json(),
+            "camera_bundle": live_rec.get("camera_bundle"),
+            "timeline_image": live_rec.get("timeline_image"),
+        },
+    )
+    (out_path / "in_place_benchmark_config.json").write_text(
+        canonical_json_bytes(config.to_json()).decode("utf-8") + "\n", encoding="utf-8"
+    )
+    (out_path / "in_place_benchmark_result.json").write_text(
+        canonical_json_bytes(result.to_json()).decode("utf-8") + "\n", encoding="utf-8"
+    )
+    return result
+
+
 __all__ = [
     "MINIMAL_MATCHED_CORRIDOR_PAIRS",
     "PHYSICAL_AB_SUMMARY_SCHEMA",
@@ -709,6 +863,7 @@ __all__ = [
     "build_minimal_matched_ab_pilot_protocol",
     "build_sync_verified_physical_ab_protocol",
     "find_scheduled_trial",
+    "run_physical_in_place_benchmark",
     "run_single_physical_ab_trial",
     "summarize_physical_ab_study",
 ]

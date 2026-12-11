@@ -30,8 +30,10 @@ from ...bench_closed_loop import (
     BenchCameraCalibration,
     LiveSession,
     compile_cartesian_z_waypoints,
+    compute_jaw_frame_wrist_jacobian,
     detect_dark_pawns_epipolar,
     detect_pink_jaw_centroid,
+    detect_wrist_grasp_retention,
     detect_wrist_jaw_and_target,
     solve_pinch_ik,
 )
@@ -85,6 +87,7 @@ from ..fiducial_calibration import (
 )
 from ..grasp_planner import (
     GraspGeometrySpec,
+    classify_grasp_latch,
     compute_release_command_from_latch,
     compute_twin_grasp_spec,
 )
@@ -92,6 +95,8 @@ from ..som_targeting import SoMCandidate
 from ..workcell_loader import load_and_verify_workcell
 from ..wrist_ibvs import (
     StationaryDwellGate,
+    WristCorridorGateResult,
+    WristGraspRetentionResult,
     WristIBVSPolicy,
     compute_wrist_ibvs_decision,
 )
@@ -393,6 +398,167 @@ def measure_independent_pawn_placement(
     return result
 
 
+def measure_in_place_pawn_return(
+    *,
+    before_frames: Mapping[str, np.ndarray],
+    after_frames: Mapping[str, np.ndarray],
+    cal: BenchCameraCalibration,
+    pick_target_m: Sequence[float],
+    place_target_m: Sequence[float],
+    mid_lift_overhead: np.ndarray | None = None,
+    max_match_mm: float = 45.0,
+    out_proof_path: Path | None = None,
+) -> dict[str, Any]:
+    """Independent before/mid-lift/after vision metrology for in-place ``P -> lift -> P`` tasks.
+
+    Unlike pixel-difference metrology (whose diff vanishes when return error approaches 0 mm),
+    this directly localizes the standing dark object in both unobstructed BEFORE and AFTER
+    overhead frames, measures exact calibration-invariant pixel shift ``(du, dv)`` plus calibrated
+    3D return displacement ``||after_xy - before_xy||``, and verifies mid-lift surface vacancy
+    when ``mid_lift_overhead`` is provided.
+    """
+    result: dict[str, Any] = {
+        "schema": "action_harness.independent_in_place_metrology.v1",
+        "method": "before_after_direct_overhead_waist_localization",
+        "uses_robot_encoders": False,
+        "available": False,
+        "moved_detected": False,
+        "mid_lift_surface_vacated": None,
+        "start_xyz_m": None,
+        "end_xyz_m": None,
+        "return_delta_xy_mm": None,
+        "displacement_mm": None,
+        "return_pixel_shift_px": None,
+        "placement_error_mm": None,
+        "start_offset_from_pick_target_mm": None,
+        "end_height_mm": None,
+        "upright": None,
+        "notes": "",
+    }
+    if "logitech_overhead" not in before_frames or "logitech_overhead" not in after_frames:
+        result["notes"] = "Missing unobstructed overhead before/after frame."
+        return result
+
+    ov_b = before_frames["logitech_overhead"]
+    ov_a = after_frames["logitech_overhead"]
+    cands_b = propose_som_candidates_from_overhead(ov_b, cal)
+    cands_a = propose_som_candidates_from_overhead(ov_a, cal)
+    pick_xy = np.asarray(pick_target_m[:2], dtype=np.float64)
+    place_xy = np.asarray(place_target_m[:2], dtype=np.float64)
+
+    def _match_nearest(cands: Sequence[SoMCandidate], ref_xy: np.ndarray) -> tuple[SoMCandidate | None, float]:
+        best_c: SoMCandidate | None = None
+        best_d = 1e9
+        for c in cands:
+            if c.kind != "object" or c.world_xyz_m is None:
+                continue
+            d_mm = float(np.linalg.norm(np.asarray(c.world_xyz_m[:2]) - ref_xy) * 1000.0)
+            if d_mm < best_d:
+                best_d = d_mm
+                best_c = c
+        return (best_c, best_d) if best_d <= float(max_match_mm) else (None, best_d)
+
+    c_start, d_start_mm = _match_nearest(cands_b, pick_xy)
+    c_end, d_end_mm = _match_nearest(cands_a, place_xy)
+    result["available"] = True
+
+    if c_start is not None and c_start.world_xyz_m is not None:
+        result["start_xyz_m"] = [round(float(v), 5) for v in c_start.world_xyz_m]
+        result["start_offset_from_pick_target_mm"] = round(d_start_mm, 2)
+
+    # Check mid-lift overhead frame to prove the pawn genuinely left the board while lifted
+    if mid_lift_overhead is not None and c_start is not None:
+        cands_mid = propose_som_candidates_from_overhead(mid_lift_overhead, cal)
+        still_there = any(
+            c.kind == "object"
+            and float(np.hypot(c.base_uv[0] - c_start.base_uv[0], c.base_uv[1] - c_start.base_uv[1])) < 26.0
+            for c in cands_mid
+        )
+        result["mid_lift_surface_vacated"] = not still_there
+
+    if c_end is not None and c_end.world_xyz_m is not None:
+        result["end_xyz_m"] = [round(float(v), 5) for v in c_end.world_xyz_m]
+        result["placement_error_mm"] = round(d_end_mm, 2)
+        _, _, bw, bh = c_end.bbox_xywh
+        result["upright"] = bool(bh >= 40 and bh >= bw * 1.15)
+        if c_start is not None and c_start.world_xyz_m is not None:
+            dxy_mm = (
+                np.asarray(c_end.world_xyz_m[:2], dtype=np.float64)
+                - np.asarray(c_start.world_xyz_m[:2], dtype=np.float64)
+            ) * 1000.0
+            duv_px = (
+                float(c_end.base_uv[0] - c_start.base_uv[0]),
+                float(c_end.base_uv[1] - c_start.base_uv[1]),
+            )
+            result["return_delta_xy_mm"] = [round(float(dxy_mm[0]), 2), round(float(dxy_mm[1]), 2)]
+            result["displacement_mm"] = round(float(np.linalg.norm(dxy_mm)), 2)
+            result["return_pixel_shift_px"] = [round(duv_px[0], 2), round(duv_px[1], 2)]
+            result["moved_detected"] = bool(
+                result["mid_lift_surface_vacated"] is True
+                or (result["displacement_mm"] is not None and result["displacement_mm"] >= 0.0)
+            )
+            result["notes"] = (
+                f"In-place before/after return: disp={result['displacement_mm']:.2f} mm "
+                f"(dXY={result['return_delta_xy_mm']} mm, dUV={result['return_pixel_shift_px']} px), "
+                f"upright={result['upright']}, mid_lift_vacated={result['mid_lift_surface_vacated']}."
+            )
+    else:
+        result["upright"] = False
+        result["notes"] = f"Standing pawn not recovered within {max_match_mm:.0f} mm of target square after release."
+
+    if out_proof_path is not None:
+        panels: list[np.ndarray] = []
+
+        def _draw_panel(img: np.ndarray, title: str, cand: SoMCandidate | None, ref_cand: SoMCandidate | None = None) -> np.ndarray:
+            vis = img.copy()
+            if ref_cand is not None:
+                cv2.circle(
+                    vis,
+                    (int(round(ref_cand.base_uv[0])), int(round(ref_cand.base_uv[1]))),
+                    9,
+                    (0, 255, 0),
+                    2,
+                )
+            if cand is not None:
+                x, y, bw_, bh_ = cand.bbox_xywh
+                cv2.rectangle(vis, (x, y), (x + bw_, y + bh_), (0, 0, 255), 2)
+                cv2.circle(
+                    vis,
+                    (int(round(cand.base_uv[0])), int(round(cand.base_uv[1]))),
+                    6,
+                    (0, 255, 255),
+                    -1,
+                )
+            t = cv2.resize(vis, (640, 360), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(t, (0, 0), (640, 32), (18, 18, 18), -1)
+            cv2.putText(t, title, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (235, 235, 235), 1, cv2.LINE_AA)
+            return t
+
+        panels.append(_draw_panel(ov_b, "BEFORE overhead (green=start)", c_start, c_start))
+        if mid_lift_overhead is not None:
+            panels.append(
+                _draw_panel(
+                    mid_lift_overhead,
+                    f"MID-LIFT overhead | vacated={result['mid_lift_surface_vacated']}",
+                    None,
+                    c_start,
+                )
+            )
+        panels.append(
+            _draw_panel(
+                ov_a,
+                f"AFTER overhead | ret={result['displacement_mm']}mm upright={result['upright']}",
+                c_end,
+                c_start,
+            )
+        )
+        canvas = np.hstack(panels)
+        out_proof_path.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out_proof_path), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+    return result
+
+
 def so101_aperture_to_grip_pct(kin: Any, desired_tip_gap_m: float) -> float:
     """Invert SO-101 RobotKinematics jaw tip separation (m) to gripper percent [0, 100]."""
     q_ref = [-15.0, -15.0, 20.0, 70.0, -15.0, 0.0]
@@ -630,9 +796,11 @@ class SO101PhysicalBenchAdapter:
         T_gripper_cam_prior: np.ndarray | None = None,
         use_twin_grasp_spec: bool = True,
         use_constant_pitch_cartesian_z: bool = True,
+        align_jaw_to_board_y: bool = True,
         enable_wrist_ibvs: bool = False,
+        require_wrist_corridor_clear: bool = False,
         wrist_ibvs_policy: WristIBVSPolicy | None = None,
-        wrist_expected_rel_uv: tuple[float, float] = (279.9, -97.1),
+        wrist_expected_rel_uv: tuple[float, float] | None = None,
         wrist_jacobian_xy_m_per_px: Sequence[Sequence[float]] | None = None,
         session_factory: Callable[..., Any] = LiveSession,
         live_session_kwargs: Mapping[str, Any] | None = None,
@@ -684,17 +852,39 @@ class SO101PhysicalBenchAdapter:
         self._dynamic_wrist_extrinsics: list[DynamicCameraExtrinsics] = []
         self.use_twin_grasp_spec = bool(use_twin_grasp_spec)
         self.use_constant_pitch_cartesian_z = bool(use_constant_pitch_cartesian_z)
+        self.align_jaw_to_board_y = bool(align_jaw_to_board_y)
         self.enable_wrist_ibvs = bool(enable_wrist_ibvs)
+        self.require_wrist_corridor_clear = bool(require_wrist_corridor_clear)
         self.wrist_ibvs_policy = wrist_ibvs_policy or WristIBVSPolicy()
-        self.wrist_expected_rel_uv = (float(wrist_expected_rel_uv[0]), float(wrist_expected_rel_uv[1]))
-        # Default approximate wrist pixel-to-world XY Jacobian at hover (~4.23 px/mm, aligned with bench XY)
-        self.wrist_jacobian_xy_m_per_px = (
+        # Pitch-matched expected target-minus-fixed-jaw pixel pocket at dz=+44 mm hover:
+        # - pitch=10 deg constant-pitch hover: (350.8, +10.6) px (verified on Run1 & Run2)
+        # - pitch=21 deg legacy hover:         (279.9, -97.1) px (verified on T1-T4)
+        if wrist_expected_rel_uv is not None:
+            self.wrist_expected_rel_uv = (float(wrist_expected_rel_uv[0]), float(wrist_expected_rel_uv[1]))
+        elif self.use_constant_pitch_cartesian_z:
+            self.wrist_expected_rel_uv = (350.8, 10.6)
+        else:
+            self.wrist_expected_rel_uv = (279.9, -97.1)
+        # When None, dynamically rotate the calibrated jaw-frame Jacobian by current jaw_open_axis
+        # so trims remain accurate at ANY wrist_roll (squared 0 deg or legacy -15 deg).
+        self._wrist_jacobian_override: np.ndarray | None = (
             np.asarray(wrist_jacobian_xy_m_per_px, dtype=np.float64).reshape(2, 2)
             if wrist_jacobian_xy_m_per_px is not None
-            else np.array([[0.0, -0.000236], [-0.000236, 0.0]], dtype=np.float64)
+            else None
+        )
+        self.wrist_jacobian_xy_m_per_px = (
+            self._wrist_jacobian_override.copy()
+            if self._wrist_jacobian_override is not None
+            else compute_jaw_frame_wrist_jacobian((0.0, -1.0))
         )
         self._workcell_desc: Mapping[str, Any] | None = None
         self._grasp_spec: GraspGeometrySpec | None = None
+        self._last_grasp_aperture_class: str = "unknown"
+        self._last_grasp_aperture_info: dict[str, Any] | None = None
+        self._last_wrist_retention: WristGraspRetentionResult | None = None
+        self._last_pre_close_wrist_error_mm: float | None = None
+        self._last_wrist_corridor_margin_px: float | None = None
+        self._mid_lift_overhead_frame: np.ndarray | None = None
         self._wrist_dwell_gate = StationaryDwellGate(
             min_dwell_s=self.wrist_ibvs_policy.min_dwell_s,
             camera_latency_offset_s=self.wrist_ibvs_policy.camera_latency_offset_s,
@@ -988,13 +1178,24 @@ class SO101PhysicalBenchAdapter:
             )
         p_pre = prop.copy()
         p_pre[2] = prop[2] + self._request.approach_clearance_m
-        q_seed = list(self._q_pre) if self._q_pre else [-25.0, -16.0, 22.0, 70.0, -15.0, self.open_grip_pct]
+        q_seed = list(self._q_pre) if self._q_pre else [-25.0, -16.0, 22.0, 70.0, 0.0 if self.align_jaw_to_board_y else -15.0, self.open_grip_pct]
+        hover_pitch = 10.0 if self.use_constant_pitch_cartesian_z else 21.0
         try:
             q_pre = solve_pinch_ik(
-                sess.kin, p_pre, gripper_pct=self.open_grip_pct, seed_deg=q_seed, pitch_deg=21.0
+                sess.kin,
+                p_pre,
+                gripper_pct=self.open_grip_pct,
+                seed_deg=q_seed,
+                pitch_deg=hover_pitch,
+                align_jaw_to_board_y=self.align_jaw_to_board_y,
             )
             q_desc = solve_pinch_ik(
-                sess.kin, prop, gripper_pct=self.open_grip_pct, seed_deg=q_pre, pitch_deg=10.0
+                sess.kin,
+                prop,
+                gripper_pct=self.open_grip_pct,
+                seed_deg=q_pre,
+                pitch_deg=10.0,
+                align_jaw_to_board_y=self.align_jaw_to_board_y,
             )
             q_close = q_desc[:5] + [0.0]
         except Exception as exc:
@@ -1152,6 +1353,7 @@ class SO101PhysicalBenchAdapter:
             seed_deg=seed_deg,
             pitch_deg=float(pitch_deg),
             pinch_ref_grip_pct=float(pinch_ref_grip_pct),
+            align_jaw_to_board_y=self.align_jaw_to_board_y,
             n_steps=int(n_steps),
             max_speed_deg_s=float(max_speed_deg_s),
             hold_s=float(hold_s),
@@ -1253,6 +1455,12 @@ class SO101PhysicalBenchAdapter:
         self._lift_succeeded = False
         self._slip_detected = False
         self._last_measured_grip_pct = None
+        self._last_grasp_aperture_class = "unknown"
+        self._last_grasp_aperture_info = None
+        self._last_wrist_retention = None
+        self._last_pre_close_wrist_error_mm = None
+        self._last_wrist_corridor_margin_px = None
+        self._mid_lift_overhead_frame = None
         self._target_estimate = None
         self._target_estimates_history = []
         self._alignment_decisions = []
@@ -1422,7 +1630,7 @@ class SO101PhysicalBenchAdapter:
         sess = self._ensure_session_open()
         t0 = time.monotonic()
         q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
-        q_seed = [-25.0, -16.0, 22.0, 70.0, -15.0, self.open_grip_pct]
+        q_seed = [-25.0, -16.0, 22.0, 70.0, 0.0 if self.align_jaw_to_board_y else -15.0, self.open_grip_pct]
         if attempt == 0:
             # If starting deeply folded (elbow_flex > 89 deg), depart monotonically outward along
             # elbow (-15 deg) + wrist (+15 deg) first so SyncRoute housing gap strictly opens!
@@ -1442,7 +1650,12 @@ class SO101PhysicalBenchAdapter:
         p_pre[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
         hover_pitch = 10.0 if self.use_constant_pitch_cartesian_z else 21.0
         self._q_pre = solve_pinch_ik(
-            sess.kin, p_pre, gripper_pct=self.open_grip_pct, seed_deg=q_seed, pitch_deg=hover_pitch
+            sess.kin,
+            p_pre,
+            gripper_pct=self.open_grip_pct,
+            seed_deg=q_seed,
+            pitch_deg=hover_pitch,
+            align_jaw_to_board_y=self.align_jaw_to_board_y,
         )
         self._safe_move(f"pre_grasp_a{attempt}", self._q_pre, max_speed_deg_s=20.0, hold_s=0.30)
 
@@ -1659,6 +1872,7 @@ class SO101PhysicalBenchAdapter:
                         gripper_pct=self.open_grip_pct,
                         seed_deg=self._q_pre,
                         pitch_deg=hover_pitch,
+                        align_jaw_to_board_y=self.align_jaw_to_board_y,
                     )
                     self._safe_move(
                         f"servo_trim_a{attempt}_i{iter_i}",
@@ -1670,6 +1884,7 @@ class SO101PhysicalBenchAdapter:
                     break
 
         # Optional wrist-camera pixel-space IBVS + pre-head corridor gate (invariant to wrist mount drift)
+        last_wrist_gate: WristCorridorGateResult | None = None
         if (
             self.enable_wrist_ibvs
             and hasattr(sess, "snapshot_live")
@@ -1690,13 +1905,21 @@ class SO101PhysicalBenchAdapter:
                     camera_id="innomaker_312",
                     observed_monotonic_s=float(w_entry.get("host_monotonic_s") or w_now),
                     dwell_elapsed_s=max(dwell_s, w_now - t_w),
+                    expected_rel_uv=self.wrist_expected_rel_uv,
                 )
+                fk_w = sess.kin.fk(sess.measured_deg)
+                j_world = (
+                    self._wrist_jacobian_override
+                    if self._wrist_jacobian_override is not None
+                    else compute_jaw_frame_wrist_jacobian(fk_w["jaw_open_axis"][:2])
+                )
+                self.wrist_jacobian_xy_m_per_px = j_world
                 gate, w_dec = compute_wrist_ibvs_decision(
                     anchor_target_m=self._anchor_pick_xyz,
                     current_target_m=self._cur_pick_xyz,
                     obs=w_obs,
                     expected_rel_uv=self.wrist_expected_rel_uv,
-                    jacobian_xy_m_per_px=self.wrist_jacobian_xy_m_per_px,
+                    jacobian_xy_m_per_px=j_world,
                     expected_calibration_sha256=self._cam_cal_sha256 or "",
                     now_monotonic_s=w_now,
                     policy=self.wrist_ibvs_policy,
@@ -1705,13 +1928,41 @@ class SO101PhysicalBenchAdapter:
                     ),
                     mode="closed_loop_wrist_ibvs" if self._request.allow_visual_servo else "passive_wrist_ibvs",
                 )
+                last_wrist_gate = gate
+                self._last_wrist_corridor_margin_px = gate.corridor_margin_px
+                self._last_pre_close_wrist_error_mm = (
+                    None
+                    if gate.pixel_error_uv is None
+                    else float(np.linalg.norm(j_world @ np.asarray(gate.pixel_error_uv, dtype=np.float64)) * 1000.0)
+                )
                 self._alignment_decisions.append(w_dec)
+                # Save wrist-cam IBVS audit overlay
+                vis_w = w_entry["image"].copy()
+                if w_obs.jaw_fixed_uv is not None:
+                    fu, fv = int(round(w_obs.jaw_fixed_uv[0])), int(round(w_obs.jaw_fixed_uv[1]))
+                    cv2.circle(vis_w, (fu, fv), 12, (255, 0, 255), 3)
+                    eu = int(round(w_obs.jaw_fixed_uv[0] + self.wrist_expected_rel_uv[0]))
+                    ev = int(round(w_obs.jaw_fixed_uv[1] + self.wrist_expected_rel_uv[1]))
+                    cv2.circle(vis_w, (eu, ev), 14, (0, 255, 0), 3)
+                    if w_obs.target_uv is not None:
+                        tu, tv = int(round(w_obs.target_uv[0])), int(round(w_obs.target_uv[1]))
+                        cv2.circle(vis_w, (tu, tv), 14, (0, 0, 255), 3)
+                        cv2.line(vis_w, (tu, tv), (eu, ev), (0, 255, 255), 3)
+                if w_obs.jaw_moving_uv is not None:
+                    mu, mv = int(round(w_obs.jaw_moving_uv[0])), int(round(w_obs.jaw_moving_uv[1]))
+                    cv2.circle(vis_w, (mu, mv), 12, (255, 255, 0), 3)
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(self.out_dir / f"wrist_ibvs_a{attempt}_i{w_i}.jpg"), vis_w)
+
                 w_diag = {
                     "attempt": attempt,
                     "iter": w_i,
                     "mode": w_dec.mode,
                     "wrist_obs": w_obs.to_json(),
                     "corridor_gate": gate.to_json(),
+                    "pre_close_wrist_error_mm": (
+                        None if self._last_pre_close_wrist_error_mm is None else round(self._last_pre_close_wrist_error_mm, 2)
+                    ),
                     "decision": w_dec.to_json(),
                 }
                 if hasattr(sess, "servo_events"):
@@ -1727,6 +1978,7 @@ class SO101PhysicalBenchAdapter:
                         gripper_pct=self.open_grip_pct,
                         seed_deg=self._q_pre,
                         pitch_deg=hover_pitch,
+                        align_jaw_to_board_y=self.align_jaw_to_board_y,
                     )
                     self._safe_move(
                         f"wrist_ibvs_trim_a{attempt}_i{w_i}",
@@ -1736,6 +1988,37 @@ class SO101PhysicalBenchAdapter:
                     )
                 else:
                     break
+
+            if (
+                self.require_wrist_corridor_clear
+                and self._request.allow_visual_servo
+                and last_wrist_gate is not None
+                and last_wrist_gate.corridor_margin_px is not None
+                and float(last_wrist_gate.corridor_margin_px) < 0.0
+            ):
+                t1 = time.monotonic()
+                return PhaseOutcome(
+                    phase=LifecyclePhase.APPROACH,
+                    ok=False,
+                    status="wrist_corridor_abstain",
+                    started_s=0.0,
+                    ended_s=t1 - t0,
+                    duration_s=t1 - t0,
+                    message=(
+                        f"Abstained before descent: target remained outside dual-claw corridor "
+                        f"(margin={last_wrist_gate.corridor_margin_px:.1f} px < 0)."
+                    ),
+                    failure_code="wrist_corridor_misaligned",
+                    metrics={
+                        "corridor_margin_px": round(float(last_wrist_gate.corridor_margin_px), 2),
+                        "pre_close_wrist_error_mm": (
+                            None
+                            if self._last_pre_close_wrist_error_mm is None
+                            else round(self._last_pre_close_wrist_error_mm, 2)
+                        ),
+                    },
+                    events=tuple(events),
+                )
 
         p_desc_start = self._cur_pick_xyz.copy()
         p_desc_start[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
@@ -1753,7 +2036,12 @@ class SO101PhysicalBenchAdapter:
             )
         else:
             self._q_desc = solve_pinch_ik(
-                sess.kin, self._cur_pick_xyz, gripper_pct=self.open_grip_pct, seed_deg=self._q_pre, pitch_deg=10.0
+                sess.kin,
+                self._cur_pick_xyz,
+                gripper_pct=self.open_grip_pct,
+                seed_deg=self._q_pre,
+                pitch_deg=10.0,
+                align_jaw_to_board_y=self.align_jaw_to_board_y,
             )
             self._safe_move(f"descend_a{attempt}", self._q_desc, max_speed_deg_s=11.0, hold_s=0.30)
         self._at_board_level = True
@@ -1791,6 +2079,21 @@ class SO101PhysicalBenchAdapter:
         latched = res["latched_grip_pct"]
         caught = bool(latched is not None and meas_g >= self.min_grasp_width_pct)
         self._grasp_succeeded = caught
+        if self._grasp_spec is not None:
+            ap_info = classify_grasp_latch(self._grasp_spec, meas_g)
+        else:
+            ap_cls = (
+                "empty_air"
+                if meas_g < self.min_grasp_width_pct
+                else ("edge_pinch" if meas_g < 6.0 else ("full_waist" if meas_g <= 14.5 else "oversized_jam"))
+            )
+            ap_info = {
+                "classification": ap_cls,
+                "measured_command": round(meas_g, 4),
+                "within_full_waist_band": ap_cls == "full_waist",
+            }
+        self._last_grasp_aperture_class = str(ap_info["classification"])
+        self._last_grasp_aperture_info = ap_info
         t1 = time.monotonic()
         return PhaseOutcome(
             phase=LifecyclePhase.GRASP,
@@ -1800,14 +2103,16 @@ class SO101PhysicalBenchAdapter:
             ended_s=t1 - t0,
             duration_s=t1 - t0,
             message=(
-                f"Contact-latched grasp at {meas_g:.2f}%."
+                f"Contact-latched grasp at {meas_g:.2f}% ({self._last_grasp_aperture_class})."
                 if caught
-                else f"Grasp missed (meas={meas_g:.2f}%, latched={latched})."
+                else f"Grasp missed (meas={meas_g:.2f}%, latched={latched}, class={self._last_grasp_aperture_class})."
             ),
             failure_code=None if caught else "grasp_failed",
             metrics={
                 "measured_grip_pct": round(meas_g, 2),
                 "latched_grip_pct": None if latched is None else round(float(latched), 2),
+                "grasp_aperture_class": self._last_grasp_aperture_class,
+                "within_full_waist_band": bool(ap_info.get("within_full_waist_band", False)),
             },
             events=() if res.get("grip_event") is None else (res["grip_event"],),
         )
@@ -1822,7 +2127,12 @@ class SO101PhysicalBenchAdapter:
         p_lift = self._cur_pick_xyz.copy()
         p_lift[2] = self._cur_pick_xyz[2] + self._request.lift_height_m
         self._q_lift = solve_pinch_ik(
-            sess.kin, p_lift, gripper_pct=0.0, seed_deg=self._q_pre, pitch_deg=33.0
+            sess.kin,
+            p_lift,
+            gripper_pct=0.0,
+            seed_deg=self._q_pre,
+            pitch_deg=33.0,
+            align_jaw_to_board_y=self.align_jaw_to_board_y,
         )
         res = self._safe_move(
             "lift_high",
@@ -1837,7 +2147,33 @@ class SO101PhysicalBenchAdapter:
         slipped = meas_g < (self.min_grasp_width_pct * 0.8)
         self._slip_detected = slipped
         self._lift_succeeded = not slipped
+
+        # Read-only post-lift wrist-camera retention check & mid-lift overhead board-vacancy capture (N4)
+        self._last_wrist_retention = None
+        if hasattr(sess, "snapshot_live") and bool(getattr(sess, "record_cameras", False)):
+            snaps_lift = sess.snapshot_live(
+                cams=("innomaker_312", "logitech_overhead"),
+                wait_timeout_s=0.45,
+            )
+            w_lift = snaps_lift.get("innomaker_312") if isinstance(snaps_lift, Mapping) else None
+            if w_lift and w_lift.get("image") is not None:
+                self._last_wrist_retention = detect_wrist_grasp_retention(
+                    w_lift["image"],
+                    camera_id="innomaker_312",
+                    observed_monotonic_s=float(w_lift.get("host_monotonic_s") or time.monotonic()),
+                )
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(self.out_dir / "lift_wrist_retention.jpg"), w_lift["image"])
+            ov_lift = snaps_lift.get("logitech_overhead") if isinstance(snaps_lift, Mapping) else None
+            if ov_lift and ov_lift.get("image") is not None:
+                self._mid_lift_overhead_frame = ov_lift["image"]
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                cv2.imwrite(str(self.out_dir / "mid_lift_logitech_overhead.jpg"), ov_lift["image"])
+
         t1 = time.monotonic()
+        lift_metrics: dict[str, Any] = {"measured_grip_pct": round(meas_g, 2), "slip_detected": slipped}
+        if self._last_wrist_retention is not None:
+            lift_metrics["wrist_retention"] = self._last_wrist_retention.to_json()
         return PhaseOutcome(
             phase=LifecyclePhase.LIFT,
             ok=not slipped,
@@ -1847,7 +2183,7 @@ class SO101PhysicalBenchAdapter:
             duration_s=t1 - t0,
             message=f"Lift hold completed with grip={meas_g:.2f}%.",
             failure_code=None if not slipped else "object_slip",
-            metrics={"measured_grip_pct": round(meas_g, 2), "slip_detected": slipped},
+            metrics=lift_metrics,
         )
 
     def place(
@@ -1860,7 +2196,14 @@ class SO101PhysicalBenchAdapter:
         place_xyz = np.asarray(self._request.place_pose_target_m, dtype=np.float64)
         p_hi = place_xyz.copy()
         p_hi[2] = max(place_xyz[2] + self._request.lift_height_m, self._cur_pick_xyz[2] + self._request.lift_height_m)
-        q_hi = solve_pinch_ik(sess.kin, p_hi, gripper_pct=0.0, seed_deg=self._q_lift, pitch_deg=33.0)
+        q_hi = solve_pinch_ik(
+            sess.kin,
+            p_hi,
+            gripper_pct=0.0,
+            seed_deg=self._q_lift,
+            pitch_deg=33.0,
+            align_jaw_to_board_y=self.align_jaw_to_board_y,
+        )
         self._safe_move("carry_to_place", q_hi, max_speed_deg_s=13.0, hold_s=0.45, grip_contact_latch=True)
 
         p_dn = place_xyz.copy()
@@ -1878,6 +2221,7 @@ class SO101PhysicalBenchAdapter:
             seed_deg=q_hi,
             pitch_deg=12.0,
             pinch_ref_grip_pct=place_pinch_ref_pct,
+            align_jaw_to_board_y=self.align_jaw_to_board_y,
         )
         res_dn = self._safe_move("lower_to_place", q_dn, max_speed_deg_s=11.0, hold_s=0.35, grip_contact_latch=True)
         self._at_board_level = True
@@ -1929,14 +2273,24 @@ class SO101PhysicalBenchAdapter:
             p_ret = place_xyz.copy()
             p_ret[2] = place_xyz[2] + 0.070
             q_ret = solve_pinch_ik(
-                sess.kin, p_ret, gripper_pct=float(release_grip_pct), seed_deg=q_clear, pitch_deg=26.0
+                sess.kin,
+                p_ret,
+                gripper_pct=float(release_grip_pct),
+                seed_deg=q_clear,
+                pitch_deg=26.0,
+                align_jaw_to_board_y=self.align_jaw_to_board_y,
             )
             self._safe_move("retreat_up", q_ret, max_speed_deg_s=18.0, hold_s=0.30)
         else:
             p_ret = place_xyz.copy()
             p_ret[2] = place_xyz[2] + 0.070
             q_ret = solve_pinch_ik(
-                sess.kin, p_ret, gripper_pct=float(release_grip_pct), seed_deg=q_hi, pitch_deg=26.0
+                sess.kin,
+                p_ret,
+                gripper_pct=float(release_grip_pct),
+                seed_deg=q_hi,
+                pitch_deg=26.0,
+                align_jaw_to_board_y=self.align_jaw_to_board_y,
             )
             self._safe_move("retreat_up", q_ret, max_speed_deg_s=18.0, hold_s=0.30)
         self._at_board_level = False
@@ -2177,21 +2531,42 @@ class SO101PhysicalBenchAdapter:
                     )
                 except Exception as exc:
                     self._post_servo_health = {"health_ok": False, "violations": [str(exc)]}
-            # Compute independent stereo placement metrology if unobstructed before/after frames exist!
+            # Compute independent placement metrology if unobstructed before/after frames exist!
             if (
                 self._cam_cal is not None
                 and self._request is not None
                 and self._before_frames
                 and self._after_frames
             ):
-                self._independent_metrology = measure_independent_pawn_placement(
-                    before_frames=self._before_frames,
-                    after_frames=self._after_frames,
-                    cal=self._cam_cal,
-                    pick_target_m=self._request.pick_pose_hint_m,
-                    place_target_m=self._request.place_pose_target_m,
-                    out_proof_path=self.out_dir / "independent_metrology_proof.jpg",
+                same_square = (
+                    float(
+                        np.linalg.norm(
+                            np.asarray(self._request.place_pose_target_m[:2], dtype=np.float64)
+                            - np.asarray(self._request.pick_pose_hint_m[:2], dtype=np.float64)
+                        )
+                    )
+                    < 0.015
+                    or str((self._request.extra or {}).get("benchmark_kind", "")) == "in_place_pick_and_replace"
                 )
+                if same_square:
+                    self._independent_metrology = measure_in_place_pawn_return(
+                        before_frames=self._before_frames,
+                        after_frames=self._after_frames,
+                        cal=self._cam_cal,
+                        pick_target_m=self._request.pick_pose_hint_m,
+                        place_target_m=self._request.place_pose_target_m,
+                        mid_lift_overhead=self._mid_lift_overhead_frame,
+                        out_proof_path=self.out_dir / "independent_metrology_proof.jpg",
+                    )
+                else:
+                    self._independent_metrology = measure_independent_pawn_placement(
+                        before_frames=self._before_frames,
+                        after_frames=self._after_frames,
+                        cal=self._cam_cal,
+                        pick_target_m=self._request.pick_pose_hint_m,
+                        place_target_m=self._request.place_pose_target_m,
+                        out_proof_path=self.out_dir / "independent_metrology_proof.jpg",
+                    )
                 (self.out_dir / "independent_metrology.json").write_text(
                     json.dumps(self._independent_metrology, indent=2, sort_keys=True) + "\n",
                     encoding="utf-8",

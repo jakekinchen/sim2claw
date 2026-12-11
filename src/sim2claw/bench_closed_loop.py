@@ -268,9 +268,184 @@ def intersect_ray_with_z_plane(P: np.ndarray, uv: Sequence[float], z_m: float) -
     return np.array([float(xy[0]), float(xy[1]), float(z_m)], dtype=np.float64)
 
 
+def intersect_ray_with_plane(
+    P: np.ndarray,
+    uv: Sequence[float],
+    plane_abc: Sequence[float],
+    *,
+    height_above_plane_m: float = 0.0,
+) -> np.ndarray:
+    """Intersect pixel ray (u, v) from camera P with 3D plane z = a*x + b*y + c + h."""
+    u, v = float(uv[0]), float(uv[1])
+    a, b, c = float(plane_abc[0]), float(plane_abc[1]), float(plane_abc[2]) + float(height_above_plane_m)
+    r0 = P[0] - u * P[2]
+    r1 = P[1] - v * P[2]
+    A = np.array(
+        [
+            [r0[0], r0[1], r0[2]],
+            [r1[0], r1[1], r1[2]],
+            [a, b, -1.0],
+        ],
+        dtype=np.float64,
+    )
+    rhs = np.array([-r0[3], -r1[3], -c], dtype=np.float64)
+    return np.linalg.solve(A, rhs).astype(np.float64)
+
+
+def project_points_pinhole(
+    K: np.ndarray,
+    dist_coeffs: Sequence[float] | np.ndarray,
+    rvec: Sequence[float] | np.ndarray,
+    tvec: Sequence[float] | np.ndarray,
+    xyz_m: np.ndarray,
+) -> np.ndarray:
+    """Project N×3 (or 3,) world points using zero-skew Brown-Conrady pinhole parameters."""
+    arr = np.asarray(xyz_m, dtype=np.float64)
+    single = arr.ndim == 1
+    pts = arr.reshape(1, 3) if single else arr.reshape(-1, 3)
+    K_arr = np.asarray(K, dtype=np.float64).reshape(3, 3)
+    dist_arr = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1, 1)
+    rv = np.asarray(rvec, dtype=np.float64).reshape(3, 1)
+    tv = np.asarray(tvec, dtype=np.float64).reshape(3, 1)
+    uv, _ = cv2.projectPoints(pts, rv, tv, K_arr, dist_arr)
+    uv = uv.reshape(-1, 2)
+    return uv[0] if single else uv
+
+
+def intersect_pinhole_ray_with_plane(
+    K: np.ndarray,
+    dist_coeffs: Sequence[float] | np.ndarray,
+    rvec: Sequence[float] | np.ndarray,
+    tvec: Sequence[float] | np.ndarray,
+    uv: Sequence[float],
+    plane_abc: Sequence[float],
+    *,
+    height_above_plane_m: float = 0.0,
+) -> np.ndarray:
+    """Intersect undistorted pinhole ray (u, v) with 3D plane z = a*x + b*y + c + h."""
+    K_arr = np.asarray(K, dtype=np.float64).reshape(3, 3)
+    dist_arr = np.asarray(dist_coeffs, dtype=np.float64).reshape(-1, 1)
+    R, _ = cv2.Rodrigues(np.asarray(rvec, dtype=np.float64).reshape(3, 1))
+    tv = np.asarray(tvec, dtype=np.float64).reshape(3)
+    pt_n = cv2.undistortPoints(
+        np.array([[[float(uv[0]), float(uv[1])]]], dtype=np.float64), K_arr, dist_arr
+    ).reshape(2)
+    ray_cam = np.array([float(pt_n[0]), float(pt_n[1]), 1.0], dtype=np.float64)
+    cam_c = -(R.T @ tv)
+    ray_w = R.T @ ray_cam
+    a, b, c = float(plane_abc[0]), float(plane_abc[1]), float(plane_abc[2]) + float(height_above_plane_m)
+    denom = float(ray_w[2] - a * ray_w[0] - b * ray_w[1])
+    if abs(denom) < 1e-12:
+        raise ValueError("Camera ray is parallel to board plane.")
+    s = (a * float(cam_c[0]) + b * float(cam_c[1]) + c - float(cam_c[2])) / denom
+    return (cam_c + s * ray_w).astype(np.float64)
+
+
+def fit_zero_skew_pinhole_projection(
+    xyz_m: np.ndarray,
+    uv_px: np.ndarray,
+    *,
+    image_size: tuple[int, int] = (1920, 1080),
+    f_prior: float = 1380.0,
+    use_radial_distortion: bool = True,
+    huber_px: float = 3.0,
+    reg_f: float = 0.002,
+    reg_pp: float = 0.05,
+    reg_k1: float = 5.0,
+    reg_k2: float = 10.0,
+) -> dict[str, Any]:
+    """Fit a physically constrained zero-skew (K[0,1] == 0, fx == fy) Brown-Conrady pinhole camera.
+
+    Eliminates the ill-conditioned skew/principal-point overfitting produced by unconstrained
+    11-DOF linear DLT on small elevated calibration boxes.
+    """
+    from scipy.optimize import least_squares
+
+    X = np.asarray(xyz_m, dtype=np.float64).reshape(-1, 3)
+    U = np.asarray(uv_px, dtype=np.float64).reshape(-1, 2)
+    if len(X) < 6:
+        raise ValueError(f"Need at least 6 3D-2D correspondences for zero-skew pinhole fit, got {len(X)}")
+    w_img, h_img = float(image_size[0]), float(image_size[1])
+    K0 = np.array([[f_prior, 0.0, 0.5 * w_img], [0.0, f_prior, 0.5 * h_img], [0.0, 0.0, 1.0]], dtype=np.float64)
+    ok, rvec0, tvec0 = cv2.solvePnP(X, U, K0, np.zeros(5, dtype=np.float64), flags=cv2.SOLVEPNP_ITERATIVE)
+    if not ok:
+        raise RuntimeError("Initial solvePnP failed for zero-skew pinhole fit.")
+
+    if use_radial_distortion:
+        p0 = np.array([f_prior, 0.5 * w_img, 0.5 * h_img, 0.0, 0.0, *rvec0.reshape(3), *tvec0.reshape(3)], dtype=np.float64)
+        lb = np.array([950.0, 0.5 * w_img - 110.0, 0.5 * h_img - 110.0, -0.5, -0.5, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf])
+        ub = np.array([1900.0, 0.5 * w_img + 110.0, 0.5 * h_img + 110.0, 0.5, 0.5, np.inf, np.inf, np.inf, np.inf, np.inf, np.inf])
+    else:
+        p0 = np.array([f_prior, 0.5 * w_img, 0.5 * h_img, *rvec0.reshape(3), *tvec0.reshape(3)], dtype=np.float64)
+        lb = np.array([950.0, 0.5 * w_img - 110.0, 0.5 * h_img - 110.0, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf, -np.inf])
+        ub = np.array([1900.0, 0.5 * w_img + 110.0, 0.5 * h_img + 110.0, np.inf, np.inf, np.inf, np.inf, np.inf, np.inf])
+
+    def _unpack(p: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+        f, cx, cy = float(p[0]), float(p[1]), float(p[2])
+        K = np.array([[f, 0.0, cx], [0.0, f, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+        if use_radial_distortion:
+            dist = np.array([float(p[3]), float(p[4]), 0.0, 0.0, 0.0], dtype=np.float64)
+            rv = p[5:8].copy()
+            tv = p[8:11].copy()
+        else:
+            dist = np.zeros(5, dtype=np.float64)
+            rv = p[3:6].copy()
+            tv = p[6:9].copy()
+        return K, dist, rv, tv
+
+    def _residuals(p: np.ndarray) -> np.ndarray:
+        K, dist, rv, tv = _unpack(p)
+        pred = project_points_pinhole(K, dist, rv, tv, X)
+        r_px = (pred - U).reshape(-1)
+        reg = [
+            reg_f * (float(p[0]) - f_prior),
+            reg_pp * (float(p[1]) - 0.5 * w_img),
+            reg_pp * (float(p[2]) - 0.5 * h_img),
+        ]
+        if use_radial_distortion:
+            reg.extend([reg_k1 * float(p[3]), reg_k2 * float(p[4])])
+        return np.concatenate([r_px, np.asarray(reg, dtype=np.float64)])
+
+    sol = least_squares(_residuals, p0, bounds=(lb, ub), loss="soft_l1", f_scale=float(huber_px))
+    K_fit, dist_fit, rvec_fit, tvec_fit = _unpack(sol.x)
+    R_fit, _ = cv2.Rodrigues(rvec_fit.reshape(3, 1))
+    P_lin = K_fit @ np.hstack([R_fit, tvec_fit.reshape(3, 1)])
+    cam_c = -(R_fit.T @ tvec_fit)
+    errs = np.linalg.norm(project_points_pinhole(K_fit, dist_fit, rvec_fit, tvec_fit, X) - U, axis=1)
+    return {
+        "model": "zero_skew_brown_conrady_pinhole",
+        "K": K_fit,
+        "dist_coeffs": dist_fit,
+        "rvec": rvec_fit,
+        "tvec": tvec_fit,
+        "P_linear": P_lin,
+        "skew": float(K_fit[0, 1]),
+        "camera_center_m": cam_c,
+        "image_size": [int(image_size[0]), int(image_size[1])],
+        "reproj_rmse_px": float(np.sqrt(np.mean(errs ** 2))),
+        "reproj_max_px": float(np.max(errs)),
+        "per_point_err_px": [round(float(e), 2) for e in errs],
+    }
+
+
+def fit_board_plane_abc(xyz_board_m: np.ndarray) -> tuple[float, float, float]:
+    """Fit 3D board plane z = a*x + b*y + c from >=3 board-surface 3D points."""
+    pts = np.asarray(xyz_board_m, dtype=np.float64).reshape(-1, 3)
+    if len(pts) < 3:
+        raise ValueError(f"Need at least 3 points to fit board plane, got {len(pts)}")
+    A = np.column_stack([pts[:, 0], pts[:, 1], np.ones(len(pts), dtype=np.float64)])
+    coef, _, _, _ = np.linalg.lstsq(A, pts[:, 2], rcond=None)
+    return (float(coef[0]), float(coef[1]), float(coef[2]))
+
+
 @dataclass
 class BenchCameraCalibration:
-    """Persisted multi-camera calibration for the physical SO-101 workcell."""
+    """Persisted multi-camera calibration for the physical SO-101 workcell.
+
+    Supports both legacy ``sim2claw.bench_cameras.v1`` (linear ``P_3x4``) and upgraded
+    ``sim2claw.bench_cameras.v2`` (zero-skew Brown-Conrady pinhole ``K, dist_coeffs, rvec, tvec``
+    plus optional 3D tilted ``board_plane_abc = (a, b, c)`` and held-out board-plane error).
+    """
 
     projections: dict[str, np.ndarray]
     board_top_z_m: float
@@ -281,11 +456,47 @@ class BenchCameraCalibration:
     num_points: int = 0
     notes: str = ""
     source_path: str | None = None
+    pinhole_models: dict[str, dict[str, Any]] = field(default_factory=dict)
+    board_plane_abc: tuple[float, float, float] | None = None
+    held_out_board_rmse_mm: float | None = None
+    source_calibration_sha256: str | None = None
+    schema: str = "sim2claw.bench_cameras.v1"
+
+    def board_z_at_xy(self, x_m: float, y_m: float) -> float:
+        if self.board_plane_abc is not None:
+            a, b, c = self.board_plane_abc
+            return float(a * float(x_m) + b * float(y_m) + c)
+        return float(self.board_top_z_m)
+
+    def has_zero_skew_pinhole(self, cam: str) -> bool:
+        m = self.pinhole_models.get(cam)
+        if not m:
+            return False
+        K = np.asarray(m["K"], dtype=np.float64).reshape(3, 3)
+        return abs(float(K[0, 1])) < 1e-9
 
     def project(self, cam: str, xyz_m: Sequence[float]) -> np.ndarray:
+        m = self.pinhole_models.get(cam)
+        if m is not None:
+            return project_points_pinhole(
+                np.asarray(m["K"], dtype=np.float64),
+                np.asarray(m["dist_coeffs"], dtype=np.float64),
+                np.asarray(m["rvec"], dtype=np.float64),
+                np.asarray(m["tvec"], dtype=np.float64),
+                np.asarray(xyz_m, dtype=np.float64),
+            )
         return project_points(self.projections[cam], np.asarray(xyz_m, dtype=np.float64))
 
     def jacobian_px_per_m(self, cam: str, xyz_m: Sequence[float]) -> np.ndarray:
+        if cam in self.pinhole_models:
+            x0 = np.asarray(xyz_m, dtype=np.float64).reshape(3)
+            eps = 1e-4
+            J = np.zeros((2, 3), dtype=np.float64)
+            for axis in range(3):
+                dp = np.zeros(3, dtype=np.float64)
+                dp[axis] = eps
+                J[:, axis] = (self.project(cam, x0 + dp) - self.project(cam, x0 - dp)) / (2.0 * eps)
+            return J
         return projection_jacobian_xyz(self.projections[cam], xyz_m)
 
     def triangulate(
@@ -293,12 +504,43 @@ class BenchCameraCalibration:
         uv_overhead: Sequence[float],
         uv_833: Sequence[float],
     ) -> tuple[np.ndarray, float]:
-        return triangulate_two_views(
+        xyz, rms_px = triangulate_two_views(
             self.projections["logitech_overhead"],
             uv_overhead,
             self.projections["innomaker_833"],
             uv_833,
         )
+        if "logitech_overhead" in self.pinhole_models or "innomaker_833" in self.pinhole_models:
+            obs = np.array(
+                [float(uv_overhead[0]), float(uv_overhead[1]), float(uv_833[0]), float(uv_833[1])],
+                dtype=np.float64,
+            )
+            for _ in range(8):
+                pred = np.concatenate(
+                    [self.project("logitech_overhead", xyz), self.project("innomaker_833", xyz)]
+                )
+                res = pred - obs
+                J = np.vstack(
+                    [
+                        self.jacobian_px_per_m("logitech_overhead", xyz),
+                        self.jacobian_px_per_m("innomaker_833", xyz),
+                    ]
+                )
+                H = J.T @ J + 1e-9 * np.eye(3)
+                try:
+                    step = -np.linalg.solve(H, J.T @ res)
+                except np.linalg.LinAlgError:
+                    break
+                xyz = xyz + step
+                if float(np.linalg.norm(step)) < 1e-7:
+                    break
+            pred = np.concatenate(
+                [self.project("logitech_overhead", xyz), self.project("innomaker_833", xyz)]
+            )
+            e1 = float(np.linalg.norm(pred[:2] - obs[:2]))
+            e2 = float(np.linalg.norm(pred[2:] - obs[2:]))
+            rms_px = math.sqrt(0.5 * (e1 * e1 + e2 * e2))
+        return xyz, rms_px
 
     def intersect_board(
         self,
@@ -307,6 +549,25 @@ class BenchCameraCalibration:
         *,
         height_above_board_m: float = 0.0,
     ) -> np.ndarray:
+        plane_abc = self.board_plane_abc or (0.0, 0.0, float(self.board_top_z_m))
+        m = self.pinhole_models.get(cam)
+        if m is not None:
+            return intersect_pinhole_ray_with_plane(
+                np.asarray(m["K"], dtype=np.float64),
+                np.asarray(m["dist_coeffs"], dtype=np.float64),
+                np.asarray(m["rvec"], dtype=np.float64),
+                np.asarray(m["tvec"], dtype=np.float64),
+                uv,
+                plane_abc,
+                height_above_plane_m=float(height_above_board_m),
+            )
+        if self.board_plane_abc is not None:
+            return intersect_ray_with_plane(
+                self.projections[cam],
+                uv,
+                plane_abc,
+                height_above_plane_m=float(height_above_board_m),
+            )
         return intersect_ray_with_z_plane(
             self.projections[cam], uv, self.board_top_z_m + float(height_above_board_m)
         )
@@ -362,8 +623,8 @@ class BenchCameraCalibration:
         return dx
 
     def to_dict(self) -> dict[str, Any]:
-        return {
-            "schema": "sim2claw.bench_cameras.v1",
+        payload: dict[str, Any] = {
+            "schema": "sim2claw.bench_cameras.v2" if (self.pinhole_models or self.board_plane_abc is not None) else self.schema,
             "calibrated_utc": self.calibrated_utc,
             "bundle_path": self.bundle_path,
             "num_points": self.num_points,
@@ -373,6 +634,28 @@ class BenchCameraCalibration:
             "projections": {k: v.tolist() for k, v in self.projections.items()},
             "notes": self.notes,
         }
+        if self.pinhole_models:
+            pm_out: dict[str, Any] = {}
+            for cam, m in self.pinhole_models.items():
+                K = np.asarray(m["K"], dtype=np.float64).reshape(3, 3)
+                pm_out[cam] = {
+                    "model": str(m.get("model", "zero_skew_brown_conrady_pinhole")),
+                    "K": K.tolist(),
+                    "skew": float(K[0, 1]),
+                    "dist_coeffs": [float(v) for v in np.asarray(m["dist_coeffs"]).reshape(-1)],
+                    "rvec": [float(v) for v in np.asarray(m["rvec"]).reshape(3)],
+                    "tvec": [float(v) for v in np.asarray(m["tvec"]).reshape(3)],
+                    "reproj_rmse_px": None if m.get("reproj_rmse_px") is None else float(m["reproj_rmse_px"]),
+                    "image_size": list(m.get("image_size", [1920, 1080])),
+                }
+            payload["pinhole_models"] = pm_out
+        if self.board_plane_abc is not None:
+            payload["board_plane_abc"] = [float(v) for v in self.board_plane_abc]
+        if self.held_out_board_rmse_mm is not None:
+            payload["held_out_board_rmse_mm"] = float(self.held_out_board_rmse_mm)
+        if self.source_calibration_sha256 is not None:
+            payload["source_calibration_sha256"] = str(self.source_calibration_sha256)
+        return payload
 
     def save(self, path: Path = DEFAULT_BENCH_CAM_CAL) -> Path:
         path = Path(path)
@@ -384,6 +667,29 @@ class BenchCameraCalibration:
     def load(cls, path: Path = DEFAULT_BENCH_CAM_CAL) -> "BenchCameraCalibration":
         resolved = Path(path).resolve()
         data = json.loads(resolved.read_text(encoding="utf-8"))
+        pm_raw = data.get("pinhole_models") or {}
+        pinhole_models: dict[str, dict[str, Any]] = {}
+        for cam, m in pm_raw.items():
+            K = np.asarray(m["K"], dtype=np.float64).reshape(3, 3)
+            if abs(float(K[0, 1])) > 1e-9:
+                raise ValueError(
+                    f"Camera {cam!r} pinhole model violates zero-skew invariant: K[0,1]={K[0,1]}"
+                )
+            pinhole_models[str(cam)] = {
+                "model": str(m.get("model", "zero_skew_brown_conrady_pinhole")),
+                "K": K,
+                "dist_coeffs": np.asarray(m["dist_coeffs"], dtype=np.float64).reshape(-1),
+                "rvec": np.asarray(m["rvec"], dtype=np.float64).reshape(3),
+                "tvec": np.asarray(m["tvec"], dtype=np.float64).reshape(3),
+                "reproj_rmse_px": m.get("reproj_rmse_px"),
+                "image_size": list(m.get("image_size", [1920, 1080])),
+            }
+        plane_raw = data.get("board_plane_abc")
+        board_plane_abc = (
+            (float(plane_raw[0]), float(plane_raw[1]), float(plane_raw[2]))
+            if plane_raw is not None
+            else None
+        )
         return cls(
             projections={k: np.asarray(v, dtype=np.float64) for k, v in data["projections"].items()},
             board_top_z_m=float(data["board_top_z_m"]),
@@ -394,7 +700,107 @@ class BenchCameraCalibration:
             num_points=int(data.get("num_points", 0)),
             notes=str(data.get("notes", "")),
             source_path=str(resolved),
+            pinhole_models=pinhole_models,
+            board_plane_abc=board_plane_abc,
+            held_out_board_rmse_mm=(
+                None if data.get("held_out_board_rmse_mm") is None else float(data["held_out_board_rmse_mm"])
+            ),
+            source_calibration_sha256=data.get("source_calibration_sha256"),
+            schema=str(data.get("schema", "sim2claw.bench_cameras.v1")),
         )
+
+
+def build_board_grounded_zero_skew_calibration(
+    base_cal: BenchCameraCalibration,
+    *,
+    cam: str = "logitech_overhead",
+    train_xyz_m: np.ndarray,
+    train_uv_px: np.ndarray,
+    held_out_xyz_m: np.ndarray | None = None,
+    held_out_uv_px: np.ndarray | None = None,
+    board_plane_abc: tuple[float, float, float] | None = None,
+    image_size: tuple[int, int] = (1920, 1080),
+    f_prior: float = 1380.0,
+    use_radial_distortion: bool = True,
+    save_path: Path | None = None,
+) -> BenchCameraCalibration:
+    """Create a new zero-skew Brown-Conrady calibration grounded to board-level correspondences.
+
+    Never mutates ``base_cal`` or its on-disk source file; binds ``source_calibration_sha256``
+    and computes empirical out-of-sample ``held_out_board_rmse_mm`` when held-out correspondences
+    are supplied.
+    """
+    fit = fit_zero_skew_pinhole_projection(
+        train_xyz_m,
+        train_uv_px,
+        image_size=image_size,
+        f_prior=f_prior,
+        use_radial_distortion=use_radial_distortion,
+    )
+    if abs(float(fit["skew"])) > 1e-9:
+        raise ValueError(f"Zero-skew invariant violated: skew={fit['skew']}")
+    new_projs = {k: np.asarray(v, dtype=np.float64).copy() for k, v in base_cal.projections.items()}
+    new_projs[cam] = np.asarray(fit["P_linear"], dtype=np.float64).copy()
+    new_reproj = dict(base_cal.reproj_rmse_px)
+    new_reproj[cam] = float(fit["reproj_rmse_px"])
+    new_pm = {k: dict(v) for k, v in base_cal.pinhole_models.items()}
+    new_pm[cam] = {
+        "model": fit["model"],
+        "K": fit["K"],
+        "dist_coeffs": fit["dist_coeffs"],
+        "rvec": fit["rvec"],
+        "tvec": fit["tvec"],
+        "reproj_rmse_px": fit["reproj_rmse_px"],
+        "image_size": list(fit["image_size"]),
+    }
+
+    src_sha = (
+        sha256_file(Path(base_cal.source_path))
+        if base_cal.source_path and Path(base_cal.source_path).is_file()
+        else sha256_of(base_cal.to_dict())
+    )
+    plane = board_plane_abc if board_plane_abc is not None else base_cal.board_plane_abc
+
+    held_rmse_mm: float | None = None
+    if held_out_xyz_m is not None and held_out_uv_px is not None and len(held_out_xyz_m) > 0:
+        Xh = np.asarray(held_out_xyz_m, dtype=np.float64).reshape(-1, 3)
+        Uh = np.asarray(held_out_uv_px, dtype=np.float64).reshape(-1, 2)
+        errs_mm: list[float] = []
+        for xyz_i, uv_i in zip(Xh, Uh, strict=True):
+            est = intersect_pinhole_ray_with_plane(
+                fit["K"],
+                fit["dist_coeffs"],
+                fit["rvec"],
+                fit["tvec"],
+                uv_i,
+                (0.0, 0.0, float(xyz_i[2])),
+                height_above_plane_m=0.0,
+            )
+            errs_mm.append(float(np.linalg.norm(est[:2] - xyz_i[:2]) * 1000.0))
+        held_rmse_mm = float(math.sqrt(float(np.mean(np.square(errs_mm)))))
+
+    cal_v2 = BenchCameraCalibration(
+        projections=new_projs,
+        board_top_z_m=float(base_cal.board_top_z_m if plane is None else plane[2]),
+        reproj_rmse_px=new_reproj,
+        loo_3d_rmse_mm=float(held_rmse_mm if held_rmse_mm is not None else base_cal.loo_3d_rmse_mm),
+        calibrated_utc=datetime.now(UTC).isoformat(),
+        bundle_path=base_cal.bundle_path,
+        num_points=int(len(train_xyz_m)),
+        notes=(
+            f"Zero-skew Brown-Conrady pinhole ({cam}, skew=0.0, n_train={len(train_xyz_m)}, "
+            f"reproj_rmse={fit['reproj_rmse_px']:.2f}px, held_out_board_rmse_mm={held_rmse_mm})"
+        ),
+        source_path=None if save_path is None else str(Path(save_path).resolve()),
+        pinhole_models=new_pm,
+        board_plane_abc=plane,
+        held_out_board_rmse_mm=held_rmse_mm,
+        source_calibration_sha256=src_sha,
+        schema="sim2claw.bench_cameras.v2",
+    )
+    if save_path is not None:
+        cal_v2.save(save_path)
+    return cal_v2
 
 
 # --- Visual landmark detectors (pink jaw tips + epipolar-matched board pawns) ---
@@ -712,8 +1118,15 @@ def solve_pinch_ik(
     pitch_deg: float = 12.0,
     wrist_roll_deg: float = -15.0,
     pinch_ref_grip_pct: float = 6.0,
+    align_jaw_to_board_y: bool = False,
 ) -> list[float]:
-    """Solve IK so the closed-jaw pinch midpoint (at pinch_ref_grip_pct) hits target_pinch_m."""
+    """Solve IK so the closed-jaw pinch midpoint (at pinch_ref_grip_pct) hits target_pinch_m.
+
+    When ``align_jaw_to_board_y=True``, ``wrist_roll_deg`` is solved automatically so the
+    jaw opening axis ``jaw_open_axis`` lies squarely along board ``-Y`` (0.0 deg XY twist),
+    eliminating diagonal lateral-wedge grasp disturbances caused by a fixed wrist roll across
+    different ``shoulder_pan`` angles.
+    """
     target = np.asarray(target_pinch_m, dtype=np.float64).reshape(3)
     rad = math.radians(pitch_deg)
     axis = np.array([0.02, -math.sin(rad), -math.cos(rad)], dtype=np.float64)
@@ -721,12 +1134,18 @@ def solve_pinch_ik(
 
     jaw_t = target.copy()
     q_cur = list(seed_deg)
-    for _ in range(6):
+    roll_cur = (
+        float(np.clip(seed_deg[4], -45.0, 45.0))
+        if align_jaw_to_board_y
+        else float(wrist_roll_deg)
+    )
+    max_iters = 8 if align_jaw_to_board_y else 6
+    for _ in range(max_iters):
         sol = kin.solve_ik(
             jaw_t,
             approach_axis=axis,
             seed_deg=q_cur,
-            wrist_roll_deg=wrist_roll_deg,
+            wrist_roll_deg=roll_cur,
             gripper_pct=gripper_pct,
         )
         q_sol = list(sol["q_deg"])
@@ -736,11 +1155,53 @@ def solve_pinch_ik(
             + np.asarray(fk_pinch["moving_tip_xyz_m"], dtype=np.float64)
         )
         err = target - pinch_mid
+        twist_deg = 0.0
+        if align_jaw_to_board_y:
+            op_xy = np.asarray(fk_pinch["jaw_open_axis"][:2], dtype=np.float64)
+            if float(np.linalg.norm(op_xy)) > 1e-6:
+                twist_deg = math.degrees(math.atan2(float(op_xy[0]), -float(op_xy[1])))
+                roll_cur = float(np.clip(roll_cur - twist_deg, -45.0, 45.0))
         jaw_t = jaw_t + err
         q_cur = q_sol[:5] + [float(gripper_pct)]
-        if float(np.linalg.norm(err)) < 1e-4:
+        if float(np.linalg.norm(err)) < 1e-4 and (not align_jaw_to_board_y or abs(twist_deg) < 0.25):
             break
     return q_cur
+
+
+# Calibrated jaw-frame wrist-camera Jacobian d([d_perp_m, d_open_m]) / d([err_u_px, err_v_px])
+# empirically cross-validated against phase7 pure-XY servo holds ([[+0.1325, -0.0295], [+0.0155, +0.1106]] mm/px)
+# and Run2 4-pawn single-frame planar geometry ([[+0.1082, +0.0078], [-0.0224, +0.1583]] mm/px).
+DEFAULT_WRIST_JAW_JACOBIAN_M_PER_PX = np.array(
+    [[0.000122, -0.000010], [-0.000004, 0.000125]], dtype=np.float64
+)
+
+
+def compute_jaw_frame_wrist_jacobian(
+    jaw_open_axis_xy: Sequence[float],
+    j_jaw_m_per_px: Sequence[Sequence[float]] | None = None,
+) -> np.ndarray:
+    """Rotate the jaw-frame wrist IBVS Jacobian into world XY for the current jaw orientation.
+
+    In the jaw frame, ``e_open = unit(jaw_open_axis_xy)`` points along the moving-jaw opening
+    direction (``[0, -1]`` when squared to board Y) and ``e_perp = [-e_open_y, e_open_x]`` points
+    perpendicular to the jaws (``[+1, 0]`` when squared). Because the wrist camera rotates rigidly
+    with ``wrist_roll``, rotating ``J_jaw`` by ``[e_perp, e_open]`` keeps pixel-to-world trims
+    accurate at any ``wrist_roll`` or ``shoulder_pan`` angle.
+    """
+    op = np.asarray(jaw_open_axis_xy, dtype=np.float64).reshape(2)
+    op_norm = float(np.linalg.norm(op))
+    if op_norm < 1e-6:
+        e_op = np.array([0.0, -1.0], dtype=np.float64)
+    else:
+        e_op = op / op_norm
+    e_perp = np.array([-e_op[1], e_op[0]], dtype=np.float64)
+    R_jaw_to_world = np.column_stack([e_perp, e_op])
+    J_jaw = (
+        DEFAULT_WRIST_JAW_JACOBIAN_M_PER_PX
+        if j_jaw_m_per_px is None
+        else np.asarray(j_jaw_m_per_px, dtype=np.float64).reshape(2, 2)
+    )
+    return R_jaw_to_world @ J_jaw
 
 
 def compile_cartesian_z_waypoints(
@@ -753,6 +1214,7 @@ def compile_cartesian_z_waypoints(
     pitch_deg: float = 10.0,
     wrist_roll_deg: float = -15.0,
     pinch_ref_grip_pct: float = 6.0,
+    align_jaw_to_board_y: bool = False,
     n_steps: int = 8,
     max_speed_deg_s: float = 11.0,
     hold_s: float = 0.0,
@@ -775,6 +1237,7 @@ def compile_cartesian_z_waypoints(
             pitch_deg=float(pitch_deg),
             wrist_roll_deg=float(wrist_roll_deg),
             pinch_ref_grip_pct=float(pinch_ref_grip_pct),
+            align_jaw_to_board_y=bool(align_jaw_to_board_y),
         )
         wps.append(
             Waypoint(
@@ -795,10 +1258,18 @@ def detect_wrist_jaw_and_target(
     observed_monotonic_s: float = 0.0,
     dwell_elapsed_s: float = 0.0,
     min_jaw_area_px: int = 1500,
-    min_target_area_px: int = 12000,
+    min_target_area_px: int = 8000,
     max_target_area_px: int = 155000,
+    expected_rel_uv: tuple[float, float] | None = None,
 ) -> "WristFeatureObservation":
-    """Detect visible pink jaw tip(s) and dark target centroid directly in wrist-cam pixels."""
+    """Detect visible pink jaw tip(s) and dark target centroid directly in wrist-cam pixels.
+
+    When both fixed and moving pink jaw tips are visible (e.g., ``open ≈ 18%`` at constant
+    ``10°`` hover), the search ROI spans the full open dual-claw corridor
+    ``v ∈ [fixed_v - 180, moving_v + 40]`` so centered targets inside the corridor are never
+    clipped, while wide border/apron strips are rejected and the compact target closest to the
+    capture pocket is selected.
+    """
     from .action_harness.wrist_ibvs import WristFeatureObservation
 
     h_img, w_img = img_bgr.shape[:2]
@@ -850,23 +1321,45 @@ def detect_wrist_jaw_and_target(
     dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
     dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((11, 11), np.uint8))
 
-    # Restrict target search to the capture corridor in front of / above the fixed jaw tip
-    # (excluding lower-frame foreground fixtures such as the scale buttons below v > jv + 65).
+    # Widen search vertically across the full dual-claw corridor when both claws are visible;
+    # keep lower-frame exclusion when only the fixed claw is visible (e.g., wide-open 21 deg hover
+    # where the silver scale can occupy lower pixels).
     roi_mask = np.zeros_like(dark)
     u_lo = max(0, int(round(ju + 80.0)))
-    u_hi = min(w_img, int(round(ju + 480.0)))
-    v_lo = max(0, int(round(jv - 260.0)))
-    v_hi = min(h_img, int(round(jv + 65.0)))
+    if jaw_moving_uv is not None:
+        u_hi = min(w_img, int(round(ju + 520.0)))
+        v_lo = max(0, int(round(jv - 180.0)))
+        v_hi = min(h_img, int(round(jaw_moving_uv[1] + 40.0)))
+        pocket_rel = expected_rel_uv if expected_rel_uv is not None else (310.0, 20.0)
+        max_dim_px = 430
+    else:
+        u_hi = min(w_img, int(round(ju + 480.0)))
+        v_lo = max(0, int(round(jv - 260.0)))
+        v_hi = min(h_img, int(round(jv + 65.0)))
+        pocket_rel = expected_rel_uv if expected_rel_uv is not None else (275.0, -70.0)
+        max_dim_px = 480
     roi_mask[v_lo:v_hi, u_lo:u_hi] = dark[v_lo:v_hi, u_lo:u_hi]
+
+    ref_u = ju + float(pocket_rel[0])
+    ref_v = jv + float(pocket_rel[1])
 
     n_d, _, st_d, c_d = cv2.connectedComponentsWithStats(roi_mask)
     best_tgt: tuple[float, int, float, float] | None = None
     for i in range(1, n_d):
         area = int(st_d[i, cv2.CC_STAT_AREA])
+        bx = int(st_d[i, cv2.CC_STAT_LEFT])
+        by = int(st_d[i, cv2.CC_STAT_TOP])
+        bw = int(st_d[i, cv2.CC_STAT_WIDTH])
+        bh = int(st_d[i, cv2.CC_STAT_HEIGHT])
         if area < int(min_target_area_px) or area > int(max_target_area_px):
             continue
+        # Reject wide dark board-border strips hugging the top/right edge of the ROI
+        if bw > max_dim_px or bh > max_dim_px:
+            continue
+        if jaw_moving_uv is not None and by <= v_lo + 2 and bw >= 370 and bh <= 250:
+            continue
         cu, cv_ = float(c_d[i][0]), float(c_d[i][1])
-        dist = float(np.hypot(cu - ju, cv_ - jv))
+        dist = float(np.hypot(cu - ref_u, cv_ - ref_v))
         if best_tgt is None or dist < best_tgt[0]:
             best_tgt = (dist, area, cu, cv_)
 
@@ -899,6 +1392,92 @@ def detect_wrist_jaw_and_target(
         confidence=float(min(jaw_conf, tgt_conf)),
         observed_monotonic_s=float(observed_monotonic_s),
         dwell_elapsed_s=float(dwell_elapsed_s),
+        abstention_reason=None,
+    )
+
+
+def detect_wrist_grasp_retention(
+    img_bgr: np.ndarray,
+    *,
+    camera_id: str = "innomaker_312",
+    observed_monotonic_s: float = 0.0,
+    min_jaw_area_px: int = 1500,
+    min_object_area_px: int = 16000,
+) -> "WristGraspRetentionResult":
+    """Check whether a dark grasped object is visibly retained directly between the closed jaws.
+
+    Operates strictly on the close-up inter-jaw pinch pocket ``u ∈ [fixed_u - 150, fixed_u + 110]``,
+    ``v ∈ [fixed_v + 15, moving_v - 10]`` (or ``fixed_v + 270`` if the held object occludes the
+    moving pink tip), separating a genuinely held pawn from an empty jaw hovering above the board.
+    """
+    from .action_harness.wrist_ibvs import WristGraspRetentionResult
+
+    h_img, w_img = img_bgr.shape[:2]
+    b = img_bgr[:, :, 0].astype(np.int16)
+    g = img_bgr[:, :, 1].astype(np.int16)
+    r = img_bgr[:, :, 2].astype(np.int16)
+
+    pink = ((r > 65) & (r - g > 20) & (r - b > 6) & (b >= g - 22)).astype(np.uint8) * 255
+    pink = cv2.morphologyEx(pink, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    pink = cv2.morphologyEx(pink, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n_p, _, st_p, c_p = cv2.connectedComponentsWithStats(pink)
+
+    fixed_cands: list[tuple[int, float, float]] = []
+    moving_cands: list[tuple[int, float, float]] = []
+    for i in range(1, n_p):
+        area = int(st_p[i, cv2.CC_STAT_AREA])
+        if area < int(min_jaw_area_px):
+            continue
+        cu, cv_ = float(c_p[i][0]), float(c_p[i][1])
+        if cv_ < 0.78 * h_img:
+            fixed_cands.append((area, cu, cv_))
+        else:
+            moving_cands.append((area, cu, cv_))
+    fixed_cands.sort(key=lambda item: -item[0])
+    moving_cands.sort(key=lambda item: -item[0])
+
+    if not fixed_cands:
+        return WristGraspRetentionResult(
+            camera_id=camera_id,
+            object_retained=False,
+            object_area_px=0,
+            min_area_px=int(min_object_area_px),
+            jaw_visible=False,
+            jaw_area_px=0,
+            confidence=0.0,
+            observed_monotonic_s=float(observed_monotonic_s),
+            abstention_reason="wrist_fixed_jaw_not_detected",
+        )
+
+    jaw_area, ju, jv = fixed_cands[0]
+    mv_v = moving_cands[0][2] if moving_cands else None
+
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    dark = (gray < 38).astype(np.uint8) * 255
+    dark = cv2.bitwise_and(dark, cv2.bitwise_not(cv2.dilate(pink, np.ones((9, 9), np.uint8))))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    u0 = max(0, int(round(ju - 150.0)))
+    u1 = min(w_img, int(round(ju + 110.0)))
+    v0 = max(0, int(round(jv + 15.0)))
+    v1 = min(h_img, int(round(mv_v - 10.0))) if mv_v is not None else min(h_img, int(round(jv + 270.0)))
+    if u1 <= u0 or v1 <= v0:
+        dark_px = 0
+    else:
+        dark_px = int(np.sum(dark[v0:v1, u0:u1] > 0))
+    retained = bool(dark_px >= int(min_object_area_px))
+    conf = min(1.0, dark_px / float(max(1, min_object_area_px * 2))) if retained else min(
+        1.0, max(0.5, 1.0 - dark_px / float(max(1, min_object_area_px)))
+    )
+    return WristGraspRetentionResult(
+        camera_id=camera_id,
+        object_retained=retained,
+        object_area_px=dark_px,
+        min_area_px=int(min_object_area_px),
+        jaw_visible=True,
+        jaw_area_px=jaw_area,
+        confidence=float(conf),
+        observed_monotonic_s=float(observed_monotonic_s),
         abstention_reason=None,
     )
 

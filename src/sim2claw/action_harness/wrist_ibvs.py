@@ -24,6 +24,37 @@ from .alignment import (
 
 WRIST_FEATURE_OBSERVATION_SCHEMA = "action_harness.wrist_feature_observation.v1"
 WRIST_CORRIDOR_GATE_SCHEMA = "action_harness.wrist_corridor_gate.v1"
+WRIST_GRASP_RETENTION_SCHEMA = "action_harness.wrist_grasp_retention.v1"
+
+
+@dataclass(frozen=True)
+class WristGraspRetentionResult:
+    """Read-only post-lift wrist-camera check verifying an object is held between the jaws."""
+
+    camera_id: str
+    object_retained: bool
+    object_area_px: int
+    min_area_px: int
+    jaw_visible: bool
+    jaw_area_px: int
+    confidence: float
+    observed_monotonic_s: float
+    abstention_reason: str | None = None
+    schema: str = WRIST_GRASP_RETENTION_SCHEMA
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "camera_id": self.camera_id,
+            "object_retained": bool(self.object_retained),
+            "object_area_px": int(self.object_area_px),
+            "min_area_px": int(self.min_area_px),
+            "jaw_visible": bool(self.jaw_visible),
+            "jaw_area_px": int(self.jaw_area_px),
+            "confidence": round(float(self.confidence), 4),
+            "observed_monotonic_s": float(self.observed_monotonic_s),
+            "abstention_reason": self.abstention_reason,
+        }
 
 
 @dataclass

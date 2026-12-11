@@ -47,6 +47,7 @@ CORE_FILES = (
     "alignment.py",
     "contracts.py",
     "grasp_planner.py",
+    "in_place_benchmark.py",
     "som_targeting.py",
     "wrist_ibvs.py",
     "workcell_loader.py",

@@ -12,6 +12,33 @@ from dataclasses import dataclass, field
 from typing import Any, Callable, Mapping
 
 GRASP_GEOMETRY_SPEC_SCHEMA = "action_harness.grasp_geometry_spec.v1"
+GRASP_APERTURE_BAND_SCHEMA = "action_harness.grasp_aperture_band.v1"
+
+
+@dataclass(frozen=True)
+class GraspApertureBand:
+    """Twin-derived command band separating empty-air misses, edge pinches, full waists, and jams."""
+
+    gripper_kind: str
+    command_units: str
+    empty_air_max_command: float
+    full_waist_min_command: float
+    full_waist_max_command: float
+    oversized_jam_min_command: float
+    expected_waist_command: float
+    schema: str = GRASP_APERTURE_BAND_SCHEMA
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "gripper_kind": self.gripper_kind,
+            "command_units": self.command_units,
+            "empty_air_max_command": round(float(self.empty_air_max_command), 4),
+            "full_waist_min_command": round(float(self.full_waist_min_command), 4),
+            "full_waist_max_command": round(float(self.full_waist_max_command), 4),
+            "oversized_jam_min_command": round(float(self.oversized_jam_min_command), 4),
+            "expected_waist_command": round(float(self.expected_waist_command), 4),
+        }
 
 
 @dataclass(frozen=True)
@@ -301,3 +328,89 @@ def compute_twin_grasp_spec(
             "release_margin_m": float(release_margin_m),
         },
     )
+
+
+def compute_grasp_aperture_band(
+    spec: GraspGeometrySpec,
+    *,
+    empty_air_max_command: float = 2.5,
+    full_waist_low_fraction: float = 0.65,
+    full_waist_high_fraction: float = 1.60,
+) -> GraspApertureBand:
+    """Derive expected full-waist vs edge-pinch vs oversized-jam command bands from a twin spec."""
+    if spec.gripper_kind == "suction":
+        return GraspApertureBand(
+            gripper_kind=spec.gripper_kind,
+            command_units=spec.command_units,
+            empty_air_max_command=0.5,
+            full_waist_min_command=0.5,
+            full_waist_max_command=1.5,
+            oversized_jam_min_command=1.5,
+            expected_waist_command=float(spec.pinch_ref_command),
+        )
+    exp = max(float(spec.pinch_ref_command), float(empty_air_max_command) + 1.0)
+    low_full = max(float(empty_air_max_command) + 0.5, exp * float(full_waist_low_fraction))
+    high_full = max(
+        low_full + 1.0,
+        min(
+            max(float(spec.approach_open_command) * 0.90, exp * float(full_waist_high_fraction)),
+            exp * float(full_waist_high_fraction),
+        ),
+    )
+    return GraspApertureBand(
+        gripper_kind=spec.gripper_kind,
+        command_units=spec.command_units,
+        empty_air_max_command=float(empty_air_max_command),
+        full_waist_min_command=float(low_full),
+        full_waist_max_command=float(high_full),
+        oversized_jam_min_command=float(high_full),
+        expected_waist_command=float(exp),
+    )
+
+
+def classify_grasp_latch(
+    spec: GraspGeometrySpec,
+    measured_command: float | None,
+    *,
+    band: GraspApertureBand | None = None,
+) -> dict[str, Any]:
+    """Classify an observed grasp latch width into an auditable quality category.
+
+    Returns ``classification`` in:
+    - ``"empty_air"``: jaws closed past object width (miss)
+    - ``"edge_pinch"``: contact detected below full-waist band (off-center side/neck graze)
+    - ``"full_waist"``: centered grasp squarely inside twin object-width band
+    - ``"oversized_jam"``: jaws stalled wider than object profile (e.g., scale/neighbor obstacle)
+    - ``"suction_engaged"`` / ``"suction_missed"`` for vacuum grippers
+    """
+    b = band or compute_grasp_aperture_band(spec)
+    if measured_command is None:
+        return {
+            "classification": "unknown",
+            "measured_command": None,
+            "within_full_waist_band": False,
+            "band": b.to_json(),
+        }
+    val = float(measured_command)
+    if spec.gripper_kind == "suction":
+        engaged = val >= b.full_waist_min_command
+        return {
+            "classification": "suction_engaged" if engaged else "suction_missed",
+            "measured_command": round(val, 4),
+            "within_full_waist_band": engaged,
+            "band": b.to_json(),
+        }
+    if val < b.empty_air_max_command:
+        cls = "empty_air"
+    elif val < b.full_waist_min_command:
+        cls = "edge_pinch"
+    elif val <= b.full_waist_max_command:
+        cls = "full_waist"
+    else:
+        cls = "oversized_jam"
+    return {
+        "classification": cls,
+        "measured_command": round(val, 4),
+        "within_full_waist_band": cls == "full_waist",
+        "band": b.to_json(),
+    }
