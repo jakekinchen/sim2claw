@@ -23,6 +23,7 @@ from sim2claw.action_harness import (
     EndEffectorObservation,
     PhysicalExecutionAuthorization,
     PickPlaceTaskRequest,
+    PrerequisiteError,
     TargetEstimate,
     compute_bounded_alignment_correction,
     sha256_file,
@@ -447,6 +448,24 @@ def test_physical_adapter_closed_loop_alignment_persists_decisions_and_post_gras
     assert pgv["observed_lift_held"] is True
     assert pgv["uses_independent_sensors"] is False
     assert pgv["abstention_reason"] == "independent_stereo_metrology_unavailable"
+
+    # Left alcove wall guardrail MUST refuse column-1 targets (x > max_safe_x_m = 0.020 m) fail-closed!
+    req_col1 = PickPlaceTaskRequest(
+        task_id="forbidden_col1_pick",
+        object_id="pawn_target",
+        pick_pose_hint_m=(0.035, 0.676, 0.82463),
+        place_pose_target_m=(-0.032, 0.656, 0.82463),
+    )
+    ad_col1 = SO101PhysicalBenchAdapter(
+        out_dir=tmp_path / "col1_refused",
+        use_sysid_v2=False,
+        cam_cal_path=cam_p,
+        motor_cal_path=motor_p,
+        mass_profile_path=mass_p,
+        session_factory=_AlignedMockSession,
+    )
+    with pytest.raises(PrerequisiteError, match="left alcove wall"):
+        ActionHarnessRunner().run(ad_col1, req_col1, physical_auth=auth)
 
 
 def test_replay_phase8_success_warm_lighting(tmp_path: Path) -> None:

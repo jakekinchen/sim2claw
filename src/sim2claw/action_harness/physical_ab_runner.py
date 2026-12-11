@@ -180,22 +180,22 @@ def find_scheduled_trial(
     raise ValueError(f"trial_index={trial_index} not found in protocol schedule.")
 
 
-# Minimal self-resetting matched like-for-like A/B corridor along the wide-open column `a`
-# (front-left corner above AprilTag). Both directions pass 100% of 20 Hz SyncRoute checks for
-# BOTH Arm A (FF OFF) and Arm B (SysID v2 FF ON) at full 26% jaw opening with >= 37 mm clearance
-# to all other standing pawns and > 80 mm clearance to the kitchen scale.
+# Minimal self-resetting matched like-for-like A/B corridor along column `c` (`c1 <-> c2`),
+# strictly clear of the left alcove wall (x = -32 mm << max_safe_x_m = +20 mm, avoiding column 1
+# where the protruding wrist camera contacts the wall). Verified at 100% of 20 Hz SyncRoute ticks
+# for BOTH Arm A (FF OFF) and Arm B (SysID v2 FF ON) at 24-26% jaw opening, matching proven phase8.
 MINIMAL_MATCHED_CORRIDOR_PAIRS: tuple[tuple[str, tuple[float, float], tuple[float, float], str], ...] = (
     (
-        "p0_a1front_to_a1",
-        (0.03200, 0.68600),
-        (0.03200, 0.65200),
-        "Front-left dark corner a1_front (+32, 686 mm) -> 2nd-rank light square a1 (+32, 652 mm), 34 mm push",
+        "p0_c1_to_c2",
+        (-0.03200, 0.69650),
+        (-0.03200, 0.65600),
+        "Front-row dark square c1 (-32.0, 696.5 mm, phase8 anchor) -> 2nd-rank light square c2 (-32.0, 656.0 mm), 40.5 mm push",
     ),
     (
-        "p1_a1_to_a1front",
-        (0.03200, 0.65200),
-        (0.03200, 0.68600),
-        "2nd-rank light square a1 (+32, 652 mm) -> front-left dark corner a1_front (+32, 686 mm), 34 mm return",
+        "p1_c2_to_c1",
+        (-0.03200, 0.65600),
+        (-0.03200, 0.69650),
+        "2nd-rank light square c2 (-32.0, 656.0 mm) -> front-row dark square c1 (-32.0, 696.5 mm), 40.5 mm return",
     ),
 )
 

@@ -394,6 +394,7 @@ class SO101PhysicalBenchAdapter:
         cam_cal: BenchCameraCalibration | None = None,
         open_grip_pct: float = 26.0,
         min_grasp_width_pct: float = 2.5,
+        max_safe_x_m: float = 0.020,
         controller_id: str = "so101_closed_loop_pinch_v1",
         alignment_policy: AlignmentPolicy | None = None,
         target_uv_by_cam: Mapping[str, Sequence[float]] | None = None,
@@ -416,6 +417,7 @@ class SO101PhysicalBenchAdapter:
         self._cam_cal_override = cam_cal
         self.open_grip_pct = float(open_grip_pct)
         self.min_grasp_width_pct = float(min_grasp_width_pct)
+        self.max_safe_x_m = float(max_safe_x_m)
         self.controller_id = str(controller_id)
         self.alignment_policy = alignment_policy or AlignmentPolicy()
         self._target_uv_by_cam_override = (
@@ -704,6 +706,11 @@ class SO101PhysicalBenchAdapter:
             route = self._fallback_route
 
         prop = np.asarray(proposed_xyz_m, dtype=np.float64).reshape(3)
+        if float(prop[0]) > self.max_safe_x_m:
+            return (
+                False,
+                f"left_wall_wrist_camera_guard:x={prop[0]:.4f}m > max_safe_x_m={self.max_safe_x_m:.4f}m (column 1 forbidden)",
+            )
         p_pre = prop.copy()
         p_pre[2] = prop[2] + self._request.approach_clearance_m
         q_seed = list(self._q_pre) if self._q_pre else [-25.0, -16.0, 22.0, 70.0, -15.0, self.open_grip_pct]
@@ -905,6 +912,17 @@ class SO101PhysicalBenchAdapter:
         self, obs: ObservationContract, request: PickPlaceTaskRequest
     ) -> AdapterActionPlan:
         del obs
+        # Fail-closed left alcove wall guardrail: protruding wrist camera forbids column 1 (x > max_safe_x_m).
+        if float(request.pick_pose_hint_m[0]) > self.max_safe_x_m:
+            raise PrerequisiteError(
+                f"Refusing pick target x={request.pick_pose_hint_m[0]:.4f} m > max_safe_x_m="
+                f"{self.max_safe_x_m:.4f} m (left alcove wall wrist-camera clearance forbids column 1)."
+            )
+        if float(request.place_pose_target_m[0]) > self.max_safe_x_m:
+            raise PrerequisiteError(
+                f"Refusing place target x={request.place_pose_target_m[0]:.4f} m > max_safe_x_m="
+                f"{self.max_safe_x_m:.4f} m (left alcove wall wrist-camera clearance forbids column 1)."
+            )
         self._request = request
         self._anchor_pick_xyz = np.asarray(request.pick_pose_hint_m, dtype=np.float64).copy()
         self._cur_pick_xyz = self._anchor_pick_xyz.copy()
