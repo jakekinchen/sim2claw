@@ -16,6 +16,7 @@ serial, servo, or camera I/O.
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 import json
 import time
@@ -28,6 +29,7 @@ from ...bench_closed_loop import (
     DEFAULT_BENCH_CAM_CAL,
     BenchCameraCalibration,
     LiveSession,
+    detect_dark_pawns_epipolar,
     detect_pink_jaw_centroid,
     solve_pinch_ik,
 )
@@ -42,6 +44,15 @@ from ...robot_bench import (
     DEFAULT_MASS_PROFILE_INNOMAKER,
     DEFAULT_SYSID_V2_MODEL,
     _orient_camera_frame,
+)
+from ...sync_route import RECALIBRATED_FOLLOWER_PROFILE, SyncRoute
+from ..alignment import (
+    AlignmentCorrectionDecision,
+    AlignmentPolicy,
+    EndEffectorObservation,
+    PostGraspVerification,
+    TargetEstimate,
+    compute_bounded_alignment_correction,
 )
 from ..contracts import (
     ACTION_HARNESS_VERSION,
@@ -384,6 +395,10 @@ class SO101PhysicalBenchAdapter:
         open_grip_pct: float = 26.0,
         min_grasp_width_pct: float = 2.5,
         controller_id: str = "so101_closed_loop_pinch_v1",
+        alignment_policy: AlignmentPolicy | None = None,
+        target_uv_by_cam: Mapping[str, Sequence[float]] | None = None,
+        enable_pre_trial_localization: bool = True,
+        enable_retry_retrack: bool = True,
         session_factory: Callable[..., Any] = LiveSession,
         live_session_kwargs: Mapping[str, Any] | None = None,
         now_utc: str | None = None,
@@ -401,6 +416,14 @@ class SO101PhysicalBenchAdapter:
         self.open_grip_pct = float(open_grip_pct)
         self.min_grasp_width_pct = float(min_grasp_width_pct)
         self.controller_id = str(controller_id)
+        self.alignment_policy = alignment_policy or AlignmentPolicy()
+        self._target_uv_by_cam_override = (
+            None
+            if target_uv_by_cam is None
+            else {str(k): (float(v[0]), float(v[1])) for k, v in target_uv_by_cam.items()}
+        )
+        self.enable_pre_trial_localization = bool(enable_pre_trial_localization)
+        self.enable_retry_retrack = bool(enable_retry_retrack)
         self._session_factory = session_factory
         self._live_session_kwargs = dict(live_session_kwargs or {})
         self._now_utc = now_utc
@@ -421,15 +444,23 @@ class SO101PhysicalBenchAdapter:
             ),
             uncertainty=(
                 "Subject to stereo triangulation LOO error (~2.2 mm), compliant rubber-band wrist mount, "
-                "overhead jaw detector lighting sensitivity, and physical wood-on-rubber contact friction."
+                "daylight/warm jaw detection lighting variance, and physical wood-on-rubber contact friction."
             ),
         )
 
         self._session: Any = None
         self._session_active: bool = False
         self._cam_cal: BenchCameraCalibration | None = None
+        self._cam_cal_sha256: str | None = None
+        self._fallback_route: SyncRoute | None = None
         self._request: PickPlaceTaskRequest | None = None
+        self._anchor_pick_xyz = np.zeros(3, dtype=np.float64)
         self._cur_pick_xyz = np.zeros(3, dtype=np.float64)
+        self._target_estimate: TargetEstimate | None = None
+        self._target_estimates_history: list[TargetEstimate] = []
+        self._alignment_decisions: list[AlignmentCorrectionDecision] = []
+        self._post_grasp_verification: PostGraspVerification | None = None
+        self._last_measured_grip_pct: float | None = None
         self._q_park: list[float] = [0.0, -102.0, 93.0, -102.0, -75.0, 2.0]
         self._q_pre: list[float] = []
         self._q_desc: list[float] = []
@@ -442,6 +473,7 @@ class SO101PhysicalBenchAdapter:
         self._faulted: bool = False
         self._at_board_level: bool = False
         self._before_frames: dict[str, np.ndarray] = {}
+        self._before_capture_monotonic_s: float = 0.0
         self._after_frames: dict[str, np.ndarray] = {}
         self._independent_metrology: dict[str, Any] | None = None
         self._pre_servo_health: dict[str, Any] | None = None
@@ -524,6 +556,7 @@ class SO101PhysicalBenchAdapter:
         cam_rec = self._verify_file_cal(
             "bench_cameras", "camera_projection", self.cam_cal_path, required=True
         )
+        self._cam_cal_sha256 = cam_rec.sha256
         motor_rec = self._verify_file_cal(
             "motor_eeprom", "motor_calibration", self.motor_cal_path, required=True
         )
@@ -646,12 +679,161 @@ class SO101PhysicalBenchAdapter:
                     cams=("logitech_overhead", "innomaker_833", "innomaker_312"),
                     wait_timeout_s=0.80,
                 )
+                stamps: list[float] = []
                 for cam_name, entry in snaps.items():
                     img = entry.get("image")
                     if img is not None:
                         self._before_frames[cam_name] = img
                         cv2.imwrite(str(self.out_dir / f"before_{cam_name}.jpg"), img)
+                        if entry.get("host_monotonic_s") is not None:
+                            stamps.append(float(entry["host_monotonic_s"]))
+                self._before_capture_monotonic_s = min(stamps) if stamps else time.monotonic()
         return self._session
+
+    def _check_target_feasible(self, proposed_xyz_m: Sequence[float]) -> tuple[bool, str]:
+        """Verify proposed pick target passes IK, calibrated joint limits, and SyncRoute checks."""
+        if self._request is None:
+            return False, "no_active_request"
+        sess = self._ensure_session_open()
+        route = getattr(sess, "_route", None)
+        if route is None:
+            if self._fallback_route is None:
+                self._fallback_route = SyncRoute(RECALIBRATED_FOLLOWER_PROFILE)
+            route = self._fallback_route
+
+        prop = np.asarray(proposed_xyz_m, dtype=np.float64).reshape(3)
+        p_pre = prop.copy()
+        p_pre[2] = prop[2] + self._request.approach_clearance_m
+        q_seed = list(self._q_pre) if self._q_pre else [-25.0, -16.0, 22.0, 70.0, -15.0, self.open_grip_pct]
+        try:
+            q_pre = solve_pinch_ik(
+                sess.kin, p_pre, gripper_pct=self.open_grip_pct, seed_deg=q_seed, pitch_deg=21.0
+            )
+            q_desc = solve_pinch_ik(
+                sess.kin, prop, gripper_pct=self.open_grip_pct, seed_deg=q_pre, pitch_deg=10.0
+            )
+            q_close = q_desc[:5] + [0.0]
+        except Exception as exc:
+            return False, f"ik_error:{type(exc).__name__}:{exc}"
+
+        lower = getattr(sess, "_lower", None)
+        upper = getattr(sess, "_upper", None)
+        q_cur = np.asarray(sess.measured_deg, dtype=np.float64)
+        waypoints = [q_pre, q_desc, q_close]
+        # Check dense interpolation between key segments so SyncRoute catches any mid-sweep contact.
+        prev = q_cur if self._q_pre else np.asarray(q_pre, dtype=np.float64)
+        for wp in waypoints:
+            wp_arr = np.asarray(wp, dtype=np.float64)
+            if lower is not None and upper is not None:
+                if bool(np.any(wp_arr < lower - 0.5)) or bool(np.any(wp_arr > upper + 0.5)):
+                    return False, "joint_limit_exceeded"
+            for alpha in np.linspace(0.0, 1.0, 8):
+                q_chk = (1.0 - float(alpha)) * prev + float(alpha) * wp_arr
+                try:
+                    route.check_observation(q_chk)
+                except Exception as exc:
+                    return False, f"sync_route_rejected:{exc}"
+            prev = wp_arr
+        return True, "sync_route_and_limits_ok"
+
+    def _localize_target_from_frames(
+        self,
+        frames: Mapping[str, np.ndarray],
+        *,
+        reference_xyz_m: Sequence[float],
+        max_match_mm: float,
+        observed_monotonic_s: float,
+        max_age_s: float = 60.0,
+    ) -> TargetEstimate:
+        """Localize the nearest standing dark wooden pawn to reference_xyz_m with full provenance."""
+        ref = np.asarray(reference_xyz_m, dtype=np.float64).reshape(3)
+        obj_id = self._request.object_id if self._request is not None else "pawn_target"
+        if (
+            self._cam_cal is None
+            or "logitech_overhead" not in frames
+            or "innomaker_833" not in frames
+        ):
+            return TargetEstimate(
+                target_id=obj_id,
+                pose_world_m=(float(ref[0]), float(ref[1]), float(ref[2])),
+                frame_id="bench_world",
+                source_method="unlocalized_missing_frames",
+                confidence=0.0,
+                uncertainty_mm=None,
+                reprojection_error_px=None,
+                observed_monotonic_s=observed_monotonic_s,
+                max_age_s=max_age_s,
+                calibration_id="bench_cameras",
+                calibration_sha256=self._cam_cal_sha256,
+                abstention_reason="missing_overhead_or_side833_frame",
+            )
+
+        grasp_h = max(0.004, float(ref[2]) - float(self._cam_cal.board_top_z_m))
+        cands = detect_dark_pawns_epipolar(
+            frames["logitech_overhead"],
+            frames["innomaker_833"],
+            self._cam_cal,
+            grasp_height_above_board_m=grasp_h,
+        )
+        best: dict[str, Any] | None = None
+        best_dist_mm = 1e9
+        for cand in cands:
+            c_xy = np.asarray(cand["xyz_grasp_m"][:2], dtype=np.float64)
+            d_mm = float(np.linalg.norm(c_xy - ref[:2]) * 1000.0)
+            if d_mm < best_dist_mm:
+                best_dist_mm = d_mm
+                best = cand
+
+        if best is None or best_dist_mm > float(max_match_mm):
+            return TargetEstimate(
+                target_id=obj_id,
+                pose_world_m=(float(ref[0]), float(ref[1]), float(ref[2])),
+                frame_id="bench_world",
+                source_method="epipolar_pawn_localizer",
+                confidence=0.0,
+                uncertainty_mm=None,
+                reprojection_error_px=None,
+                observed_monotonic_s=observed_monotonic_s,
+                max_age_s=max_age_s,
+                calibration_id="bench_cameras",
+                calibration_sha256=self._cam_cal_sha256,
+                abstention_reason=(
+                    f"no_standing_pawn_within_{max_match_mm:.0f}mm(nearest={best_dist_mm:.1f}mm)"
+                    if best is not None
+                    else "no_standing_pawns_detected"
+                ),
+            )
+
+        src = str(best["source"])
+        # When overhead_base_to_waist fallback was selected (discarding noisy side-833 stereo),
+        # report the calibrated overhead projection RMSE rather than the discarded stereo residual.
+        eff_reproj_px = (
+            float(best["reproj_px"])
+            if src == "stereo_triangulated"
+            else float(self._cam_cal.reproj_rmse_px.get("logitech_overhead", 2.0))
+        )
+        img_obs: dict[str, tuple[float, float]] = {
+            "logitech_overhead": (float(best["uv_overhead_waist"][0]), float(best["uv_overhead_waist"][1])),
+        }
+        if src == "stereo_triangulated":
+            img_obs["innomaker_833"] = (float(best["uv_833_meas"][0]), float(best["uv_833_meas"][1]))
+
+        xyz_est = best["xyz_grasp_m"]
+        return TargetEstimate(
+            target_id=obj_id,
+            pose_world_m=(float(xyz_est[0]), float(xyz_est[1]), float(xyz_est[2])),
+            frame_id="bench_world",
+            source_method=src,
+            confidence=float(best.get("confidence", 0.75)),
+            uncertainty_mm=float(self._cam_cal.loo_3d_rmse_mm),
+            reprojection_error_px=eff_reproj_px,
+            observed_monotonic_s=observed_monotonic_s,
+            max_age_s=max_age_s,
+            calibration_id="bench_cameras",
+            calibration_sha256=self._cam_cal_sha256,
+            image_observations=img_obs,
+            abstention_reason=None,
+        )
 
     def _safe_move(self, label: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
         sess = self._ensure_session_open()
@@ -722,11 +904,104 @@ class SO101PhysicalBenchAdapter:
     ) -> AdapterActionPlan:
         del obs
         self._request = request
-        self._cur_pick_xyz = np.asarray(request.pick_pose_hint_m, dtype=np.float64).copy()
+        self._anchor_pick_xyz = np.asarray(request.pick_pose_hint_m, dtype=np.float64).copy()
+        self._cur_pick_xyz = self._anchor_pick_xyz.copy()
         self._release_pinch_xyz = None
         self._grasp_succeeded = False
         self._lift_succeeded = False
         self._slip_detected = False
+        self._last_measured_grip_pct = None
+        self._target_estimate = None
+        self._target_estimates_history = []
+        self._alignment_decisions = []
+        self._post_grasp_verification = None
+
+        now_mono = time.monotonic()
+        if (
+            self.enable_pre_trial_localization
+            and self._cam_cal is not None
+            and "logitech_overhead" in self._before_frames
+            and "innomaker_833" in self._before_frames
+        ):
+            est = self._localize_target_from_frames(
+                self._before_frames,
+                reference_xyz_m=self._anchor_pick_xyz,
+                max_match_mm=22.0,
+                observed_monotonic_s=self._before_capture_monotonic_s or now_mono,
+                max_age_s=120.0,
+            )
+            self._target_estimates_history.append(est)
+            if est.abstention_reason is None:
+                self._target_estimate = est
+                raw_delta = np.asarray(est.pose_world_m, dtype=np.float64) - self._cur_pick_xyz
+                raw_delta[2] = 0.0
+                board_obs = EndEffectorObservation(
+                    pose_world_m=(
+                        float(self._cur_pick_xyz[0]),
+                        float(self._cur_pick_xyz[1]),
+                        float(self._cur_pick_xyz[2]),
+                    ),
+                    observed_feature_kind="pre_trial_board_localization",
+                    confidence=est.confidence,
+                    observed_monotonic_s=est.observed_monotonic_s,
+                    max_age_s=120.0,
+                    calibration_id=est.calibration_id,
+                    calibration_sha256=est.calibration_sha256,
+                    has_full_xy_observability=True,
+                )
+                pre_pol = replace(
+                    self.alignment_policy,
+                    max_age_s=120.0,
+                    damping_gain=1.0,
+                    max_step_xy_m=max(self.alignment_policy.max_step_xy_m, 0.015),
+                )
+                decision = compute_bounded_alignment_correction(
+                    anchor_target_m=self._anchor_pick_xyz,
+                    current_target_m=self._cur_pick_xyz,
+                    raw_delta_xyz_m=raw_delta,
+                    target_estimate=est,
+                    ee_observation=board_obs,
+                    expected_calibration_sha256=self._cam_cal_sha256 or "",
+                    now_monotonic_s=now_mono,
+                    policy=pre_pol,
+                    feasibility_check_fn=(
+                        self._check_target_feasible if request.allow_visual_servo else None
+                    ),
+                    mode="closed_loop_pre_trial" if request.allow_visual_servo else "passive_probe_pre_trial",
+                )
+                self._alignment_decisions.append(decision)
+                if request.allow_visual_servo and decision.action == "apply_correction":
+                    self._cur_pick_xyz = np.asarray(decision.proposed_target_m, dtype=np.float64)
+
+        if self._target_estimate is None:
+            self._target_estimate = TargetEstimate(
+                target_id=request.object_id,
+                pose_world_m=(
+                    float(self._cur_pick_xyz[0]),
+                    float(self._cur_pick_xyz[1]),
+                    float(self._cur_pick_xyz[2]),
+                ),
+                frame_id="bench_world",
+                source_method=(
+                    "task_hint_with_uv" if self._target_uv_by_cam_override else "task_hint"
+                ),
+                confidence=0.85,
+                uncertainty_mm=(
+                    float(self._cam_cal.loo_3d_rmse_mm) if self._cam_cal is not None else 3.0
+                ),
+                reprojection_error_px=None,
+                observed_monotonic_s=now_mono,
+                max_age_s=300.0,
+                calibration_id="bench_cameras",
+                calibration_sha256=self._cam_cal_sha256,
+                image_observations=dict(self._target_uv_by_cam_override or {}),
+            )
+            self._target_estimates_history.append(self._target_estimate)
+        elif self._target_uv_by_cam_override:
+            merged_uv = dict(self._target_estimate.image_observations)
+            merged_uv.update(self._target_uv_by_cam_override)
+            self._target_estimate = replace(self._target_estimate, image_observations=merged_uv)
+
         return AdapterActionPlan(
             plan_id=f"so101_physical_plan_{request.task_id}",
             adapter_id=self.adapter_id,
@@ -741,7 +1016,11 @@ class SO101PhysicalBenchAdapter:
                 {"stage": "park_rest"},
             ),
             expected_duration_s=34.0,
-            metadata={"gateway_schema": GATEWAY_SCHEMA},
+            metadata={
+                "gateway_schema": GATEWAY_SCHEMA,
+                "initial_target_source": self._target_estimate.source_method,
+                "initial_pick_xyz_m": [round(float(v), 5) for v in self._cur_pick_xyz],
+            },
         )
 
     def approach(
@@ -749,6 +1028,7 @@ class SO101PhysicalBenchAdapter:
     ) -> PhaseOutcome:
         del plan, obs
         assert self._request is not None
+        assert self._target_estimate is not None
         sess = self._ensure_session_open()
         t0 = time.monotonic()
         q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
@@ -762,52 +1042,198 @@ class SO101PhysicalBenchAdapter:
         )
         self._safe_move(f"pre_grasp_a{attempt}", self._q_pre, max_speed_deg_s=20.0, hold_s=0.30)
 
-        # Passive pre-grasp jaw-detector recall probe (logs hit vs overhead_jaw_not_detected
-        # without perturbing Arm A vs Arm B trajectory when allow_visual_servo=False).
+        # Reusable robot-independent pre-grasp alignment gate:
+        # - When allow_visual_servo=False: 1 passive probe (records diagnostics without moving).
+        # - When allow_visual_servo=True: up to max_visual_servo_iters bounded, SyncRoute-checked
+        #   visual trims using feature-matched FK reference (fixed_tip -> closed_2pct_fk;
+        #   open_midpoint -> open_mid_fk).
         events: list[dict[str, Any]] = []
         if (
             self._cam_cal is not None
             and hasattr(sess, "snapshot_live")
             and bool(getattr(sess, "record_cameras", False))
         ):
-            t_probe = time.monotonic()
-            self._safe_move(f"servo_probe_a{attempt}", None, hold_s=0.20)
-            snaps = sess.snapshot_live(
-                cams=("logitech_overhead", "innomaker_833"),
-                min_host_s=t_probe,
-                wait_timeout_s=0.55,
-            )
-            fk_now = sess.kin.fk(sess.measured_deg)
-            open_mid = 0.5 * (
-                np.asarray(fk_now["fixed_tip_xyz_m"], dtype=np.float64)
-                + np.asarray(fk_now["moving_tip_xyz_m"], dtype=np.float64)
-            )
-            diag: dict[str, Any] = {
-                "attempt": attempt,
-                "mode": "passive_probe",
-                "cams": {},
-            }
-            for cam in ("logitech_overhead", "innomaker_833"):
-                if cam not in snaps or cam not in self._cam_cal.projections:
-                    continue
-                pred_uv = self._cam_cal.project(cam, open_mid)
-                det = detect_pink_jaw_centroid(
-                    snaps[cam]["image"],
-                    cam,
-                    roi_center=(float(pred_uv[0]), float(pred_uv[1])),
-                    roi_radius_px=130 if cam == "logitech_overhead" else 170,
-                    bg_bgr=self._before_frames.get(cam) if cam == "logitech_overhead" else None,
+            mode = "closed_loop" if self._request.allow_visual_servo else "passive_probe"
+            n_iters = max(1, int(self._request.max_visual_servo_iters)) if self._request.allow_visual_servo else 1
+            for iter_i in range(n_iters):
+                t_probe = time.monotonic()
+                hold_lbl = (
+                    f"servo_probe_a{attempt}"
+                    if mode == "passive_probe"
+                    else f"servo_settle_a{attempt}_i{iter_i}"
                 )
-                if det is not None:
-                    diag["cams"][cam] = {
-                        "jaw_uv": [round(float(det["u"]), 1), round(float(det["v"]), 1)],
-                        "pred_uv": [round(float(pred_uv[0]), 1), round(float(pred_uv[1]), 1)],
+                self._safe_move(hold_lbl, None, hold_s=0.20)
+                snaps = sess.snapshot_live(
+                    cams=("logitech_overhead", "innomaker_833"),
+                    min_host_s=t_probe,
+                    wait_timeout_s=0.55,
+                )
+                now_mono = time.monotonic()
+                fk_now = sess.kin.fk(sess.measured_deg)
+                open_mid_fk = 0.5 * (
+                    np.asarray(fk_now["fixed_tip_xyz_m"], dtype=np.float64)
+                    + np.asarray(fk_now["moving_tip_xyz_m"], dtype=np.float64)
+                )
+                fk_cal_ref = sess.kin.fk(list(sess.measured_deg[:5]) + [2.0])
+                fixed_cal_ref_fk = 0.5 * (
+                    np.asarray(fk_cal_ref["fixed_tip_xyz_m"], dtype=np.float64)
+                    + np.asarray(fk_cal_ref["moving_tip_xyz_m"], dtype=np.float64)
+                )
+                fk_closed = sess.kin.fk(list(sess.measured_deg[:5]) + [6.0])
+                closed_pinch_fk = 0.5 * (
+                    np.asarray(fk_closed["fixed_tip_xyz_m"], dtype=np.float64)
+                    + np.asarray(fk_closed["moving_tip_xyz_m"], dtype=np.float64)
+                )
+                est_xyz = np.asarray(self._target_estimate.pose_world_m, dtype=np.float64)
+                target_above = np.array(
+                    [est_xyz[0], est_xyz[1], closed_pinch_fk[2]], dtype=np.float64
+                )
+
+                residuals: dict[str, list[float]] = {}
+                cam_diag: dict[str, dict[str, Any]] = {}
+                ov_det: dict[str, Any] | None = None
+                ov_stamp: float | None = None
+                for cam in ("logitech_overhead", "innomaker_833"):
+                    if cam not in snaps or cam not in self._cam_cal.projections:
+                        continue
+                    pred_open_uv = self._cam_cal.project(cam, open_mid_fk)
+                    pred_fixed_cal_uv = self._cam_cal.project(cam, fixed_cal_ref_fk)
+                    pred_closed_uv = self._cam_cal.project(cam, closed_pinch_fk)
+                    roi_uv = pred_fixed_cal_uv if cam == "logitech_overhead" else pred_open_uv
+                    det = detect_pink_jaw_centroid(
+                        snaps[cam]["image"],
+                        cam,
+                        roi_center=(float(roi_uv[0]), float(roi_uv[1])),
+                        roi_radius_px=130 if cam == "logitech_overhead" else 170,
+                        bg_bgr=self._before_frames.get(cam),
+                    )
+                    if det is None:
+                        continue
+                    feat_kind = str(det.get("observed_feature_kind", "open_midpoint"))
+                    pred_ref_uv = (
+                        pred_fixed_cal_uv
+                        if (cam == "logitech_overhead" and feat_kind == "fixed_tip")
+                        else pred_open_uv
+                    )
+                    if cam in self._target_estimate.image_observations:
+                        uv_targ = np.asarray(
+                            self._target_estimate.image_observations[cam], dtype=np.float64
+                        )
+                        uv_shift_z = (
+                            self._cam_cal.project(cam, target_above)
+                            - self._cam_cal.project(cam, est_xyz)
+                        )
+                        des_closed_uv = uv_targ + uv_shift_z
+                    else:
+                        des_closed_uv = self._cam_cal.project(cam, target_above)
+                    des_ref_uv = des_closed_uv + (pred_ref_uv - pred_closed_uv)
+                    jaw_uv = np.array([det["u"], det["v"]], dtype=np.float64)
+                    duv = des_ref_uv - jaw_uv
+                    residuals[cam] = [float(duv[0]), float(duv[1])]
+                    cam_diag[cam] = {
+                        "jaw_uv": [round(float(jaw_uv[0]), 1), round(float(jaw_uv[1]), 1)],
+                        "pred_uv": [round(float(pred_ref_uv[0]), 1), round(float(pred_ref_uv[1]), 1)],
+                        "des_ref_uv": [round(float(des_ref_uv[0]), 1), round(float(des_ref_uv[1]), 1)],
+                        "duv_px": [round(float(duv[0]), 1), round(float(duv[1]), 1)],
+                        "observed_feature_kind": feat_kind,
+                        "lighting_branch": det.get("lighting_branch"),
+                        "confidence": det.get("confidence"),
+                        "age_ms": snaps[cam].get("age_ms"),
                     }
-            if "logitech_overhead" not in diag["cams"]:
-                diag["skipped"] = "overhead_jaw_not_detected"
-            if hasattr(sess, "servo_events"):
-                sess.servo_events.append(diag)
-            events.append(diag)
+                    if cam == "logitech_overhead":
+                        ov_det = det
+                        if snaps[cam].get("host_monotonic_s") is not None:
+                            ov_stamp = float(snaps[cam]["host_monotonic_s"])
+                    # Save lightweight visual alignment overlay for auditability
+                    vis = snaps[cam]["image"].copy()
+                    cv2.circle(vis, (int(round(jaw_uv[0])), int(round(jaw_uv[1]))), 10, (0, 0, 255), 2)
+                    cv2.circle(vis, (int(round(des_ref_uv[0])), int(round(des_ref_uv[1]))), 10, (0, 255, 0), 2)
+                    cv2.line(
+                        vis,
+                        (int(round(jaw_uv[0])), int(round(jaw_uv[1]))),
+                        (int(round(des_ref_uv[0])), int(round(des_ref_uv[1]))),
+                        (0, 255, 255),
+                        2,
+                    )
+                    self.out_dir.mkdir(parents=True, exist_ok=True)
+                    cv2.imwrite(str(self.out_dir / f"servo_a{attempt}_i{iter_i}_{cam}.jpg"), vis)
+
+                has_xy = "logitech_overhead" in residuals
+                ee_obs = EndEffectorObservation(
+                    pose_world_m=(
+                        float(closed_pinch_fk[0]),
+                        float(closed_pinch_fk[1]),
+                        float(closed_pinch_fk[2]),
+                    ),
+                    observed_feature_kind=(
+                        str(ov_det.get("observed_feature_kind", "fixed_tip"))
+                        if ov_det is not None
+                        else "none"
+                    ),
+                    confidence=float(ov_det.get("confidence", 0.0)) if ov_det is not None else 0.0,
+                    observed_monotonic_s=ov_stamp if ov_stamp is not None else now_mono,
+                    max_age_s=self.alignment_policy.max_age_s,
+                    calibration_id="bench_cameras",
+                    calibration_sha256=self._cam_cal_sha256,
+                    image_observations=cam_diag,
+                    has_full_xy_observability=has_xy,
+                    abstention_reason=None if has_xy else "overhead_jaw_not_detected",
+                )
+                raw_delta: np.ndarray | None = None
+                if has_xy:
+                    raw_delta = self._cam_cal.solve_3d_delta_from_uv_residuals(
+                        closed_pinch_fk, residuals, fix_z=True, max_xy_m=0.030
+                    )
+
+                decision = compute_bounded_alignment_correction(
+                    anchor_target_m=self._anchor_pick_xyz,
+                    current_target_m=self._cur_pick_xyz,
+                    raw_delta_xyz_m=raw_delta,
+                    target_estimate=self._target_estimate,
+                    ee_observation=ee_obs,
+                    expected_calibration_sha256=self._cam_cal_sha256 or "",
+                    now_monotonic_s=now_mono,
+                    policy=self.alignment_policy,
+                    feasibility_check_fn=(
+                        self._check_target_feasible if mode == "closed_loop" else None
+                    ),
+                    mode=mode,
+                )
+                self._alignment_decisions.append(decision)
+                diag: dict[str, Any] = {
+                    "attempt": attempt,
+                    "iter": iter_i,
+                    "mode": mode,
+                    "cams": cam_diag,
+                    "decision": decision.to_json(),
+                }
+                if not has_xy:
+                    diag["skipped"] = "overhead_jaw_not_detected"
+                elif decision.action == "abstain":
+                    diag["skipped"] = decision.reason
+                if hasattr(sess, "servo_events"):
+                    sess.servo_events.append(diag)
+                events.append(diag)
+
+                if mode == "closed_loop" and decision.action == "apply_correction":
+                    self._cur_pick_xyz = np.asarray(decision.proposed_target_m, dtype=np.float64)
+                    p_pre_trim = self._cur_pick_xyz.copy()
+                    p_pre_trim[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
+                    self._q_pre = solve_pinch_ik(
+                        sess.kin,
+                        p_pre_trim,
+                        gripper_pct=self.open_grip_pct,
+                        seed_deg=self._q_pre,
+                        pitch_deg=21.0,
+                    )
+                    self._safe_move(
+                        f"servo_trim_a{attempt}_i{iter_i}",
+                        self._q_pre,
+                        max_speed_deg_s=14.0,
+                        hold_s=0.25,
+                    )
+                else:
+                    break
 
         self._q_desc = solve_pinch_ik(
             sess.kin, self._cur_pick_xyz, gripper_pct=self.open_grip_pct, seed_deg=self._q_pre, pitch_deg=10.0
@@ -844,6 +1270,7 @@ class SO101PhysicalBenchAdapter:
             grip_contact_latch=True,
         )
         meas_g = float(res["measured_deg"][5])
+        self._last_measured_grip_pct = meas_g
         latched = res["latched_grip_pct"]
         caught = bool(latched is not None and meas_g >= self.min_grasp_width_pct)
         self._grasp_succeeded = caught
@@ -889,6 +1316,7 @@ class SO101PhysicalBenchAdapter:
         )
         self._at_board_level = False
         meas_g = float(res["measured_deg"][5])
+        self._last_measured_grip_pct = meas_g
         slipped = meas_g < (self.min_grasp_width_pct * 0.8)
         self._slip_detected = slipped
         self._lift_succeeded = not slipped
@@ -980,6 +1408,90 @@ class SO101PhysicalBenchAdapter:
         self._grasp_succeeded = False
         self._lift_succeeded = False
         self._slip_detected = False
+
+        events: list[dict[str, Any]] = []
+        # Unobstructed retry re-localization (bounded + SyncRoute-checked): catches pawns nudged
+        # during a missed grasp instead of blindly retrying empty air, and safely abstains if
+        # nudged outside SyncRoute clearance!
+        if (
+            self.enable_retry_retrack
+            and self._request is not None
+            and self._request.allow_visual_servo
+            and self._cam_cal is not None
+            and hasattr(sess, "snapshot_live")
+            and bool(getattr(sess, "record_cameras", False))
+        ):
+            t_snap = time.monotonic()
+            snaps = sess.snapshot_live(
+                cams=("logitech_overhead", "innomaker_833"),
+                min_host_s=t_snap - 0.15,
+                wait_timeout_s=0.55,
+            )
+            frames = {c: snaps[c]["image"] for c in ("logitech_overhead", "innomaker_833") if c in snaps}
+            now_mono = time.monotonic()
+            obs_ts = min(
+                (
+                    float(snaps[c]["host_monotonic_s"])
+                    for c in frames
+                    if snaps[c].get("host_monotonic_s") is not None
+                ),
+                default=now_mono,
+            )
+            est = self._localize_target_from_frames(
+                frames,
+                reference_xyz_m=self._anchor_pick_xyz,
+                max_match_mm=35.0,
+                observed_monotonic_s=obs_ts,
+                max_age_s=30.0,
+            )
+            self._target_estimates_history.append(est)
+            raw_delta = (
+                np.asarray(est.pose_world_m, dtype=np.float64) - self._cur_pick_xyz
+                if est.abstention_reason is None
+                else None
+            )
+            if raw_delta is not None:
+                raw_delta[2] = 0.0
+            retrack_obs = EndEffectorObservation(
+                pose_world_m=(
+                    float(self._cur_pick_xyz[0]),
+                    float(self._cur_pick_xyz[1]),
+                    float(self._cur_pick_xyz[2]),
+                ),
+                observed_feature_kind="retry_board_retrack",
+                confidence=est.confidence,
+                observed_monotonic_s=obs_ts,
+                max_age_s=5.0,
+                calibration_id="bench_cameras",
+                calibration_sha256=self._cam_cal_sha256,
+                has_full_xy_observability=est.abstention_reason is None,
+                abstention_reason=est.abstention_reason,
+            )
+            retrack_pol = replace(
+                self.alignment_policy,
+                max_age_s=5.0,
+                damping_gain=1.0,
+                max_step_xy_m=0.025,
+                max_cumulative_xy_m=0.030,
+            )
+            decision = compute_bounded_alignment_correction(
+                anchor_target_m=self._anchor_pick_xyz,
+                current_target_m=self._cur_pick_xyz,
+                raw_delta_xyz_m=raw_delta,
+                target_estimate=est,
+                ee_observation=retrack_obs,
+                expected_calibration_sha256=self._cam_cal_sha256 or "",
+                now_monotonic_s=now_mono,
+                policy=retrack_pol,
+                feasibility_check_fn=self._check_target_feasible,
+                mode="retry_retrack",
+            )
+            self._alignment_decisions.append(decision)
+            if decision.action == "apply_correction":
+                self._cur_pick_xyz = np.asarray(decision.proposed_target_m, dtype=np.float64)
+                self._target_estimate = est
+            events.append({"retry_retrack": decision.to_json(), "target_estimate": est.to_json()})
+
         t1 = time.monotonic()
         return PhaseOutcome(
             phase=LifecyclePhase.RECOVERY,
@@ -989,6 +1501,7 @@ class SO101PhysicalBenchAdapter:
             ended_s=t1 - t0,
             duration_s=t1 - t0,
             message=f"Recovered from {failure.failure_code} on attempt {attempt}.",
+            events=tuple(events),
         )
 
     def verify(
@@ -1117,6 +1630,92 @@ class SO101PhysicalBenchAdapter:
                     json.dumps(self._independent_metrology, indent=2, sort_keys=True) + "\n",
                     encoding="utf-8",
                 )
+            # Write auditable target localization & bounded alignment decisions
+            if self._target_estimates_history or self._alignment_decisions:
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                (self.out_dir / "alignment_decisions.json").write_text(
+                    json.dumps(
+                        {
+                            "policy": self.alignment_policy.to_json(),
+                            "calibration_sha256": self._cam_cal_sha256,
+                            "anchor_pick_xyz_m": [round(float(v), 5) for v in self._anchor_pick_xyz],
+                            "final_pick_xyz_m": [round(float(v), 5) for v in self._cur_pick_xyz],
+                            "target_estimates": [t.to_json() for t in self._target_estimates_history],
+                            "decisions": [d.to_json() for d in self._alignment_decisions],
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+
+            # Construct and persist explicit PostGraspVerification (separating internal contact latch
+            # from independent stereo metrology so encoder proxies are never mistaken for vision).
+            if self._request is not None:
+                metro = self._independent_metrology
+                uses_indep = bool(metro is not None and metro.get("available"))
+                if uses_indep and metro is not None:
+                    err_mm = metro.get("placement_error_mm")
+                    upright = metro.get("upright")
+                    ver_passed = bool(
+                        self._grasp_succeeded
+                        and self._lift_succeeded
+                        and not self._slip_detected
+                        and metro.get("moved_detected", False)
+                        and upright is True
+                        and err_mm is not None
+                        and float(err_mm) <= self._request.place_tolerance_m * 1000.0
+                    )
+                    abst_reason = None
+                    if not ver_passed:
+                        if not self._grasp_succeeded:
+                            abst_reason = "grasp_contact_not_latched"
+                        elif not metro.get("moved_detected", False):
+                            abst_reason = "independent_vision_no_object_displacement"
+                        elif upright is not True:
+                            abst_reason = "independent_vision_object_not_upright"
+                        elif err_mm is None or float(err_mm) > self._request.place_tolerance_m * 1000.0:
+                            abst_reason = "independent_vision_placement_tolerance_exceeded"
+                    self._post_grasp_verification = PostGraspVerification(
+                        observed_contact=self._grasp_succeeded,
+                        observed_width_or_pressure=self._last_measured_grip_pct,
+                        observed_lift_held=self._lift_succeeded and not self._slip_detected,
+                        observed_object_displacement_mm=metro.get("displacement_mm"),
+                        observed_placement_error_mm=err_mm,
+                        observed_upright=upright,
+                        observed_height_mm=metro.get("end_height_mm"),
+                        verification_source="independent_stereo_metrology_and_contact_latch",
+                        uses_independent_sensors=True,
+                        confidence=0.90 if metro.get("moved_detected") else 0.75,
+                        fresh=True,
+                        passed=ver_passed,
+                        abstention_reason=abst_reason,
+                    )
+                else:
+                    self._post_grasp_verification = PostGraspVerification(
+                        observed_contact=self._grasp_succeeded,
+                        observed_width_or_pressure=self._last_measured_grip_pct,
+                        observed_lift_held=self._lift_succeeded and not self._slip_detected,
+                        observed_object_displacement_mm=None,
+                        observed_placement_error_mm=None,
+                        observed_upright=None,
+                        observed_height_mm=None,
+                        verification_source="encoder_contact_latch_only",
+                        uses_independent_sensors=False,
+                        confidence=0.50 if self._grasp_succeeded else 0.0,
+                        fresh=True,
+                        passed=bool(
+                            self._grasp_succeeded and self._lift_succeeded and not self._slip_detected
+                        ),
+                        abstention_reason="independent_stereo_metrology_unavailable",
+                    )
+                self.out_dir.mkdir(parents=True, exist_ok=True)
+                (self.out_dir / "post_grasp_verification.json").write_text(
+                    json.dumps(self._post_grasp_verification.to_json(), indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+
             if self._pre_servo_health is not None or self._post_servo_health is not None:
                 (self.out_dir / "servo_health.json").write_text(
                     json.dumps(

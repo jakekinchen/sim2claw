@@ -44,6 +44,7 @@ CORE_MODULE_DIR = (
 )
 CORE_FILES = (
     "__init__.py",
+    "alignment.py",
     "contracts.py",
     "workcell_loader.py",
     "lifecycle.py",

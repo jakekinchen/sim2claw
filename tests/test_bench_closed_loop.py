@@ -172,11 +172,18 @@ def test_closed_loop_pick_and_place_visual_servo_and_miss_retry(
                     [bus.raw[j] for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")],
                 )
                 fk = kin.fk(q_meas)
+                fk_c2 = kin.fk(list(q_meas[:5]) + [2.0])
+                fixed_cal_ref = (
+                    0.5 * (np.asarray(fk_c2["fixed_tip_xyz_m"]) + np.asarray(fk_c2["moving_tip_xyz_m"]))
+                    + fk_bias_m
+                )
                 open_mid = 0.5 * (np.asarray(fk["fixed_tip_xyz_m"]) + np.asarray(fk["moving_tip_xyz_m"])) + fk_bias_m
                 stamp = time.monotonic() + 1.0
                 for cam, P in (("logitech_overhead", P_ov), ("innomaker_833", P_83)):
                     img = np.full((1080, 1920, 3), 25, dtype=np.uint8)
-                    uv = project_points(P, open_mid)
+                    # Model the real hardware observation geometry: overhead sees the single
+                    # visible fixed jaw tip (at closed_2pct reference) while 833 sees open_mid.
+                    uv = project_points(P, fixed_cal_ref if cam == "logitech_overhead" else open_mid)
                     bgr = (120, 45, 220)
                     if cam == "innomaker_833":
                         # Draw hanging tip whose bottom edge (after 180 deg rotation) lands at exact uv!

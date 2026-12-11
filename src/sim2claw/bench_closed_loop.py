@@ -411,80 +411,117 @@ def detect_pink_jaw_centroid(
 ) -> dict[str, Any] | None:
     """Detect the pink rubber jaw-tip landmark in an oriented camera frame.
 
-    Works for both closed jaws (single compact pink tip during calibration) and open jaws
-    (midpoint of the two pink tips during pre-grasp visual servoing).
+    Supports both warm tungsten desk lighting and cool natural daylight on
+    ``logitech_overhead``, optional background subtraction on both views, and
+    returns an explicit ``observed_feature_kind`` (``fixed_tip`` when overhead
+    sees only the fixed jaw tip with open jaws vs ``open_midpoint`` when both
+    tips are observed).
     """
-    h, w = img_bgr.shape[:2]
     b = img_bgr[:, :, 0].astype(np.float32)
     g = img_bgr[:, :, 1].astype(np.float32)
     r = img_bgr[:, :, 2].astype(np.float32)
 
+    bg_fg_mask: np.ndarray | None = None
+    if bg_bgr is not None and bg_bgr.shape == img_bgr.shape:
+        diff = np.max(np.abs(img_bgr.astype(np.int16) - bg_bgr.astype(np.int16)), axis=2)
+        bg_fg_mask = (diff > 18).astype(np.uint8) * 255
+
+    roi_circle_mask: np.ndarray | None = None
+    if roi_center is not None:
+        cx, cy = int(round(roi_center[0])), int(round(roi_center[1]))
+        roi_circle_mask = np.zeros(img_bgr.shape[:2], dtype=np.uint8)
+        cv2.circle(roi_circle_mask, (cx, cy), int(roi_radius_px), 255, -1)
+
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+
+    def _extract_blobs(raw_mask: np.ndarray, *, max_area: int) -> list[dict[str, Any]]:
+        mask = raw_mask
+        if bg_fg_mask is not None:
+            mask = cv2.bitwise_and(mask, bg_fg_mask)
+        if roi_circle_mask is not None:
+            mask = cv2.bitwise_and(mask, roi_circle_mask)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
+
+        num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
+        found: list[dict[str, Any]] = []
+        for i in range(1, num):
+            area = int(stats[i, cv2.CC_STAT_AREA])
+            if area < min_area or area > max_area:
+                continue
+            ys, xs = np.where(labels == i)
+            tip_v = float(ys.max())
+            tip_u = float(xs[ys >= ys.max() - 4].mean())
+            found.append(
+                {
+                    "area": area,
+                    "cx": float(centroids[i][0]),
+                    "cy": float(centroids[i][1]),
+                    "tip_u": tip_u,
+                    "tip_v": tip_v,
+                    "bbox": [int(stats[i, 0]), int(stats[i, 1]), int(stats[i, 2]), int(stats[i, 3])],
+                }
+            )
+        return found
+
+    lighting_branch = "generic"
     if cam == "innomaker_833":
-        # Neutral cool lighting on 833 -> pink rubber stands out cleanly via R-G and R-B
+        lighting_branch = "neutral_833"
         mask = ((r - g > 14.0) & (r - b > 3.0) & (r > 52.0)).astype(np.uint8) * 255
         # Exclude far-left robot base rubber block (u < 650) and bottom desk (v > 720)
         mask[:, :650] = 0
         mask[720:, :] = 0
         mask[:140, :] = 0
+        blobs = _extract_blobs(mask, max_area=25000)
     elif cam == "logitech_overhead":
-        # Crimson rubber sleeve under warm desk lighting (also passes synthetic pink in tests):
-        # high R (> 84), low G (< 52), strong R/G dominance (> 3.0), and B close to or above G
-        # (excludes warm orange wood squares where B << G and silver scale where G > 70).
-        mask = (
+        # Branch 1 (warm tungsten desk lamp / synthetic markers): crisp crimson rubber sleeve,
+        # zero false positives on warm-lit arm housing.
+        warm_mask = (
             (r > 84.0) & (g < 52.0) & (r > 3.0 * (g + 3.0)) & (b >= g - 18.0)
         ).astype(np.uint8) * 255
-        if bg_bgr is not None and bg_bgr.shape == img_bgr.shape:
-            diff = np.max(np.abs(img_bgr.astype(np.int16) - bg_bgr.astype(np.int16)), axis=2)
-            mask = cv2.bitwise_and(mask, (diff > 18).astype(np.uint8) * 255)
         if roi_center is None:
-            mask[:, :580] = 0
-            mask[:, 1060:] = 0
-            mask[:120, :] = 0
-            mask[500:, :] = 0
+            warm_mask[:, :580] = 0
+            warm_mask[:, 1060:] = 0
+            warm_mask[:120, :] = 0
+            warm_mask[500:, :] = 0
+        # Compact area cap (<= 3500 px) prevents huge warm/daylight arm-housing reflections.
+        blobs = _extract_blobs(warm_mask, max_area=3500)
+        lighting_branch = "warm_crimson"
+        if not blobs:
+            # Branch 2 (cool natural daylight): pink rubber sleeve shifts to higher G/B (~135, 65, 70)
+            # while maintaining strong R-G (> 38), R-B (> 25), and B >= G - 8 (rejecting orange wood).
+            day_mask = (
+                (r > 95.0)
+                & ((r - g) > 38.0)
+                & (r > 1.55 * (g + 4.0))
+                & (b >= g - 8.0)
+                & ((r - b) > 25.0)
+                & (g < 105.0)
+            ).astype(np.uint8) * 255
+            if roi_center is None:
+                day_mask[:, :580] = 0
+                day_mask[:, 1060:] = 0
+                day_mask[:120, :] = 0
+                day_mask[500:, :] = 0
+            blobs = _extract_blobs(day_mask, max_area=3500)
+            lighting_branch = "daylight_pink"
     else:
         mask = ((r - g > 16.0) & (r - b > 4.0) & (r > 55.0)).astype(np.uint8) * 255
+        blobs = _extract_blobs(mask, max_area=25000)
 
-    if roi_center is not None:
-        cx, cy = int(round(roi_center[0])), int(round(roi_center[1]))
-        roi_mask = np.zeros_like(mask)
-        cv2.circle(roi_mask, (cx, cy), int(roi_radius_px), 255, -1)
-        mask = cv2.bitwise_and(mask, roi_mask)
-
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
-    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, kernel)
-    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel)
-
-    num, labels, stats, centroids = cv2.connectedComponentsWithStats(mask)
-    blobs: list[dict[str, Any]] = []
-    for i in range(1, num):
-        area = int(stats[i, cv2.CC_STAT_AREA])
-        if area < min_area or area > 25000:
-            continue
-        ys, xs = np.where(labels == i)
-        # Tip point: lowest pixels in 833 (bottom of rubber tip), centroid in overhead
-        tip_v = float(ys.max())
-        tip_u = float(xs[ys >= ys.max() - 4].mean())
-        blobs.append(
-            {
-                "area": area,
-                "cx": float(centroids[i][0]),
-                "cy": float(centroids[i][1]),
-                "tip_u": tip_u,
-                "tip_v": tip_v,
-                "bbox": [int(stats[i, 0]), int(stats[i, 1]), int(stats[i, 2]), int(stats[i, 3])],
-            }
-        )
     if not blobs:
         return None
 
     # Sort by closeness to roi_center if provided, else largest area
     if roi_center is not None:
         blobs.sort(key=lambda d: math.hypot(d["cx"] - roi_center[0], d["cy"] - roi_center[1]))
-        # Keep top 2 nearby blobs (in case jaws are open -> 2 pink tips within 180 px!)
         primary = blobs[0]
         pair = [primary]
         for b2 in blobs[1:]:
-            if math.hypot(b2["cx"] - primary["cx"], b2["cy"] - primary["cy"]) <= 185.0:
+            if (
+                b2["area"] >= primary["area"] * 0.25
+                and math.hypot(b2["cx"] - primary["cx"], b2["cy"] - primary["cy"]) <= 185.0
+            ):
                 pair.append(b2)
                 break
     else:
@@ -492,9 +529,10 @@ def detect_pink_jaw_centroid(
         primary = blobs[0]
         pair = [primary]
         for b2 in blobs[1:]:
-            if b2["area"] >= primary["area"] * 0.25 and math.hypot(
-                b2["cx"] - primary["cx"], b2["cy"] - primary["cy"]
-            ) <= 185.0:
+            if (
+                b2["area"] >= primary["area"] * 0.25
+                and math.hypot(b2["cx"] - primary["cx"], b2["cy"] - primary["cy"]) <= 185.0
+            ):
                 pair.append(b2)
                 break
 
@@ -505,11 +543,23 @@ def detect_pink_jaw_centroid(
         u_mid = float(np.mean([d["cx"] for d in pair]))
         v_mid = float(np.mean([d["cy"] for d in pair]))
 
+    total_area = int(sum(d["area"] for d in pair))
+    if len(pair) >= 2:
+        feature_kind = "open_midpoint"
+    elif cam == "logitech_overhead":
+        feature_kind = "fixed_tip"
+    else:
+        feature_kind = "single_tip"
+    confidence = round(float(min(1.0, total_area / 900.0)), 4)
+
     return {
         "u": u_mid,
         "v": v_mid,
         "num_blobs": len(pair),
-        "total_area": int(sum(d["area"] for d in pair)),
+        "total_area": total_area,
+        "observed_feature_kind": feature_kind,
+        "confidence": confidence,
+        "lighting_branch": lighting_branch,
         "blobs": pair,
     }
 
@@ -528,14 +578,13 @@ def detect_dark_pawns_epipolar(
     hsv_ov = cv2.cvtColor(img_overhead, cv2.COLOR_BGR2HSV)
     # Dark brown/black wooden pawns have very low V relative to light & dark board squares
     dark = ((gray_ov < 48) & (hsv_ov[:, :, 2] < 65)).astype(np.uint8) * 255
-    # Restrict to left/near chessboard quadrant (avoiding robot base bottom-right & scale shadow)
-    # Use calibration projection to mask valid reachable board workspace x in [-0.07, 0.08], y in [0.58, 0.74]!
+    # Restrict to reachable chessboard workspace x in [-0.065, 0.085], y in [0.560, 0.745]
     corners_3d = np.array(
         [
-            [-0.055, 0.745, cal.board_top_z_m],
+            [-0.065, 0.745, cal.board_top_z_m],
             [0.085, 0.745, cal.board_top_z_m],
             [0.085, 0.560, cal.board_top_z_m],
-            [-0.055, 0.560, cal.board_top_z_m],
+            [-0.065, 0.560, cal.board_top_z_m],
         ]
     )
     poly_ov = np.round(cal.project("logitech_overhead", corners_3d)).astype(np.int32)
@@ -543,7 +592,8 @@ def detect_dark_pawns_epipolar(
     cv2.fillConvexPoly(ws_mask, poly_ov, 255)
     dark = cv2.bitwise_and(dark, ws_mask)
     dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7)))
-    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+    # Taller vertical close bridges glossy daylight specular highlights across the pawn neck.
+    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 17)))
 
     num, labels, stats, centroids = cv2.connectedComponentsWithStats(dark)
     gray_833 = cv2.cvtColor(img_833_upright, cv2.COLOR_BGR2GRAY)
@@ -552,21 +602,26 @@ def detect_dark_pawns_epipolar(
     for i in range(1, num):
         area = int(stats[i, cv2.CC_STAT_AREA])
         x, y, w, h, _ = stats[i]
-        if area < 450 or area > 9000 or w > 120 or h > 140:
+        if area < 450 or area > 9000 or w > 120 or h > 145 or h < 30:
             continue
-        # Bottom-center of blob in overhead approximates pawn base on board; centroid ~ mid-body!
-        uv_ov_body = np.array([float(centroids[i][0]), float(centroids[i][1])], dtype=np.float64)
-        xyz_init = cal.intersect_board(
-            "logitech_overhead", uv_ov_body, height_above_board_m=grasp_height_above_board_m + 0.008
+        ys, xs = np.where(labels == i)
+        v_bot = float(ys.max())
+        u_bot = float(xs[ys >= v_bot - 6].mean())
+        uv_ov_base = np.array([u_bot, v_bot], dtype=np.float64)
+        # Grasp waist sits ~9 px up from base edge along pawn axis in overhead view
+        uv_ov_waist = np.array([u_bot, v_bot - 9.0], dtype=np.float64)
+        xyz_waist = cal.intersect_board(
+            "logitech_overhead", uv_ov_waist, height_above_board_m=grasp_height_above_board_m
         )
-        # Project expected 833 silhouette column around xyz_init (head top to base)
-        uv833_top = cal.project("innomaker_833", [xyz_init[0], xyz_init[1], cal.board_top_z_m + pawn_height_m])
-        uv833_bot = cal.project("innomaker_833", [xyz_init[0], xyz_init[1], cal.board_top_z_m])
+
+        # Project expected 833 silhouette column around xyz_waist (head top to base)
+        uv833_top = cal.project("innomaker_833", [xyz_waist[0], xyz_waist[1], cal.board_top_z_m + pawn_height_m])
+        uv833_bot = cal.project("innomaker_833", [xyz_waist[0], xyz_waist[1], cal.board_top_z_m])
         u_pred = float(0.5 * (uv833_top[0] + uv833_bot[0]))
         v_top_pred = float(min(uv833_top[1], uv833_bot[1]))
         v_bot_pred = float(max(uv833_top[1], uv833_bot[1]))
 
-        # Verify dark pawn silhouette exists in 833 inside ±45 px horizontal search band!
+        # Verify standing dark pawn silhouette exists in 833 inside ±45 px horizontal search band
         u0 = max(0, int(u_pred - 45))
         u1 = min(gray_833.shape[1], int(u_pred + 45))
         v0 = max(0, int(v_top_pred - 25))
@@ -579,42 +634,53 @@ def detect_dark_pawns_epipolar(
         if dark_px < 400:
             continue
 
-        # Refine 833 body center u and actual top/bottom v
+        # Refine 833 body center u and require standing vertical height (>= 45 px; rejects flat buttons/shadows)
         ys8, xs8 = np.where(dark833 > 0)
         v_top_meas = float(ys8.min() + v0)
         v_bot_meas = float(ys8.max() + v0)
-        # Sample body u in middle band of silhouette
+        h_833 = float(v_bot_meas - v_top_meas)
+        if h_833 < 45.0:
+            continue
         mid_band = (ys8 >= ys8.min() + 18) & (ys8 <= ys8.max() - 10)
         u_833_meas = float((xs8[mid_band].mean() if np.any(mid_band) else xs8.mean()) + u0)
-        v_833_body = float(v_bot_meas - 0.30 * (v_bot_meas - v_top_meas))
+        v_833_waist = float(v_bot_meas - 0.30 * h_833)
 
-        # Triangulate refined 3D body center using BOTH overhead and 833!
-        xyz_tri, reproj_px = cal.triangulate(uv_ov_body, [u_833_meas, v_833_body])
-        # Anchor grasp Z strictly relative to calibrated board_top_z_m for reliable clearance!
-        xyz_grasp = np.array(
-            [xyz_tri[0], xyz_tri[1], cal.board_top_z_m + grasp_height_above_board_m],
-            dtype=np.float64,
-        )
-        # If 833 had two overlapping silhouettes (e.g., P1+P2), reproj_px > 12 -> trust overhead+board_z!
-        if reproj_px > 14.0:
+        # Triangulate refined 3D waist center using BOTH overhead waist and 833 waist
+        xyz_tri, reproj_px = cal.triangulate(uv_ov_waist, [u_833_meas, v_833_waist])
+        # Anchor grasp Z strictly relative to calibrated board_top_z_m for reliable clearance.
+        # When side-833 has overlapping pawn silhouettes or high reprojection error (> 10 px),
+        # fall back to calibrated overhead base-to-waist projection (eliminates multi-mm stereo pull).
+        if reproj_px > 10.0:
             xyz_grasp = np.array(
-                [xyz_init[0], xyz_init[1], cal.board_top_z_m + grasp_height_above_board_m],
+                [xyz_waist[0], xyz_waist[1], cal.board_top_z_m + grasp_height_above_board_m],
                 dtype=np.float64,
             )
-            source = "overhead_board_plane"
+            source = "overhead_base_to_waist"
+            confidence = round(float(np.clip(0.82 - max(0.0, reproj_px - 10.0) * 0.01, 0.55, 0.85)), 4)
         else:
+            xyz_grasp = np.array(
+                [xyz_tri[0], xyz_tri[1], cal.board_top_z_m + grasp_height_above_board_m],
+                dtype=np.float64,
+            )
             source = "stereo_triangulated"
+            confidence = round(float(np.clip(1.0 - reproj_px / 20.0, 0.45, 0.98)), 4)
 
         candidates.append(
             {
-                "uv_overhead": [round(float(uv_ov_body[0]), 1), round(float(uv_ov_body[1]), 1)],
-                "uv_833_pred": [round(u_pred, 1), round(v_833_body, 1)],
-                "uv_833_meas": [round(u_833_meas, 1), round(v_833_body, 1)],
+                "uv_overhead": [round(float(uv_ov_waist[0]), 1), round(float(uv_ov_waist[1]), 1)],
+                "uv_overhead_base": [round(float(uv_ov_base[0]), 1), round(float(uv_ov_base[1]), 1)],
+                "uv_overhead_waist": [round(float(uv_ov_waist[0]), 1), round(float(uv_ov_waist[1]), 1)],
+                "uv_833_pred": [round(u_pred, 1), round(v_833_waist, 1)],
+                "uv_833_meas": [round(u_833_meas, 1), round(v_833_waist, 1)],
                 "xyz_grasp_m": [round(float(v), 5) for v in xyz_grasp],
+                "xyz_waist_m": [round(float(v), 5) for v in xyz_waist],
                 "xyz_tri_m": [round(float(v), 5) for v in xyz_tri],
                 "reproj_px": round(float(reproj_px), 2),
                 "source": source,
+                "confidence": confidence,
                 "area_ov": area,
+                "height_px_ov": int(h),
+                "height_px_833": round(h_833, 1),
                 "dark_px_833": dark_px,
             }
         )
@@ -1633,9 +1699,15 @@ def pick_and_place_closed_loop(
         kin = sess.kin
         q_park = sess.start_deg[:5].tolist() + [2.0]
 
-        # Capture unobstructed static overhead background BEFORE unfolding (arm still parked!)
-        bg_snaps = sess.snapshot_live(cams=("logitech_overhead",), wait_timeout_s=0.45)
-        bg_overhead = bg_snaps["logitech_overhead"]["image"] if "logitech_overhead" in bg_snaps else None
+        # Capture unobstructed static background frames BEFORE unfolding (arm still parked!)
+        bg_snaps = sess.snapshot_live(
+            cams=("logitech_overhead", "innomaker_833"), wait_timeout_s=0.45
+        )
+        bg_by_cam = {
+            c: bg_snaps[c]["image"]
+            for c in ("logitech_overhead", "innomaker_833")
+            if c in bg_snaps
+        }
 
         sess.move_to("unfold_high", q_unfold, max_speed_deg_s=24.0, hold_s=0.35)
 
@@ -1664,19 +1736,28 @@ def pick_and_place_closed_loop(
                 np.asarray(fk_now["fixed_tip_xyz_m"], dtype=np.float64)
                 + np.asarray(fk_now["moving_tip_xyz_m"], dtype=np.float64)
             )
+            # Calibration reference point (2% closed pinch matches the fixed jaw's pink tip pixel
+            # in overhead when jaws open, because the fixed jaw does not move relative to the wrist).
+            fk_cal_ref = kin.fk(sess.measured_deg[:5].tolist() + [2.0])
+            fixed_cal_ref_fk = 0.5 * (
+                np.asarray(fk_cal_ref["fixed_tip_xyz_m"], dtype=np.float64)
+                + np.asarray(fk_cal_ref["moving_tip_xyz_m"], dtype=np.float64)
+            )
             fk_closed = kin.fk(sess.measured_deg[:5].tolist() + [6.0])
             closed_pinch_fk = 0.5 * (
                 np.asarray(fk_closed["fixed_tip_xyz_m"], dtype=np.float64)
                 + np.asarray(fk_closed["moving_tip_xyz_m"], dtype=np.float64)
             )
             # Kinematically exact closed-loop visual residual against the FIXED live world target:
-            #   desired_open_uv = desired_closed_uv(tracked_target) + (proj(open_mid_fk) - proj(closed_pinch_fk))
-            #   duv = desired_open_uv - jaw_uv_detected
+            #   desired_ref_uv = desired_closed_uv(tracked_target) + (proj(ref_fk) - proj(closed_pinch_fk))
+            # where ref_fk matches the actual observed feature kind (fixed_cal_ref_fk for 1-blob
+            # overhead fixed jaw tip; open_mid_fk for 2-blob open midpoint).
             residuals: dict[str, list[float]] = {}
             diag: dict[str, Any] = {
                 "attempt": attempt_i,
                 "iter": iter_i,
                 "open_mid_fk_mm": np.round(open_mid_fk * 1000.0, 1).tolist(),
+                "fixed_cal_ref_fk_mm": np.round(fixed_cal_ref_fk * 1000.0, 1).tolist(),
                 "closed_pinch_fk_mm": np.round(closed_pinch_fk * 1000.0, 1).tolist(),
                 "cams": {},
             }
@@ -1688,12 +1769,14 @@ def pick_and_place_closed_loop(
                     continue
                 img = snaps[cam]["image"]
                 pred_open_uv = cam_cal.project(cam, open_mid_fk)
+                pred_fixed_cal_uv = cam_cal.project(cam, fixed_cal_ref_fk)
+                roi_uv = pred_fixed_cal_uv if cam == "logitech_overhead" else pred_open_uv
                 det_jaw = detect_pink_jaw_centroid(
                     img,
                     cam,
-                    roi_center=(float(pred_open_uv[0]), float(pred_open_uv[1])),
+                    roi_center=(float(roi_uv[0]), float(roi_uv[1])),
                     roi_radius_px=130 if cam == "logitech_overhead" else 170,
-                    bg_bgr=bg_overhead if cam == "logitech_overhead" else None,
+                    bg_bgr=bg_by_cam.get(cam),
                 )
                 pred_closed_uv = cam_cal.project(cam, closed_pinch_fk)
                 if target_uv_by_cam and cam in target_uv_by_cam and attempt_i == 0:
@@ -1703,24 +1786,34 @@ def pick_and_place_closed_loop(
                 else:
                     des_closed_uv = cam_cal.project(cam, fixed_target_above)
 
-                des_open_uv = des_closed_uv + (pred_open_uv - pred_closed_uv)
                 if det_jaw is not None:
+                    feat_kind = str(det_jaw.get("observed_feature_kind", "open_midpoint"))
+                    pred_ref_uv = (
+                        pred_fixed_cal_uv
+                        if (cam == "logitech_overhead" and feat_kind == "fixed_tip")
+                        else pred_open_uv
+                    )
+                    des_ref_uv = des_closed_uv + (pred_ref_uv - pred_closed_uv)
                     jaw_uv = np.array([det_jaw["u"], det_jaw["v"]], dtype=np.float64)
-                    duv = des_open_uv - jaw_uv
+                    duv = des_ref_uv - jaw_uv
                     residuals[cam] = [float(duv[0]), float(duv[1])]
                     diag["cams"][cam] = {
                         "age_ms": snaps[cam]["age_ms"],
+                        "observed_feature_kind": feat_kind,
+                        "lighting_branch": det_jaw.get("lighting_branch"),
+                        "confidence": det_jaw.get("confidence"),
                         "jaw_uv": [round(float(jaw_uv[0]), 1), round(float(jaw_uv[1]), 1)],
-                        "des_open_uv": [round(float(des_open_uv[0]), 1), round(float(des_open_uv[1]), 1)],
+                        "des_ref_uv": [round(float(des_ref_uv[0]), 1), round(float(des_ref_uv[1]), 1)],
+                        "des_open_uv": [round(float(des_ref_uv[0]), 1), round(float(des_ref_uv[1]), 1)],
                         "duv_px": [round(float(duv[0]), 1), round(float(duv[1]), 1)],
                     }
                     vis = img.copy()
                     cv2.circle(vis, (int(round(jaw_uv[0])), int(round(jaw_uv[1]))), 10, (0, 0, 255), 2)
-                    cv2.circle(vis, (int(round(des_open_uv[0])), int(round(des_open_uv[1]))), 10, (0, 255, 0), 2)
+                    cv2.circle(vis, (int(round(des_ref_uv[0])), int(round(des_ref_uv[1]))), 10, (0, 255, 0), 2)
                     cv2.line(
                         vis,
                         (int(round(jaw_uv[0])), int(round(jaw_uv[1]))),
-                        (int(round(des_open_uv[0])), int(round(des_open_uv[1]))),
+                        (int(round(des_ref_uv[0])), int(round(des_ref_uv[1]))),
                         (0, 255, 255),
                         2,
                     )
