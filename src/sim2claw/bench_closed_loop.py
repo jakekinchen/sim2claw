@@ -64,6 +64,7 @@ from .sync_route import RECALIBRATED_FOLLOWER_PROFILE, SyncRoute
 from .sync_session import exclusive_session
 
 LIVE_CAMERA_HELPER = ROOT / "runs/bin/so101-live-camera-recorder"
+MAIN_REPO_CAMERA_HELPER = Path("/Users/kelly/Developer/sim2claw/runs/bin/so101-live-camera-recorder")
 DEFAULT_BENCH_CAM_CAL = ROOT / "runs/sync-button/calibration/bench_cameras_v1.json"
 
 
@@ -72,9 +73,10 @@ def ensure_live_camera_helper_env() -> str:
     env_val = os.environ.get("SO101_CAMERA_HELPER", "").strip()
     if env_val and Path(env_val).exists():
         return env_val
-    if LIVE_CAMERA_HELPER.exists():
-        os.environ["SO101_CAMERA_HELPER"] = str(LIVE_CAMERA_HELPER)
-        return str(LIVE_CAMERA_HELPER)
+    for cand in (LIVE_CAMERA_HELPER, MAIN_REPO_CAMERA_HELPER):
+        if cand.exists():
+            os.environ["SO101_CAMERA_HELPER"] = str(cand)
+            return str(cand)
     return _ensure_camera_helper_env()
 
 

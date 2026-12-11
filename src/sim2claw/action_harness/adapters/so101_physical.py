@@ -17,18 +17,26 @@ serial, servo, or camera I/O.
 from __future__ import annotations
 
 from pathlib import Path
+import json
 import time
 from typing import Any, Callable, Mapping, Sequence
 
+import cv2
 import numpy as np
 
 from ...bench_closed_loop import (
     DEFAULT_BENCH_CAM_CAL,
     BenchCameraCalibration,
     LiveSession,
+    detect_pink_jaw_centroid,
     solve_pinch_ik,
 )
-from ...physical_gateway import GATEWAY_SCHEMA, ROBOT_JOINTS
+from ...digital_follower import FOLLOWER_ADAPTER_SERIAL, follower_endpoint
+from ...physical_gateway import (
+    GATEWAY_SCHEMA,
+    ROBOT_JOINTS,
+    inspect_isolated_servo_read_only,
+)
 from ...robot_bench import (
     DEFAULT_CALIBRATION_PATH,
     DEFAULT_MASS_PROFILE_INNOMAKER,
@@ -54,6 +62,299 @@ from ..contracts import (
     sha256_of,
 )
 from ..workcell_loader import load_and_verify_workcell
+
+
+def _board_roi_mask(
+    cam: str, shape: tuple[int, ...], cal: BenchCameraCalibration
+) -> np.ndarray:
+    h, w = int(shape[0]), int(shape[1])
+    mask = np.zeros((h, w), dtype=np.uint8)
+    if cam == "logitech_overhead":
+        corners = np.array(
+            [
+                [-0.085, 0.740, cal.board_top_z_m + 0.015],
+                [0.080, 0.740, cal.board_top_z_m + 0.015],
+                [0.080, 0.580, cal.board_top_z_m + 0.015],
+                [-0.085, 0.580, cal.board_top_z_m + 0.015],
+            ],
+            dtype=np.float64,
+        )
+        poly = np.round(cal.project(cam, corners)).astype(np.int32)
+        cv2.fillConvexPoly(mask, poly, 255)
+    else:
+        mask[500:735, 860:1440] = 255
+    return mask
+
+
+def _find_diff_pawn_blob(
+    before_bgr: np.ndarray,
+    after_bgr: np.ndarray,
+    cam: str,
+    cal: BenchCameraCalibration,
+    *,
+    mode: str,
+) -> dict[str, Any] | None:
+    """Detect removed (start) or added (end) dark wooden pawn blob from unobstructed frames."""
+    g0 = cv2.cvtColor(before_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    g1 = cv2.cvtColor(after_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    roi_u8 = _board_roi_mask(cam, before_bgr.shape, cal)
+    roi = roi_u8 > 0
+    if not np.any(roi):
+        return None
+    med_shift = float(np.median(g1[roi] - g0[roi]))
+    g1_adj = g1 - med_shift
+    if mode == "removed":
+        raw = ((g1_adj - g0 > 22.0) & (g0 < 110.0)).astype(np.uint8) * 255
+    else:
+        raw = ((g0 - g1_adj > 22.0) & (g1_adj < 110.0)).astype(np.uint8) * 255
+    raw = cv2.bitwise_and(raw, roi_u8)
+    raw = cv2.morphologyEx(
+        raw, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (5, 5))
+    )
+    raw = cv2.morphologyEx(
+        raw, cv2.MORPH_CLOSE, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (7, 7))
+    )
+    num, _labels, stats, cents = cv2.connectedComponentsWithStats(raw)
+    best: dict[str, Any] | None = None
+    for i in range(1, num):
+        area = int(stats[i, cv2.CC_STAT_AREA])
+        if area < 280 or area > 14000:
+            continue
+        if best is None or area > best["area"]:
+            x, y, bw, bh, _ = stats[i]
+            cx, cy = float(cents[i][0]), float(cents[i][1])
+            best = {
+                "area": area,
+                "cx": round(cx, 2),
+                "cy": round(cy, 2),
+                "bbox": [int(x), int(y), int(bw), int(bh)],
+                "top_uv": [round(cx, 2), float(y)],
+                "bot_uv": [round(cx, 2), float(y + bh)],
+            }
+    return best
+
+
+def measure_independent_pawn_placement(
+    *,
+    before_frames: Mapping[str, np.ndarray],
+    after_frames: Mapping[str, np.ndarray],
+    cal: BenchCameraCalibration,
+    pick_target_m: Sequence[float],
+    place_target_m: Sequence[float],
+    out_proof_path: Path | None = None,
+) -> dict[str, Any]:
+    """Independent dual-camera stereo metrology from unobstructed before/after frames.
+
+    Does not use robot joint encoders. Uses illumination-normalized pixel differencing
+    on ``logitech_overhead`` and ``innomaker_833`` plus calibrated DLT stereo triangulation
+    to measure start/end pawn position, displacement, placement error, and upright height.
+    """
+    result: dict[str, Any] = {
+        "schema": "action_harness.independent_stereo_metrology.v1",
+        "method": "before_after_stereo_difference_dlt",
+        "uses_robot_encoders": False,
+        "available": False,
+        "moved_detected": False,
+        "start_xyz_m": None,
+        "end_xyz_m": None,
+        "displacement_mm": None,
+        "placement_error_mm": None,
+        "start_offset_from_pick_target_mm": None,
+        "end_height_mm": None,
+        "upright": None,
+        "stereo_reproj_px": {},
+        "blobs": {},
+        "notes": "",
+    }
+    if (
+        "logitech_overhead" not in before_frames
+        or "logitech_overhead" not in after_frames
+        or "innomaker_833" not in before_frames
+        or "innomaker_833" not in after_frames
+    ):
+        result["notes"] = "Missing unobstructed overhead or side-833 before/after frame."
+        return result
+
+    b_ov_rem = _find_diff_pawn_blob(
+        before_frames["logitech_overhead"],
+        after_frames["logitech_overhead"],
+        "logitech_overhead",
+        cal,
+        mode="removed",
+    )
+    b_833_rem = _find_diff_pawn_blob(
+        before_frames["innomaker_833"],
+        after_frames["innomaker_833"],
+        "innomaker_833",
+        cal,
+        mode="removed",
+    )
+    b_ov_add = _find_diff_pawn_blob(
+        before_frames["logitech_overhead"],
+        after_frames["logitech_overhead"],
+        "logitech_overhead",
+        cal,
+        mode="added",
+    )
+    b_833_add = _find_diff_pawn_blob(
+        before_frames["innomaker_833"],
+        after_frames["innomaker_833"],
+        "innomaker_833",
+        cal,
+        mode="added",
+    )
+    result["available"] = True
+    result["blobs"] = {
+        "removed_overhead": b_ov_rem,
+        "removed_833": b_833_rem,
+        "added_overhead": b_ov_add,
+        "added_833": b_833_add,
+    }
+
+    pick_xy = np.asarray(pick_target_m[:2], dtype=np.float64)
+    place_xy = np.asarray(place_target_m[:2], dtype=np.float64)
+
+    start_bot: np.ndarray | None = None
+    end_bot: np.ndarray | None = None
+    if b_ov_rem is not None and b_833_rem is not None:
+        start_bot, rp_s = cal.triangulate(b_ov_rem["bot_uv"], b_833_rem["bot_uv"])
+        result["start_xyz_m"] = [round(float(v), 5) for v in start_bot]
+        result["stereo_reproj_px"]["start_bot"] = round(float(rp_s), 2)
+        result["start_offset_from_pick_target_mm"] = round(
+            float(np.linalg.norm(start_bot[:2] - pick_xy) * 1000.0), 2
+        )
+
+    if b_ov_add is not None and b_833_add is not None:
+        end_bot, rp_eb = cal.triangulate(b_ov_add["bot_uv"], b_833_add["bot_uv"])
+        end_top, rp_et = cal.triangulate(b_ov_add["top_uv"], b_833_add["top_uv"])
+        h_mm = float((end_top[2] - end_bot[2]) * 1000.0)
+        err_mm = float(np.linalg.norm(end_bot[:2] - place_xy) * 1000.0)
+        result["moved_detected"] = True
+        result["end_xyz_m"] = [round(float(v), 5) for v in end_bot]
+        result["placement_error_mm"] = round(err_mm, 2)
+        result["end_height_mm"] = round(h_mm, 1)
+        # Standing wooden pawn measures ~34-44 mm tall in stereo; fallen pawn <= ~22 mm.
+        result["upright"] = bool(h_mm >= 26.0 and b_833_add["bbox"][3] >= b_833_add["bbox"][2] * 1.15)
+        result["stereo_reproj_px"]["end_bot"] = round(float(rp_eb), 2)
+        result["stereo_reproj_px"]["end_top"] = round(float(rp_et), 2)
+        if start_bot is not None:
+            result["displacement_mm"] = round(
+                float(np.linalg.norm(end_bot[:2] - start_bot[:2]) * 1000.0), 2
+            )
+        result["notes"] = (
+            f"Stereo pawn move detected: end_err={err_mm:.1f} mm, height={h_mm:.1f} mm, "
+            f"upright={result['upright']}."
+        )
+    else:
+        result["moved_detected"] = False
+        result["notes"] = "No significant pawn displacement detected between before and after frames."
+
+    if out_proof_path is not None:
+        ov_b = before_frames["logitech_overhead"].copy()
+        ov_a = after_frames["logitech_overhead"].copy()
+        s8_b = before_frames["innomaker_833"].copy()
+        s8_a = after_frames["innomaker_833"].copy()
+        # Overlay targets & detected blobs
+        pk_pt = [float(pick_target_m[0]), float(pick_target_m[1]), cal.board_top_z_m + 0.005]
+        pl_pt = [float(place_target_m[0]), float(place_target_m[1]), cal.board_top_z_m + 0.005]
+        for img, cam in ((ov_b, "logitech_overhead"), (ov_a, "logitech_overhead"), (s8_b, "innomaker_833"), (s8_a, "innomaker_833")):
+            u_pk = tuple(int(round(v)) for v in cal.project(cam, pk_pt))
+            u_pl = tuple(int(round(v)) for v in cal.project(cam, pl_pt))
+            cv2.circle(img, u_pk, 10, (0, 255, 0), 2)
+            cv2.circle(img, u_pl, 10, (255, 255, 0), 2)
+        if b_ov_rem is not None:
+            x, y, bw, bh = b_ov_rem["bbox"]
+            cv2.rectangle(ov_b, (x, y), (x + bw, y + bh), (0, 165, 255), 2)
+        if b_ov_add is not None:
+            x, y, bw, bh = b_ov_add["bbox"]
+            cv2.rectangle(ov_a, (x, y), (x + bw, y + bh), (0, 0, 255), 2)
+        if b_833_rem is not None:
+            x, y, bw, bh = b_833_rem["bbox"]
+            cv2.rectangle(s8_b, (x, y), (x + bw, y + bh), (0, 165, 255), 2)
+        if b_833_add is not None:
+            x, y, bw, bh = b_833_add["bbox"]
+            cv2.rectangle(s8_a, (x, y), (x + bw, y + bh), (0, 0, 255), 2)
+
+        def _tile(img: np.ndarray, title: str) -> np.ndarray:
+            t = cv2.resize(img, (640, 360), interpolation=cv2.INTER_AREA)
+            cv2.rectangle(t, (0, 0), (640, 32), (18, 18, 18), -1)
+            cv2.putText(t, title, (10, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (235, 235, 235), 1, cv2.LINE_AA)
+            return t
+
+        top_row = np.hstack([_tile(ov_b, "BEFORE overhead (green=pick, cyan=place)"), _tile(s8_b, "BEFORE side-833")])
+        bot_row = np.hstack([
+            _tile(ov_a, f"AFTER overhead | err={result['placement_error_mm']}mm upright={result['upright']}"),
+            _tile(s8_a, f"AFTER side-833 | h={result['end_height_mm']}mm disp={result['displacement_mm']}mm"),
+        ])
+        canvas = np.vstack([top_row, bot_row])
+        out_proof_path.parent.mkdir(parents=True, exist_ok=True)
+        cv2.imwrite(str(out_proof_path), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 92])
+
+    return result
+
+
+def read_servo_health_readonly(
+    port: str | None = None,
+    *,
+    min_voltage_v: float = 11.2,
+    max_temp_c: float = 55.0,
+) -> dict[str, Any]:
+    """Zero-write passive servo health check (voltage, temp, current, torque, packet errors)."""
+    if port is None:
+        port, _ = follower_endpoint()
+    report = inspect_isolated_servo_read_only(
+        port, FOLLOWER_ADAPTER_SERIAL, candidate_ids=(1, 2, 3, 4, 5, 6), include_configuration=True
+    )
+    if report["register_writes_sent"] != 0 or report["motion_commands_sent"] != 0:
+        raise PrerequisiteError("Passive servo check reported non-zero writes!")
+    servos: list[dict[str, Any]] = []
+    violations: list[str] = []
+    for row, jname in zip(report["probes"], ROBOT_JOINTS, strict=True):
+        regs = row.get("registers") or {}
+        t_en = int(regs["torque_enable"]["data"][0])
+        pt = regs["present_telemetry"]["data"]
+        pos = int(pt[0] | (pt[1] << 8))
+        volt = float(pt[6]) / 10.0
+        temp = int(pt[7])
+        status = int(pt[8])
+        cur = int(pt[13] | (pt[14] << 8))
+        comm = int(row["communication_result"])
+        derr = int(row["device_error"])
+        servos.append(
+            {
+                "id": int(row["id"]),
+                "joint": jname,
+                "model_number": int(row["model_number"]),
+                "torque": t_en,
+                "position_raw": pos,
+                "voltage_v": volt,
+                "temperature_c": temp,
+                "current_raw": cur,
+                "status": status,
+                "communication_result": comm,
+                "device_error": derr,
+            }
+        )
+        if t_en != 0:
+            violations.append(f"{jname} torque={t_en} (expected 0)")
+        if comm != 0 or derr != 0 or status != 0:
+            violations.append(f"{jname} comm={comm} dev_err={derr} status={status}")
+        if volt < min_voltage_v:
+            violations.append(f"{jname} voltage={volt:.1f}V < {min_voltage_v:.1f}V")
+        if temp >= max_temp_c:
+            violations.append(f"{jname} temp={temp}C >= {max_temp_c:.1f}C")
+    return {
+        "proof_class": "physical_read_only",
+        "port": port,
+        "register_writes_sent": 0,
+        "motion_commands_sent": 0,
+        "all_six_torque_off": all(s["torque"] == 0 for s in servos),
+        "min_voltage_v": min(s["voltage_v"] for s in servos),
+        "max_temp_c": max(s["temperature_c"] for s in servos),
+        "health_ok": len(violations) == 0,
+        "violations": violations,
+        "servos": servos,
+    }
 
 
 class SO101PhysicalBenchAdapter:
@@ -137,6 +438,13 @@ class SO101PhysicalBenchAdapter:
         self._lift_succeeded: bool = False
         self._slip_detected: bool = False
         self._strict_calibrated: bool = True
+        self._faulted: bool = False
+        self._at_board_level: bool = False
+        self._before_frames: dict[str, np.ndarray] = {}
+        self._after_frames: dict[str, np.ndarray] = {}
+        self._independent_metrology: dict[str, Any] | None = None
+        self._pre_servo_health: dict[str, Any] | None = None
+        self._post_servo_health: dict[str, Any] | None = None
 
     def _verify_file_cal(
         self,
@@ -308,6 +616,13 @@ class SO101PhysicalBenchAdapter:
 
     def _ensure_session_open(self) -> Any:
         if self._session is None:
+            if not self._is_mock_injected:
+                health = read_servo_health_readonly()
+                self._pre_servo_health = health
+                if not health["health_ok"]:
+                    raise PrerequisiteError(
+                        f"Pre-run passive servo health gate failed: {'; '.join(health['violations'])}"
+                    )
             kwargs = dict(self._live_session_kwargs)
             kwargs.setdefault("use_sysid_v2", self.use_sysid_v2)
             kwargs.setdefault("sysid_model_path", self.sysid_model_path)
@@ -322,7 +637,26 @@ class SO101PhysicalBenchAdapter:
             self._session.__enter__()
             self._session_active = True
             self._q_park = list(self._session.start_deg[:5]) + [2.0]
+            # Capture unobstructed pre-trial snapshots while arm is still parked at rest!
+            if hasattr(self._session, "snapshot_live") and bool(getattr(self._session, "record_cameras", False)):
+                snaps = self._session.snapshot_live(
+                    cams=("logitech_overhead", "innomaker_833", "innomaker_312"),
+                    wait_timeout_s=0.80,
+                )
+                for cam_name, entry in snaps.items():
+                    img = entry.get("image")
+                    if img is not None:
+                        self._before_frames[cam_name] = img
+                        cv2.imwrite(str(self.out_dir / f"before_{cam_name}.jpg"), img)
         return self._session
+
+    def _safe_move(self, label: str, *args: Any, **kwargs: Any) -> dict[str, Any]:
+        sess = self._ensure_session_open()
+        try:
+            return sess.move_to(label, *args, **kwargs)
+        except BaseException:
+            self._faulted = True
+            raise
 
     def observe(self, phase_hint: str = "observe") -> ObservationContract:
         sess = self._ensure_session_open()
@@ -417,17 +751,66 @@ class SO101PhysicalBenchAdapter:
         q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
         q_seed = [-25.0, -16.0, 22.0, 70.0, -15.0, self.open_grip_pct]
         if attempt == 0:
-            sess.move_to("unfold_high", q_unfold, max_speed_deg_s=24.0, hold_s=0.35)
+            self._safe_move("unfold_high", q_unfold, max_speed_deg_s=24.0, hold_s=0.35)
         p_pre = self._cur_pick_xyz.copy()
         p_pre[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
         self._q_pre = solve_pinch_ik(
             sess.kin, p_pre, gripper_pct=self.open_grip_pct, seed_deg=q_seed, pitch_deg=21.0
         )
-        sess.move_to(f"pre_grasp_a{attempt}", self._q_pre, max_speed_deg_s=20.0, hold_s=0.30)
+        self._safe_move(f"pre_grasp_a{attempt}", self._q_pre, max_speed_deg_s=20.0, hold_s=0.30)
+
+        # Passive pre-grasp jaw-detector recall probe (logs hit vs overhead_jaw_not_detected
+        # without perturbing Arm A vs Arm B trajectory when allow_visual_servo=False).
+        events: list[dict[str, Any]] = []
+        if (
+            self._cam_cal is not None
+            and hasattr(sess, "snapshot_live")
+            and bool(getattr(sess, "record_cameras", False))
+        ):
+            t_probe = time.monotonic()
+            self._safe_move(f"servo_probe_a{attempt}", None, hold_s=0.20)
+            snaps = sess.snapshot_live(
+                cams=("logitech_overhead", "innomaker_833"),
+                min_host_s=t_probe,
+                wait_timeout_s=0.55,
+            )
+            fk_now = sess.kin.fk(sess.measured_deg)
+            open_mid = 0.5 * (
+                np.asarray(fk_now["fixed_tip_xyz_m"], dtype=np.float64)
+                + np.asarray(fk_now["moving_tip_xyz_m"], dtype=np.float64)
+            )
+            diag: dict[str, Any] = {
+                "attempt": attempt,
+                "mode": "passive_probe",
+                "cams": {},
+            }
+            for cam in ("logitech_overhead", "innomaker_833"):
+                if cam not in snaps or cam not in self._cam_cal.projections:
+                    continue
+                pred_uv = self._cam_cal.project(cam, open_mid)
+                det = detect_pink_jaw_centroid(
+                    snaps[cam]["image"],
+                    cam,
+                    roi_center=(float(pred_uv[0]), float(pred_uv[1])),
+                    roi_radius_px=130 if cam == "logitech_overhead" else 170,
+                    bg_bgr=self._before_frames.get(cam) if cam == "logitech_overhead" else None,
+                )
+                if det is not None:
+                    diag["cams"][cam] = {
+                        "jaw_uv": [round(float(det["u"]), 1), round(float(det["v"]), 1)],
+                        "pred_uv": [round(float(pred_uv[0]), 1), round(float(pred_uv[1]), 1)],
+                    }
+            if "logitech_overhead" not in diag["cams"]:
+                diag["skipped"] = "overhead_jaw_not_detected"
+            if hasattr(sess, "servo_events"):
+                sess.servo_events.append(diag)
+            events.append(diag)
+
         self._q_desc = solve_pinch_ik(
             sess.kin, self._cur_pick_xyz, gripper_pct=self.open_grip_pct, seed_deg=self._q_pre, pitch_deg=10.0
         )
-        sess.move_to(f"descend_a{attempt}", self._q_desc, max_speed_deg_s=11.0, hold_s=0.30)
+        self._safe_move(f"descend_a{attempt}", self._q_desc, max_speed_deg_s=11.0, hold_s=0.30)
+        self._at_board_level = True
         t1 = time.monotonic()
         return PhaseOutcome(
             phase=LifecyclePhase.APPROACH,
@@ -437,6 +820,7 @@ class SO101PhysicalBenchAdapter:
             ended_s=t1 - t0,
             duration_s=t1 - t0,
             message=f"Positioned SO-101 over pick target on attempt {attempt}.",
+            events=tuple(events),
         )
 
     def grasp(
@@ -446,7 +830,9 @@ class SO101PhysicalBenchAdapter:
         sess = self._ensure_session_open()
         t0 = time.monotonic()
         q_close = self._q_desc[:5] + [0.0]
-        res = sess.move_to(
+        self._lift_succeeded = False
+        self._slip_detected = False
+        res = self._safe_move(
             f"grasp_close_a{attempt}",
             q_close,
             max_speed_deg_s=12.0,
@@ -491,13 +877,14 @@ class SO101PhysicalBenchAdapter:
         self._q_lift = solve_pinch_ik(
             sess.kin, p_lift, gripper_pct=0.0, seed_deg=self._q_pre, pitch_deg=33.0
         )
-        res = sess.move_to(
+        res = self._safe_move(
             "lift_high",
             self._q_lift,
             max_speed_deg_s=13.0,
             hold_s=self._request.stability_hold_s,
             grip_contact_latch=True,
         )
+        self._at_board_level = False
         meas_g = float(res["measured_deg"][5])
         slipped = meas_g < (self.min_grasp_width_pct * 0.8)
         self._slip_detected = slipped
@@ -526,12 +913,13 @@ class SO101PhysicalBenchAdapter:
         p_hi = place_xyz.copy()
         p_hi[2] = max(place_xyz[2] + self._request.lift_height_m, self._cur_pick_xyz[2] + self._request.lift_height_m)
         q_hi = solve_pinch_ik(sess.kin, p_hi, gripper_pct=0.0, seed_deg=self._q_lift, pitch_deg=33.0)
-        sess.move_to("carry_to_place", q_hi, max_speed_deg_s=13.0, hold_s=0.45, grip_contact_latch=True)
+        self._safe_move("carry_to_place", q_hi, max_speed_deg_s=13.0, hold_s=0.45, grip_contact_latch=True)
 
         p_dn = place_xyz.copy()
         p_dn[2] = place_xyz[2] + 0.003
         q_dn = solve_pinch_ik(sess.kin, p_dn, gripper_pct=0.0, seed_deg=q_hi, pitch_deg=12.0)
-        res_dn = sess.move_to("lower_to_place", q_dn, max_speed_deg_s=11.0, hold_s=0.35, grip_contact_latch=True)
+        res_dn = self._safe_move("lower_to_place", q_dn, max_speed_deg_s=11.0, hold_s=0.35, grip_contact_latch=True)
+        self._at_board_level = True
 
         fk_rel = sess.kin.fk(list(res_dn["measured_deg"][:5]) + [6.0])
         self._release_pinch_xyz = 0.5 * (
@@ -540,7 +928,7 @@ class SO101PhysicalBenchAdapter:
         )
 
         q_rel = q_dn[:5] + [max(self.open_grip_pct, 26.0)]
-        sess.move_to(
+        self._safe_move(
             "release_open",
             q_rel,
             max_speed_deg_s=14.0,
@@ -553,7 +941,8 @@ class SO101PhysicalBenchAdapter:
         q_ret = solve_pinch_ik(
             sess.kin, p_ret, gripper_pct=max(self.open_grip_pct, 26.0), seed_deg=q_hi, pitch_deg=26.0
         )
-        sess.move_to("retreat_up", q_ret, max_speed_deg_s=18.0, hold_s=0.30)
+        self._safe_move("retreat_up", q_ret, max_speed_deg_s=18.0, hold_s=0.30)
+        self._at_board_level = False
         t1 = time.monotonic()
         return PhaseOutcome(
             phase=LifecyclePhase.PLACE,
@@ -573,7 +962,7 @@ class SO101PhysicalBenchAdapter:
         t0 = time.monotonic()
         q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
         if self._q_desc:
-            sess.move_to(
+            self._safe_move(
                 f"retry_reopen_a{attempt}",
                 self._q_desc,
                 max_speed_deg_s=14.0,
@@ -582,8 +971,12 @@ class SO101PhysicalBenchAdapter:
                 grip_contact_latch=False,
             )
         if self._q_pre:
-            sess.move_to(f"retry_ascend_a{attempt}", self._q_pre, max_speed_deg_s=16.0, hold_s=0.15)
-        sess.move_to(f"retry_clear_a{attempt}", q_unfold, max_speed_deg_s=22.0, hold_s=0.35)
+            self._safe_move(f"retry_ascend_a{attempt}", self._q_pre, max_speed_deg_s=16.0, hold_s=0.15)
+            self._at_board_level = False
+        self._safe_move(f"retry_clear_a{attempt}", q_unfold, max_speed_deg_s=22.0, hold_s=0.35)
+        self._grasp_succeeded = False
+        self._lift_succeeded = False
+        self._slip_detected = False
         t1 = time.monotonic()
         return PhaseOutcome(
             phase=LifecyclePhase.RECOVERY,
@@ -647,19 +1040,105 @@ class SO101PhysicalBenchAdapter:
         msg = "No active physical session to close."
         if self._session is not None and self._session_active:
             try:
-                q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
-                self._session.move_to("unfold_return", q_unfold, max_speed_deg_s=24.0, hold_s=0.30)
-                self._session.move_to("park_rest", self._q_park, max_speed_deg_s=22.0, hold_s=0.40)
+                if not self._faulted:
+                    # If still down at board level (e.g. final grasp attempt missed), reopen & lift
+                    # vertically clear before unfolding so we never sweep horizontally across the board.
+                    if self._at_board_level and self._q_desc:
+                        self._session.move_to(
+                            "abort_reopen",
+                            self._q_desc,
+                            max_speed_deg_s=14.0,
+                            max_gripper_speed_pct_s=20.0,
+                            hold_s=0.20,
+                            grip_contact_latch=False,
+                        )
+                    if self._at_board_level and self._q_pre:
+                        self._session.move_to(
+                            "abort_retreat", self._q_pre, max_speed_deg_s=16.0, hold_s=0.20
+                        )
+                        self._at_board_level = False
+                    q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
+                    self._session.move_to("unfold_return", q_unfold, max_speed_deg_s=24.0, hold_s=0.30)
+                    self._session.move_to("park_rest", self._q_park, max_speed_deg_s=22.0, hold_s=0.45)
+                    # Capture unobstructed post-trial snapshots while parked & cameras are still active!
+                    if hasattr(self._session, "snapshot_live") and bool(
+                        getattr(self._session, "record_cameras", False)
+                    ):
+                        t_after = time.monotonic()
+                        self._session.move_to("post_park_snap_hold", None, hold_s=0.25)
+                        snaps = self._session.snapshot_live(
+                            cams=("logitech_overhead", "innomaker_833", "innomaker_312"),
+                            min_host_s=t_after,
+                            wait_timeout_s=0.80,
+                        )
+                        for cam_name, entry in snaps.items():
+                            img = entry.get("image")
+                            if img is not None:
+                                self._after_frames[cam_name] = img
+                                cv2.imwrite(str(self.out_dir / f"after_{cam_name}.jpg"), img)
+            except BaseException as exc:
+                self._faulted = True
+                msg = f"Finalize motion aborted safely: {type(exc).__name__}: {exc}"
             finally:
                 self._session.__exit__(None, None, None)
                 self._session_active = False
+
             rec = self._session.receipt or {}
             after = rec.get("after_passive") or {}
-            ok = bool(rec.get("passed", False) and after.get("all_six_torque_off", False))
+            if not self._is_mock_injected:
+                try:
+                    self._post_servo_health = read_servo_health_readonly(
+                        port=getattr(self._session, "port", None) or None
+                    )
+                except Exception as exc:
+                    self._post_servo_health = {"health_ok": False, "violations": [str(exc)]}
+            # Compute independent stereo placement metrology if unobstructed before/after frames exist!
+            if (
+                self._cam_cal is not None
+                and self._request is not None
+                and self._before_frames
+                and self._after_frames
+            ):
+                self._independent_metrology = measure_independent_pawn_placement(
+                    before_frames=self._before_frames,
+                    after_frames=self._after_frames,
+                    cal=self._cam_cal,
+                    pick_target_m=self._request.pick_pose_hint_m,
+                    place_target_m=self._request.place_pose_target_m,
+                    out_proof_path=self.out_dir / "independent_metrology_proof.jpg",
+                )
+                (self.out_dir / "independent_metrology.json").write_text(
+                    json.dumps(self._independent_metrology, indent=2, sort_keys=True) + "\n",
+                    encoding="utf-8",
+                )
+            if self._pre_servo_health is not None or self._post_servo_health is not None:
+                (self.out_dir / "servo_health.json").write_text(
+                    json.dumps(
+                        {
+                            "before": self._pre_servo_health,
+                            "after": self._post_servo_health,
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                    + "\n",
+                    encoding="utf-8",
+                )
+            post_ok = (
+                True
+                if self._post_servo_health is None
+                else bool(self._post_servo_health.get("all_six_torque_off", False))
+            )
+            ok = bool(
+                not self._faulted
+                and rec.get("passed", False)
+                and after.get("all_six_torque_off", False)
+                and post_ok
+            )
             msg = (
-                "Parked, released torque, and verified all 6 servos torque-off via SO101PhysicalGateway."
+                "Parked, captured unobstructed post-trial stereo frames, released torque, and verified all 6 servos torque-off via SO101PhysicalGateway."
                 if ok
-                else f"Session finalization errors: {rec.get('errors')}"
+                else f"Session finalization errors: {rec.get('errors') or msg}"
             )
         t1 = time.monotonic()
         return PhaseOutcome(
