@@ -1,0 +1,8 @@
+{
+  "schema": "so101.sync_camera_assignments.v1",
+  "cameras": [
+    {"id": "innomaker_312", "unique_id": "0x31200000c456366", "name": "Innomaker-U20CAM-1080p-S1"},
+    {"id": "innomaker_833", "unique_id": "0x83300000c456366", "name": "Innomaker-U20CAM-1080p-S1"},
+    {"id": "logitech_overhead", "unique_id": "0x8310000046d085c", "name": "C922 Pro Stream Webcam"}
+  ]
+}
