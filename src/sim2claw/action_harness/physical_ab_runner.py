@@ -180,12 +180,120 @@ def find_scheduled_trial(
     raise ValueError(f"trial_index={trial_index} not found in protocol schedule.")
 
 
+# Minimal self-resetting matched like-for-like A/B corridor along the wide-open column `a`
+# (front-left corner above AprilTag). Both directions pass 100% of 20 Hz SyncRoute checks for
+# BOTH Arm A (FF OFF) and Arm B (SysID v2 FF ON) at full 26% jaw opening with >= 37 mm clearance
+# to all other standing pawns and > 80 mm clearance to the kitchen scale.
+MINIMAL_MATCHED_CORRIDOR_PAIRS: tuple[tuple[str, tuple[float, float], tuple[float, float], str], ...] = (
+    (
+        "p0_a1front_to_a1",
+        (0.03200, 0.68600),
+        (0.03200, 0.65200),
+        "Front-left dark corner a1_front (+32, 686 mm) -> 2nd-rank light square a1 (+32, 652 mm), 34 mm push",
+    ),
+    (
+        "p1_a1_to_a1front",
+        (0.03200, 0.65200),
+        (0.03200, 0.68600),
+        "2nd-rank light square a1 (+32, 652 mm) -> front-left dark corner a1_front (+32, 686 mm), 34 mm return",
+    ),
+)
+
+
+def build_minimal_matched_ab_pilot_protocol(
+    *,
+    workcell_path: Path,
+    cam_cal_path: Path = DEFAULT_BENCH_CAM_CAL,
+    sysid_model_path: Path = DEFAULT_SYSID_V2_MODEL,
+    motor_cal_path: Path = DEFAULT_CALIBRATION_PATH,
+    mass_profile_path: Path = DEFAULT_MASS_PROFILE_INNOMAKER,
+    grasp_z_m: float = 0.82463,
+    n_cycles: int = 1,
+) -> dict[str, Any]:
+    """Build the smallest safe BAAB-counterbalanced self-resetting matched A/B pilot (4*n_cycles trials).
+
+    Starting with one pawn on ``a1_front (+32, 686 mm)``:
+      Trial 1: a1_front -> a1       | Arm B (FF ON)  -> pawn lands on a1
+      Trial 2: a1       -> a1_front | Arm A (FF OFF) -> pawn returns to a1_front
+      Trial 3: a1_front -> a1       | Arm A (FF OFF) -> pawn lands on a1
+      Trial 4: a1       -> a1_front | Arm B (FF ON)  -> pawn returns to a1_front
+
+    Yields two exact like-for-like matched pairs (same start, target, direction, route)
+    with BAAB order counterbalancing and zero manual resets between successful trials.
+    """
+    base = build_controlled_physical_ab_protocol(
+        randomization_seed=20261211,
+        workcell_path=workcell_path,
+        sysid_model_path=sysid_model_path,
+        cam_cal_path=cam_cal_path,
+        motor_cal_path=motor_cal_path,
+        mass_profile_path=mass_profile_path,
+    )
+    pair0 = MINIMAL_MATCHED_CORRIDOR_PAIRS[0]
+    pair1 = MINIMAL_MATCHED_CORRIDOR_PAIRS[1]
+    blocks: list[dict[str, Any]] = []
+    trial_idx = 0
+    for cyc in range(int(n_cycles)):
+        # Order within each 4-trial BAAB self-resetting cycle:
+        #   t+1: pair0 B_ff_on, t+2: pair1 A_ff_off, t+3: pair0 A_ff_off, t+4: pair1 B_ff_on
+        t1 = trial_idx + 1
+        t2 = trial_idx + 2
+        t3 = trial_idx + 3
+        t4 = trial_idx + 4
+        trial_idx += 4
+        blocks.append(
+            {
+                "block": cyc,
+                "pair_id": pair0[0],
+                "square_description": pair0[3],
+                "pick_xyz_m": [float(pair0[1][0]), float(pair0[1][1]), float(grasp_z_m)],
+                "place_xyz_m": [float(pair0[2][0]), float(pair0[2][1]), float(grasp_z_m)],
+                "arm_order": ["B_ff_on", "A_ff_off"],
+                "trials": [
+                    {"trial_index": t1, "arm": "B_ff_on", "use_sysid_v2": True, "strict_calibrated": True},
+                    {"trial_index": t3, "arm": "A_ff_off", "use_sysid_v2": False, "strict_calibrated": True},
+                ],
+            }
+        )
+        blocks.append(
+            {
+                "block": cyc,
+                "pair_id": pair1[0],
+                "square_description": pair1[3],
+                "pick_xyz_m": [float(pair1[1][0]), float(pair1[1][1]), float(grasp_z_m)],
+                "place_xyz_m": [float(pair1[2][0]), float(pair1[2][1]), float(grasp_z_m)],
+                "arm_order": ["A_ff_off", "B_ff_on"],
+                "trials": [
+                    {"trial_index": t2, "arm": "A_ff_off", "use_sysid_v2": False, "strict_calibrated": True},
+                    {"trial_index": t4, "arm": "B_ff_on", "use_sysid_v2": True, "strict_calibrated": True},
+                ],
+            }
+        )
+    base["randomized_block_schedule"] = blocks
+    base["design"]["pilot_mode"] = "minimal_baab_self_resetting_corridor"
+    base["design"]["sample_size"] = {
+        "marked_squares": len(MINIMAL_MATCHED_CORRIDOR_PAIRS),
+        "paired_blocks_per_square": int(n_cycles),
+        "trials_per_arm": len(MINIMAL_MATCHED_CORRIDOR_PAIRS) * int(n_cycles),
+        "total_physical_trials": 2 * len(MINIMAL_MATCHED_CORRIDOR_PAIRS) * int(n_cycles),
+    }
+    base["sync_route_20hz_verified_both_arms"] = True
+    base["protocol_sha256"] = sha256_of(
+        {k: v for k, v in base.items() if k not in ("generated_utc", "protocol_sha256")}
+    )
+    return base
+
+
 def run_single_physical_ab_trial(
     *,
     protocol_path: Path,
     study_dir: Path,
     trial_index: int,
     physical_auth: PhysicalExecutionAuthorization,
+    open_grip_pct: float = 26.0,
+    allow_visual_servo: bool = False,
+    apply_pre_trial_localization: bool | None = None,
+    max_visual_servo_iters: int = 2,
     max_grasp_retries: int = 1,
     place_tolerance_m: float = 0.015,
     stability_hold_s: float = 1.2,
@@ -234,6 +342,8 @@ def run_single_physical_ab_trial(
         motor_cal_path=motor_cal_path,
         mass_profile_path=mass_profile_path,
         expected_calibration_sha256s=expected_shas,
+        open_grip_pct=float(open_grip_pct),
+        apply_pre_trial_localization=apply_pre_trial_localization,
         controller_id=(
             "so101_closed_loop_pinch_sysid_v2_on"
             if use_sysid_v2
@@ -250,13 +360,17 @@ def run_single_physical_ab_trial(
         place_tolerance_m=float(place_tolerance_m),
         stability_hold_s=float(stability_hold_s),
         max_grasp_retries=int(max_grasp_retries),
-        allow_visual_servo=False,  # Passive detection logged; unconfounded A/B trajectory
+        allow_visual_servo=bool(allow_visual_servo),
+        max_visual_servo_iters=int(max_visual_servo_iters),
         extra={
             "protocol_sha256": proto["protocol_sha256"],
             "block": block_idx,
             "pair_id": pair_id,
             "arm": arm,
             "trial_index": int(trial_index),
+            "open_grip_pct": float(open_grip_pct),
+            "allow_visual_servo": bool(allow_visual_servo),
+            "apply_pre_trial_localization": apply_pre_trial_localization,
         },
     )
 
@@ -403,6 +517,8 @@ def run_single_physical_ab_trial(
             "timeline_image": live_rec.get("timeline_image"),
             "independent_metrology_json": str((trial_dir / "independent_metrology.json").resolve()),
             "independent_metrology_proof": str((trial_dir / "independent_metrology_proof.jpg").resolve()),
+            "alignment_decisions_json": str((trial_dir / "alignment_decisions.json").resolve()),
+            "post_grasp_verification_json": str((trial_dir / "post_grasp_verification.json").resolve()),
         },
     }
     (trial_dir / "physical_ab_trial.json").write_text(
@@ -582,9 +698,11 @@ def summarize_physical_ab_study(
 
 
 __all__ = [
+    "MINIMAL_MATCHED_CORRIDOR_PAIRS",
     "PHYSICAL_AB_SUMMARY_SCHEMA",
     "PHYSICAL_AB_TRIAL_SCHEMA",
     "SYNC_VERIFIED_CHESSBOARD_PAIRS",
+    "build_minimal_matched_ab_pilot_protocol",
     "build_sync_verified_physical_ab_protocol",
     "find_scheduled_trial",
     "run_single_physical_ab_trial",

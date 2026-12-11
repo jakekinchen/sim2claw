@@ -398,6 +398,7 @@ class SO101PhysicalBenchAdapter:
         alignment_policy: AlignmentPolicy | None = None,
         target_uv_by_cam: Mapping[str, Sequence[float]] | None = None,
         enable_pre_trial_localization: bool = True,
+        apply_pre_trial_localization: bool | None = None,
         enable_retry_retrack: bool = True,
         session_factory: Callable[..., Any] = LiveSession,
         live_session_kwargs: Mapping[str, Any] | None = None,
@@ -423,6 +424,7 @@ class SO101PhysicalBenchAdapter:
             else {str(k): (float(v[0]), float(v[1])) for k, v in target_uv_by_cam.items()}
         )
         self.enable_pre_trial_localization = bool(enable_pre_trial_localization)
+        self.apply_pre_trial_localization = apply_pre_trial_localization
         self.enable_retry_retrack = bool(enable_retry_retrack)
         self._session_factory = session_factory
         self._live_session_kwargs = dict(live_session_kwargs or {})
@@ -955,6 +957,11 @@ class SO101PhysicalBenchAdapter:
                     damping_gain=1.0,
                     max_step_xy_m=max(self.alignment_policy.max_step_xy_m, 0.015),
                 )
+                apply_pre = (
+                    bool(self.apply_pre_trial_localization)
+                    if self.apply_pre_trial_localization is not None
+                    else bool(request.allow_visual_servo)
+                )
                 decision = compute_bounded_alignment_correction(
                     anchor_target_m=self._anchor_pick_xyz,
                     current_target_m=self._cur_pick_xyz,
@@ -965,12 +972,12 @@ class SO101PhysicalBenchAdapter:
                     now_monotonic_s=now_mono,
                     policy=pre_pol,
                     feasibility_check_fn=(
-                        self._check_target_feasible if request.allow_visual_servo else None
+                        self._check_target_feasible if apply_pre else None
                     ),
-                    mode="closed_loop_pre_trial" if request.allow_visual_servo else "passive_probe_pre_trial",
+                    mode="closed_loop_pre_trial" if apply_pre else "passive_probe_pre_trial",
                 )
                 self._alignment_decisions.append(decision)
-                if request.allow_visual_servo and decision.action == "apply_correction":
+                if apply_pre and decision.action == "apply_correction":
                     self._cur_pick_xyz = np.asarray(decision.proposed_target_m, dtype=np.float64)
 
         if self._target_estimate is None:
