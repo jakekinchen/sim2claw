@@ -774,7 +774,10 @@ class SO101PhysicalBenchAdapter:
             self._session = self._session_factory(live_dir, **kwargs)
             self._session.__enter__()
             self._session_active = True
-            self._q_park = list(self._session.start_deg[:5]) + [2.0]
+            # Lag-robust upright resting fold (17.1 mm wrist-to-upper-arm gap >> 5.42 mm floor),
+            # completely clear of all camera views and passes SyncRoute for both FF ON and FF OFF
+            # even under +/-4 deg uncompensated gravity lag!
+            self._q_park = [-0.5, -101.0, 88.0, -95.0, -75.0, 2.0]
             # Capture unobstructed pre-trial snapshots while arm is still parked at rest!
             if hasattr(self._session, "snapshot_live") and bool(getattr(self._session, "record_cameras", False)):
                 snaps = self._session.snapshot_live(
@@ -1183,6 +1186,19 @@ class SO101PhysicalBenchAdapter:
         q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
         q_seed = [-25.0, -16.0, 22.0, 70.0, -15.0, self.open_grip_pct]
         if attempt == 0:
+            # If starting deeply folded (elbow_flex > 89 deg), depart monotonically outward along
+            # elbow (-15 deg) + wrist (+15 deg) first so SyncRoute housing gap strictly opens!
+            q_now = np.asarray(sess.measured_deg, dtype=np.float64)
+            if float(q_now[2]) > 89.0:
+                q_depart = [
+                    float(q_now[0]),
+                    float(q_now[1]),
+                    float(q_now[2]) - 15.0,
+                    float(q_now[3]) + 15.0,
+                    float(q_now[4]),
+                    float(q_now[5]),
+                ]
+                self._safe_move("unfold_depart", q_depart, max_speed_deg_s=20.0, hold_s=0.15)
             self._safe_move("unfold_high", q_unfold, max_speed_deg_s=24.0, hold_s=0.35)
         p_pre = self._cur_pick_xyz.copy()
         p_pre[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
