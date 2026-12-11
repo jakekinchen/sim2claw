@@ -41,6 +41,7 @@ from ...robot_bench import (
     DEFAULT_CALIBRATION_PATH,
     DEFAULT_MASS_PROFILE_INNOMAKER,
     DEFAULT_SYSID_V2_MODEL,
+    _orient_camera_frame,
 )
 from ..contracts import (
     ACTION_HARNESS_VERSION,
@@ -633,7 +634,9 @@ class SO101PhysicalBenchAdapter:
             if self.world_bundle_dir is not None:
                 kwargs.setdefault("world_bundle_dir", self.world_bundle_dir)
             kwargs.setdefault("controller_id", self.controller_id)
-            self._session = self._session_factory(self.out_dir, **kwargs)
+            live_dir = self.out_dir / "live_session"
+            live_dir.mkdir(parents=True, exist_ok=True)
+            self._session = self._session_factory(live_dir, **kwargs)
             self._session.__enter__()
             self._session_active = True
             self._q_park = list(self._session.start_deg[:5]) + [2.0]
@@ -1060,22 +1063,6 @@ class SO101PhysicalBenchAdapter:
                     q_unfold = [-10.0, -52.0, 50.0, -15.0, -35.0, self.open_grip_pct]
                     self._session.move_to("unfold_return", q_unfold, max_speed_deg_s=24.0, hold_s=0.30)
                     self._session.move_to("park_rest", self._q_park, max_speed_deg_s=22.0, hold_s=0.45)
-                    # Capture unobstructed post-trial snapshots while parked & cameras are still active!
-                    if hasattr(self._session, "snapshot_live") and bool(
-                        getattr(self._session, "record_cameras", False)
-                    ):
-                        t_after = time.monotonic()
-                        self._session.move_to("post_park_snap_hold", None, hold_s=0.25)
-                        snaps = self._session.snapshot_live(
-                            cams=("logitech_overhead", "innomaker_833", "innomaker_312"),
-                            min_host_s=t_after,
-                            wait_timeout_s=0.80,
-                        )
-                        for cam_name, entry in snaps.items():
-                            img = entry.get("image")
-                            if img is not None:
-                                self._after_frames[cam_name] = img
-                                cv2.imwrite(str(self.out_dir / f"after_{cam_name}.jpg"), img)
             except BaseException as exc:
                 self._faulted = True
                 msg = f"Finalize motion aborted safely: {type(exc).__name__}: {exc}"
@@ -1084,6 +1071,25 @@ class SO101PhysicalBenchAdapter:
                 self._session_active = False
 
             rec = self._session.receipt or {}
+            # Extract unobstructed post-park frames directly from the finalized camera videos
+            # (zero powered holding at the folded park pose!).
+            cam_bundle = rec.get("camera_bundle")
+            if cam_bundle and Path(str(cam_bundle)).is_dir():
+                bpath = Path(str(cam_bundle))
+                for cam_name in ("logitech_overhead", "innomaker_833", "innomaker_312"):
+                    mov = bpath / cam_name / "video.mov"
+                    if not mov.is_file():
+                        continue
+                    cap = cv2.VideoCapture(str(mov))
+                    n_fr = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+                    if n_fr > 0:
+                        cap.set(cv2.CAP_PROP_POS_FRAMES, max(0, n_fr - 2))
+                        ok_fr, raw_fr = cap.read()
+                        if ok_fr and raw_fr is not None:
+                            oriented = _orient_camera_frame(cam_name, raw_fr)
+                            self._after_frames[cam_name] = oriented
+                            cv2.imwrite(str(self.out_dir / f"after_{cam_name}.jpg"), oriented)
+                    cap.release()
             after = rec.get("after_passive") or {}
             if not self._is_mock_injected:
                 try:

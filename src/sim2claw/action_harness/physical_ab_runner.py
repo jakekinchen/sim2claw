@@ -396,9 +396,9 @@ def run_single_physical_ab_trial(
         },
         "artifacts": {
             "trial_dir": str(trial_dir.resolve()),
-            "action_run_receipt": str((trial_dir / "action_run_receipt.json").resolve()),
-            "live_session_receipt": str((trial_dir / "receipt.json").resolve()),
-            "telemetry_jsonl": str((trial_dir / "telemetry.jsonl").resolve()),
+            "action_run_receipt": str((trial_dir / "receipt.json").resolve()),
+            "live_session_receipt": str((trial_dir / "live_session" / "receipt.json").resolve()),
+            "telemetry_jsonl": str((trial_dir / "live_session" / "telemetry.jsonl").resolve()),
             "camera_bundle": live_rec.get("camera_bundle"),
             "timeline_image": live_rec.get("timeline_image"),
             "independent_metrology_json": str((trial_dir / "independent_metrology.json").resolve()),
