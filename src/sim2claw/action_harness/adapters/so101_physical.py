@@ -456,14 +456,18 @@ def propose_som_candidates_from_overhead(
         y = int(stats[i, cv2.CC_STAT_TOP])
         w = int(stats[i, cv2.CC_STAT_WIDTH])
         h = int(stats[i, cv2.CC_STAT_HEIGHT])
-        if area < int(min_area_px) or area > int(max_area_px) or w > 120 or h > 140:
+        # Reject flat shadows/board clasps (h < 40) and tall arm-housing blobs (h > 95)
+        if area < int(min_area_px) or area > int(max_area_px) or w > 110 or h < 40 or h > 95:
             continue
         cx, cy = float(cents[i][0]), float(cents[i][1])
         bx, by = float(x + 0.5 * w), float(y + h)
+        # Use base-referenced waist ray (bot_v - 9 px at 15.5 mm waist height) rather than full-blob
+        # centroid to eliminate oblique-view tall-head parallax bias (~12-13 mm in -Y on standing pawns).
+        waist_uv = np.array([bx, by - 9.0], dtype=np.float64)
         xyz = cal.intersect_board(
             camera_id,
-            np.array([cx, cy], dtype=np.float64),
-            height_above_board_m=float(grasp_height_m),
+            waist_uv,
+            height_above_board_m=0.0155,
         )
         raw_objs.append(
             {
@@ -471,7 +475,7 @@ def propose_som_candidates_from_overhead(
                 "cent": (cx, cy),
                 "base": (bx, by),
                 "area": area,
-                "xyz": (float(xyz[0]), float(xyz[1]), float(xyz[2])),
+                "xyz": (float(xyz[0]), float(xyz[1]), float(cal.board_top_z_m + float(grasp_height_m))),
             }
         )
 

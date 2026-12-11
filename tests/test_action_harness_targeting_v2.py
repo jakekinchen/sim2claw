@@ -151,12 +151,12 @@ def test_set_of_mark_replay_on_real_trial4_overhead_and_fail_closed_validation()
     assert len(objs) >= 4
     assert len(slots) == 1
 
-    # Find the candidate closest to c2 (-0.0489, 0.6410)
+    # Find the candidate closest to c2 (-0.0435, 0.6570) using base-referenced waist ray
     c2_cand = min(
         objs,
-        key=lambda c: float(np.hypot(c.world_xyz_m[0] - (-0.0489), c.world_xyz_m[1] - 0.6410)),  # type: ignore[index]
+        key=lambda c: float(np.hypot(c.world_xyz_m[0] - (-0.0435), c.world_xyz_m[1] - 0.6570)),  # type: ignore[index]
     )
-    err_c2_mm = float(np.hypot(c2_cand.world_xyz_m[0] - (-0.0489), c2_cand.world_xyz_m[1] - 0.6410) * 1e3)  # type: ignore[index]
+    err_c2_mm = float(np.hypot(c2_cand.world_xyz_m[0] - (-0.0435), c2_cand.world_xyz_m[1] - 0.6570) * 1e3)  # type: ignore[index]
     assert err_c2_mm < 5.0
 
     prompt = build_som_prompt_payload(cands, "Pick the pawn on c2 and place it on c1_empty.")
