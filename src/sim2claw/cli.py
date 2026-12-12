@@ -36,6 +36,9 @@ def build_parser() -> argparse.ArgumentParser:
     demo = subparsers.add_parser("demo", help="explore a bundled simulation replay in your browser")
     add_demo_arguments(demo)
 
+    harness = subparsers.add_parser("harness", help="run the local offline workbench")
+    harness.add_argument("arguments", nargs=argparse.REMAINDER)
+
     operations = subparsers.add_parser("ops", help="inspect source-linked operations history, lessons and structure")
     operations.add_argument("arguments", nargs=argparse.REMAINDER)
 
@@ -1225,6 +1228,11 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     values = list(argv) if argv is not None else sys.argv[1:]
+    if values[:1] == ["harness"]:
+        from .harness import main as harness_main
+
+        return harness_main(values[1:])
+
     if values[:1] == ["ops"]:
         from .ops.cli import main as operations_main
 

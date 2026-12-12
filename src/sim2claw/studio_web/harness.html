@@ -1,0 +1,137 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f6f4">
+    <title>Sim2Claw Workbench</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/branding/logo-mark.svg">
+    <link rel="stylesheet" href="/harness.css">
+    <script type="module" src="/harness.js"></script>
+  </head>
+  <body>
+    <header class="app-header">
+      <div class="identity">
+        <img src="/assets/branding/logo-mark.svg" alt="" width="28" height="28">
+        <span>Sim2Claw<span class="identity-divider" aria-hidden="true"></span><span class="identity-page">Workbench</span></span>
+      </div>
+      <span class="connection" id="connection" role="status">Connecting to harness…</span>
+    </header>
+
+    <main class="workspace">
+      <aside class="sidebar" aria-label="Workbench sources and saved runs">
+        <div class="sidebar-section">
+          <p class="section-label">Workcell</p>
+          <h1 id="workcell-title">SO-101 Chess Bench</h1>
+          <label class="field-label" for="input">Replay input</label>
+          <select id="input" disabled>
+            <option>Loading inputs…</option>
+          </select>
+        </div>
+
+        <section class="sidebar-section" aria-labelledby="sources-title">
+          <h2 id="sources-title" class="section-label">Input streams</h2>
+          <ul class="stream-list" id="streams"></ul>
+        </section>
+
+        <section class="sidebar-section runs-section" aria-labelledby="runs-title">
+          <h2 id="runs-title" class="section-label">Saved runs</h2>
+          <p class="empty-runs" id="empty-runs">Runs appear here after evaluation.</p>
+          <ul class="run-list" id="runs"></ul>
+        </section>
+      </aside>
+
+      <div class="view">
+        <section aria-labelledby="simulation-title">
+          <div class="section-heading">
+            <div>
+              <h2 id="simulation-title">Simulation replay</h2>
+              <p id="replay-name">Waiting for an input</p>
+            </div>
+            <button id="reset-view" type="button" class="quiet-button" disabled>Reset view</button>
+          </div>
+
+          <div class="viewport" id="viewport" data-state="loading">
+            <img
+              src="/assets/workcell/studio-overview.png"
+              alt="Simulation overview of the SO-101 chess workcell"
+              width="1280" height="720"
+            >
+            <canvas id="replay" aria-label="Interactive 3D replay of the SO-101 chess workcell"></canvas>
+            <span id="stage-note" class="stage-note" role="status">Loading simulation…</span>
+          </div>
+
+          <div class="transport">
+            <button id="play" type="button" class="quiet-button" disabled>Play</button>
+            <input id="position" type="range" min="0" max="1000" value="0" aria-label="Simulation position" disabled>
+            <span id="simulation-time" class="readout">0.0 s / 0.0 s</span>
+            <button id="end" type="button" class="quiet-button" disabled>Final position</button>
+          </div>
+        </section>
+
+        <div id="recorded-inputs" class="recorded-inputs" hidden>
+          <section id="camera-panel" aria-labelledby="camera-title" hidden>
+            <div class="recording-heading">
+              <h2 id="camera-title">Overhead camera</h2>
+              <span>Recorded camera clock</span>
+            </div>
+            <div class="camera-viewport">
+              <video id="camera" playsinline preload="metadata" aria-label="Recorded overhead camera"></video>
+            </div>
+            <div class="camera-transport">
+              <button id="camera-play" type="button" class="quiet-button" disabled>Play camera</button>
+              <input id="camera-position" type="range" min="0" max="1000" value="0" aria-label="Recorded camera position" disabled>
+              <span id="camera-time" class="readout">0.0 s</span>
+            </div>
+            <p id="camera-error" class="notice" role="status" hidden></p>
+          </section>
+
+          <section id="telemetry-panel" aria-labelledby="telemetry-title" hidden>
+            <div class="recording-heading">
+              <h2 id="telemetry-title">Follower joints</h2>
+              <span>Recorded sample clock</span>
+            </div>
+            <div class="chart-toolbar">
+              <label for="joint">Joint</label>
+              <select id="joint" disabled></select>
+            </div>
+            <div class="chart-wrap" id="chart-wrap" hidden>
+              <canvas id="chart" role="img" aria-label="Recorded follower joint positions"></canvas>
+            </div>
+            <p class="chart-legend" id="chart-legend" hidden>
+              <span><i class="line-measured"></i>Measured</span>
+              <span><i class="line-command"></i>Gateway command</span>
+            </p>
+            <p id="chart-note" class="notice" role="status">Loading recorded positions…</p>
+          </section>
+        </div>
+      </div>
+
+      <section class="inspector" aria-labelledby="evaluation-title">
+        <header class="inspector-heading">
+          <h2 id="evaluation-title">Evaluation</h2>
+          <button id="run" type="button" class="primary-button" disabled>Run evaluation</button>
+          <p id="run-status" class="notice" role="status">Connecting to the local harness.</p>
+          <button id="retry" type="button" class="quiet-button" hidden>Reconnect</button>
+        </header>
+
+        <div id="evaluation" class="evaluation-result" hidden>
+          <p id="evaluated-input" class="evaluation-input"></p>
+          <p id="verdict" class="verdict" hidden></p>
+          <div id="checks"></div>
+          <div id="published"></div>
+          <details>
+            <summary>Run receipt</summary>
+            <dl class="receipt-fields">
+              <dt>Run ID</dt>
+              <dd><code id="receipt-id"></code></dd>
+              <dt>Created</dt>
+              <dd id="receipt-date"></dd>
+            </dl>
+            <details><summary>Raw JSON</summary><pre id="receipt-json"></pre></details>
+          </details>
+        </div>
+      </section>
+    </main>
+  </body>
+</html>
