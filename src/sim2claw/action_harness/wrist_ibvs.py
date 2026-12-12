@@ -25,6 +25,8 @@ from .alignment import (
 WRIST_FEATURE_OBSERVATION_SCHEMA = "action_harness.wrist_feature_observation.v1"
 WRIST_CORRIDOR_GATE_SCHEMA = "action_harness.wrist_corridor_gate.v1"
 WRIST_GRASP_RETENTION_SCHEMA = "action_harness.wrist_grasp_retention.v1"
+WRIST_PRE_CLOSE_POCKET_OBSERVATION_SCHEMA = "action_harness.wrist_pre_close_pocket_observation.v1"
+WRIST_PRE_CLOSE_POCKET_GATE_SCHEMA = "action_harness.wrist_pre_close_pocket_gate.v1"
 
 
 @dataclass(frozen=True)
@@ -378,6 +380,243 @@ def compute_wrist_ibvs_decision(
     scale_m_per_px = float(np.linalg.norm(J_mat, ord=2)) if J_mat.shape == (2, 2) and np.all(np.isfinite(J_mat)) else 0.00024
     tol_m = max(0.0020, min(0.0060, policy.hover_tolerance_px * scale_m_per_px))
     align_pol = policy.to_alignment_policy(tolerance_m=tol_m)
+    decision = compute_bounded_alignment_correction(
+        anchor_target_m=anchor,
+        current_target_m=current,
+        raw_delta_xyz_m=raw_delta,
+        target_estimate=tgt_est,
+        ee_observation=ee_obs,
+        expected_calibration_sha256=expected_calibration_sha256,
+        now_monotonic_s=now_monotonic_s,
+        policy=align_pol,
+        feasibility_check_fn=feasibility_check_fn,
+        mode=mode,
+    )
+    return gate, decision
+
+
+@dataclass(frozen=True)
+class WristPreClosePocketPolicy:
+    """Bounded policy governing pre-close pocket verification right before gripper closing."""
+
+    min_pinch_fill_fraction: float = 0.40
+    min_object_area_px: int = 12000
+    tolerance_u_px: float = 40.0
+    tolerance_v_px: float = 40.0
+    max_retracks: int = 1
+    max_step_xy_m: float = 0.011
+    max_cumulative_xy_m: float = 0.022
+    damping_gain: float = 0.80
+    max_age_s: float = 1.5
+    min_confidence: float = 0.40
+
+    def to_alignment_policy(self, *, tolerance_m: float = 0.0020) -> AlignmentPolicy:
+        return AlignmentPolicy(
+            min_target_confidence=self.min_confidence,
+            min_ee_confidence=self.min_confidence,
+            max_age_s=self.max_age_s,
+            max_reprojection_error_px=15.0,
+            tolerance_m=float(tolerance_m),
+            damping_gain=self.damping_gain,
+            max_step_xy_m=self.max_step_xy_m,
+            max_step_z_m=0.0,
+            max_cumulative_xy_m=self.max_cumulative_xy_m,
+            require_full_xy_observability=True,
+            fix_z=True,
+        )
+
+
+@dataclass(frozen=True)
+class WristPreClosePocketObservation:
+    """Close-up wrist-camera observation at grasp depth immediately before gripper close."""
+
+    camera_id: str
+    jaw_anchor_uv: tuple[float, float] | None
+    target_uv: tuple[float, float] | None
+    pinch_fill_fraction: float
+    pinch_area_px: int
+    object_area_px: int
+    confidence: float
+    observed_monotonic_s: float
+    abstention_reason: str | None = None
+    schema: str = WRIST_PRE_CLOSE_POCKET_OBSERVATION_SCHEMA
+
+    @property
+    def rel_uv(self) -> tuple[float, float] | None:
+        if self.jaw_anchor_uv is None or self.target_uv is None:
+            return None
+        return (
+            float(self.target_uv[0] - self.jaw_anchor_uv[0]),
+            float(self.target_uv[1] - self.jaw_anchor_uv[1]),
+        )
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "camera_id": self.camera_id,
+            "jaw_anchor_uv": None if self.jaw_anchor_uv is None else [round(v, 1) for v in self.jaw_anchor_uv],
+            "target_uv": None if self.target_uv is None else [round(v, 1) for v in self.target_uv],
+            "rel_uv": None if self.rel_uv is None else [round(v, 1) for v in self.rel_uv],
+            "pinch_fill_fraction": round(float(self.pinch_fill_fraction), 4),
+            "pinch_area_px": int(self.pinch_area_px),
+            "object_area_px": int(self.object_area_px),
+            "confidence": round(float(self.confidence), 4),
+            "observed_monotonic_s": float(self.observed_monotonic_s),
+            "abstention_reason": self.abstention_reason,
+        }
+
+
+@dataclass(frozen=True)
+class WristPreClosePocketGateResult:
+    """Decision whether the object sits squarely inside the closing pocket before grasp."""
+
+    ok: bool
+    status: str  # "pocket_aligned_ready_to_close" | "pocket_misaligned_retract" | "abstain"
+    pinch_fill_fraction: float
+    pixel_error_uv: tuple[float, float] | None
+    pixel_error_norm: float | None
+    abstention_reason: str | None = None
+    schema: str = WRIST_PRE_CLOSE_POCKET_GATE_SCHEMA
+
+    def to_json(self) -> dict[str, Any]:
+        return {
+            "schema": self.schema,
+            "ok": bool(self.ok),
+            "status": self.status,
+            "pinch_fill_fraction": round(float(self.pinch_fill_fraction), 4),
+            "pixel_error_uv": (
+                None if self.pixel_error_uv is None else [round(v, 1) for v in self.pixel_error_uv]
+            ),
+            "pixel_error_norm": (
+                None if self.pixel_error_norm is None else round(float(self.pixel_error_norm), 2)
+            ),
+            "abstention_reason": self.abstention_reason,
+        }
+
+
+def evaluate_pre_close_pocket_gate(
+    obs: WristPreClosePocketObservation,
+    expected_rel_uv: tuple[float, float],
+    policy: WristPreClosePocketPolicy = WristPreClosePocketPolicy(),
+) -> WristPreClosePocketGateResult:
+    """Verify the target occupies the physical closing pocket before commanding close."""
+    if obs.abstention_reason is not None:
+        return WristPreClosePocketGateResult(
+            ok=False,
+            status="abstain",
+            pinch_fill_fraction=float(obs.pinch_fill_fraction),
+            pixel_error_uv=None,
+            pixel_error_norm=None,
+            abstention_reason=obs.abstention_reason,
+        )
+    if obs.jaw_anchor_uv is None:
+        return WristPreClosePocketGateResult(
+            ok=False,
+            status="abstain",
+            pinch_fill_fraction=float(obs.pinch_fill_fraction),
+            pixel_error_uv=None,
+            pixel_error_norm=None,
+            abstention_reason="pre_close_jaw_anchor_unavailable",
+        )
+    if obs.target_uv is None or obs.object_area_px < policy.min_object_area_px:
+        return WristPreClosePocketGateResult(
+            ok=False,
+            status="pocket_misaligned_retract",
+            pinch_fill_fraction=float(obs.pinch_fill_fraction),
+            pixel_error_uv=None,
+            pixel_error_norm=None,
+            abstention_reason=(
+                f"pre_close_object_not_in_pocket(area={obs.object_area_px} < {policy.min_object_area_px})"
+            ),
+        )
+    if obs.confidence < policy.min_confidence:
+        return WristPreClosePocketGateResult(
+            ok=False,
+            status="abstain",
+            pinch_fill_fraction=float(obs.pinch_fill_fraction),
+            pixel_error_uv=None,
+            pixel_error_norm=None,
+            abstention_reason=f"low_pre_close_confidence({obs.confidence:.3f} < {policy.min_confidence:.3f})",
+        )
+
+    rel = obs.rel_uv
+    assert rel is not None
+    err_u = float(rel[0] - expected_rel_uv[0])
+    err_v = float(rel[1] - expected_rel_uv[1])
+    err_norm = float(np.hypot(err_u, err_v))
+    fill_ok = float(obs.pinch_fill_fraction) >= float(policy.min_pinch_fill_fraction)
+    pos_ok = abs(err_u) <= float(policy.tolerance_u_px) and abs(err_v) <= float(policy.tolerance_v_px)
+    aligned = bool(fill_ok and pos_ok)
+    return WristPreClosePocketGateResult(
+        ok=aligned,
+        status="pocket_aligned_ready_to_close" if aligned else "pocket_misaligned_retract",
+        pinch_fill_fraction=float(obs.pinch_fill_fraction),
+        pixel_error_uv=(err_u, err_v),
+        pixel_error_norm=err_norm,
+        abstention_reason=None,
+    )
+
+
+def compute_pre_close_retract_decision(
+    *,
+    anchor_target_m: Sequence[float],
+    current_target_m: Sequence[float],
+    obs: WristPreClosePocketObservation,
+    expected_rel_uv: tuple[float, float],
+    jacobian_xy_m_per_px: Sequence[Sequence[float]],
+    expected_calibration_sha256: str,
+    now_monotonic_s: float,
+    policy: WristPreClosePocketPolicy = WristPreClosePocketPolicy(),
+    feasibility_check_fn: Callable[[np.ndarray], tuple[bool, str | None]] | None = None,
+    mode: str = "pre_close_pocket_retract",
+) -> tuple[WristPreClosePocketGateResult, AlignmentCorrectionDecision]:
+    """Evaluate pre-close pocket alignment and compute a bounded post-retract XY trim if off."""
+    gate = evaluate_pre_close_pocket_gate(obs, expected_rel_uv, policy=policy)
+    anchor = np.asarray(anchor_target_m, dtype=np.float64)
+    current = np.asarray(current_target_m, dtype=np.float64)
+
+    has_residual = gate.abstention_reason is None and gate.pixel_error_uv is not None
+    tgt_est = TargetEstimate(
+        target_id="pre_close_pocket_target",
+        pose_world_m=(float(current[0]), float(current[1]), float(current[2])),
+        frame_id="world",
+        source_method="wrist_pre_close_pocket_check",
+        confidence=obs.confidence if has_residual else 0.0,
+        uncertainty_mm=2.0,
+        reprojection_error_px=0.0,
+        observed_monotonic_s=obs.observed_monotonic_s,
+        max_age_s=policy.max_age_s,
+        calibration_id=obs.camera_id,
+        calibration_sha256=expected_calibration_sha256,
+        image_observations=({obs.camera_id: obs.target_uv} if obs.target_uv is not None else {}),
+        abstention_reason=gate.abstention_reason,
+    )
+    ee_obs = EndEffectorObservation(
+        pose_world_m=(float(current[0]), float(current[1]), float(current[2])),
+        observed_feature_kind="wrist_pre_close_jaw_anchor",
+        confidence=obs.confidence if has_residual else 0.0,
+        observed_monotonic_s=obs.observed_monotonic_s,
+        max_age_s=policy.max_age_s,
+        calibration_id=obs.camera_id,
+        calibration_sha256=expected_calibration_sha256,
+        image_observations=({obs.camera_id: obs.jaw_anchor_uv} if obs.jaw_anchor_uv is not None else {}),
+        has_full_xy_observability=has_residual,
+        abstention_reason=gate.abstention_reason,
+    )
+
+    raw_delta: np.ndarray | None = None
+    if has_residual:
+        J = np.asarray(jacobian_xy_m_per_px, dtype=np.float64)
+        if J.shape != (2, 2) or not np.all(np.isfinite(J)):
+            raise ValueError(f"jacobian_xy_m_per_px must be a finite 2x2 matrix, got shape {J.shape}")
+        if gate.ok:
+            raw_delta = np.zeros(3, dtype=np.float64)
+        else:
+            assert gate.pixel_error_uv is not None
+            dxy = J @ np.asarray(gate.pixel_error_uv, dtype=np.float64)
+            raw_delta = np.array([float(dxy[0]), float(dxy[1]), 0.0], dtype=np.float64)
+
+    align_pol = policy.to_alignment_policy(tolerance_m=0.0020)
     decision = compute_bounded_alignment_correction(
         anchor_target_m=anchor,
         current_target_m=current,

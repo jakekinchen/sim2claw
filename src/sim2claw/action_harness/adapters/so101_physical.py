@@ -27,6 +27,8 @@ import numpy as np
 
 from ...bench_closed_loop import (
     DEFAULT_BENCH_CAM_CAL,
+    DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
+    DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV,
     BenchCameraCalibration,
     LiveSession,
     compile_cartesian_z_waypoints,
@@ -35,6 +37,7 @@ from ...bench_closed_loop import (
     detect_pink_jaw_centroid,
     detect_wrist_grasp_retention,
     detect_wrist_jaw_and_target,
+    detect_wrist_pre_close_pocket,
     solve_pinch_ik,
 )
 from ...digital_follower import FOLLOWER_ADAPTER_SERIAL, follower_endpoint
@@ -98,7 +101,11 @@ from ..wrist_ibvs import (
     WristCorridorGateResult,
     WristGraspRetentionResult,
     WristIBVSPolicy,
+    WristPreClosePocketGateResult,
+    WristPreClosePocketPolicy,
+    compute_pre_close_retract_decision,
     compute_wrist_ibvs_decision,
+    evaluate_pre_close_pocket_gate,
 )
 
 
@@ -799,8 +806,11 @@ class SO101PhysicalBenchAdapter:
         align_jaw_to_board_y: bool = True,
         enable_wrist_ibvs: bool = False,
         require_wrist_corridor_clear: bool = False,
+        enable_pre_close_pocket_gate: bool = True,
         wrist_ibvs_policy: WristIBVSPolicy | None = None,
+        pre_close_pocket_policy: WristPreClosePocketPolicy | None = None,
         wrist_expected_rel_uv: tuple[float, float] | None = None,
+        wrist_pre_close_expected_rel_uv: tuple[float, float] = DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV,
         wrist_jacobian_xy_m_per_px: Sequence[Sequence[float]] | None = None,
         session_factory: Callable[..., Any] = LiveSession,
         live_session_kwargs: Mapping[str, Any] | None = None,
@@ -855,16 +865,23 @@ class SO101PhysicalBenchAdapter:
         self.align_jaw_to_board_y = bool(align_jaw_to_board_y)
         self.enable_wrist_ibvs = bool(enable_wrist_ibvs)
         self.require_wrist_corridor_clear = bool(require_wrist_corridor_clear)
-        self.wrist_ibvs_policy = wrist_ibvs_policy or WristIBVSPolicy()
-        # Pitch-matched expected target-minus-fixed-jaw pixel pocket at dz=+44 mm hover:
-        # - pitch=10 deg constant-pitch hover: (350.8, +10.6) px (verified on Run1 & Run2)
+        self.enable_pre_close_pocket_gate = bool(enable_pre_close_pocket_gate)
+        self.wrist_ibvs_policy = wrist_ibvs_policy or WristIBVSPolicy(max_cumulative_xy_m=0.022)
+        self.pre_close_pocket_policy = pre_close_pocket_policy or WristPreClosePocketPolicy()
+        # Physically anchored target-minus-fixed-jaw pixel pocket at dz=+44 mm hover:
+        # - pitch=10 deg constant-pitch hover: (260.6, +75.2) px (T1/Phase8 9% grasps minus
+        #   measured V2-Run1/18:06 descent shift; NEVER inferred via biased overhead SoM==FK)
         # - pitch=21 deg legacy hover:         (279.9, -97.1) px (verified on T1-T4)
         if wrist_expected_rel_uv is not None:
             self.wrist_expected_rel_uv = (float(wrist_expected_rel_uv[0]), float(wrist_expected_rel_uv[1]))
         elif self.use_constant_pitch_cartesian_z:
-            self.wrist_expected_rel_uv = (350.8, 10.6)
+            self.wrist_expected_rel_uv = DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV
         else:
             self.wrist_expected_rel_uv = (279.9, -97.1)
+        self.wrist_pre_close_expected_rel_uv = (
+            float(wrist_pre_close_expected_rel_uv[0]),
+            float(wrist_pre_close_expected_rel_uv[1]),
+        )
         # When None, dynamically rotate the calibrated jaw-frame Jacobian by current jaw_open_axis
         # so trims remain accurate at ANY wrist_roll (squared 0 deg or legacy -15 deg).
         self._wrist_jacobian_override: np.ndarray | None = (
@@ -884,6 +901,9 @@ class SO101PhysicalBenchAdapter:
         self._last_wrist_retention: WristGraspRetentionResult | None = None
         self._last_pre_close_wrist_error_mm: float | None = None
         self._last_wrist_corridor_margin_px: float | None = None
+        self._last_unoccluded_jaw_fixed_uv: tuple[float, float] | None = None
+        self._last_unoccluded_jaw_moving_uv: tuple[float, float] | None = None
+        self._last_pre_close_pocket_gate: WristPreClosePocketGateResult | None = None
         self._mid_lift_overhead_frame: np.ndarray | None = None
         self._wrist_dwell_gate = StationaryDwellGate(
             min_dwell_s=self.wrist_ibvs_policy.min_dwell_s,
@@ -1930,6 +1950,10 @@ class SO101PhysicalBenchAdapter:
                 )
                 last_wrist_gate = gate
                 self._last_wrist_corridor_margin_px = gate.corridor_margin_px
+                if w_obs.jaw_fixed_uv is not None:
+                    self._last_unoccluded_jaw_fixed_uv = w_obs.jaw_fixed_uv
+                if w_obs.jaw_moving_uv is not None:
+                    self._last_unoccluded_jaw_moving_uv = w_obs.jaw_moving_uv
                 self._last_pre_close_wrist_error_mm = (
                     None
                     if gate.pixel_error_uv is None
@@ -2020,31 +2044,227 @@ class SO101PhysicalBenchAdapter:
                     events=tuple(events),
                 )
 
-        p_desc_start = self._cur_pick_xyz.copy()
-        p_desc_start[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
-        if self.use_constant_pitch_cartesian_z:
-            self._q_desc, _ = self._safe_move_cartesian_z(
-                f"descend_a{attempt}",
-                p_desc_start,
-                self._cur_pick_xyz,
-                gripper_pct=self.open_grip_pct,
-                seed_deg=self._q_pre,
-                pitch_deg=10.0,
-                max_speed_deg_s=11.0,
-                hold_s=0.30,
-                n_steps=8,
+        max_pc_retracks = (
+            max(0, int(self.pre_close_pocket_policy.max_retracks))
+            if (self.enable_pre_close_pocket_gate and self.enable_wrist_ibvs and self._request.allow_visual_servo)
+            else 0
+        )
+        for pc_iter in range(max_pc_retracks + 1):
+            p_desc_start = self._cur_pick_xyz.copy()
+            p_desc_start[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
+            desc_label = f"descend_a{attempt}" if pc_iter == 0 else f"descend_a{attempt}_pc{pc_iter}"
+            if self.use_constant_pitch_cartesian_z:
+                self._q_desc, _ = self._safe_move_cartesian_z(
+                    desc_label,
+                    p_desc_start,
+                    self._cur_pick_xyz,
+                    gripper_pct=self.open_grip_pct,
+                    seed_deg=self._q_pre,
+                    pitch_deg=10.0,
+                    max_speed_deg_s=11.0,
+                    hold_s=0.30,
+                    n_steps=8,
+                )
+            else:
+                self._q_desc = solve_pinch_ik(
+                    sess.kin,
+                    self._cur_pick_xyz,
+                    gripper_pct=self.open_grip_pct,
+                    seed_deg=self._q_pre,
+                    pitch_deg=10.0,
+                    align_jaw_to_board_y=self.align_jaw_to_board_y,
+                )
+                self._safe_move(desc_label, self._q_desc, max_speed_deg_s=11.0, hold_s=0.30)
+            self._at_board_level = True
+
+            if not (
+                self.enable_pre_close_pocket_gate
+                and self.enable_wrist_ibvs
+                and hasattr(sess, "snapshot_live")
+                and bool(getattr(sess, "record_cameras", False))
+            ):
+                break
+
+            t_pc = time.monotonic()
+            self._safe_move(f"pre_close_dwell_a{attempt}_c{pc_iter}", None, hold_s=0.20)
+            pc_snaps = sess.snapshot_live(cams=("innomaker_312",), min_host_s=t_pc + 0.05, wait_timeout_s=0.65)
+            pc_entry = pc_snaps.get("innomaker_312") if isinstance(pc_snaps, Mapping) else None
+            if not pc_entry or pc_entry.get("image") is None:
+                break
+
+            pc_now = time.monotonic()
+            pc_obs = detect_wrist_pre_close_pocket(
+                pc_entry["image"],
+                jaw_anchor_uv=self._last_unoccluded_jaw_fixed_uv,
+                moving_jaw_anchor_uv=self._last_unoccluded_jaw_moving_uv,
+                expected_rel_uv=self.wrist_pre_close_expected_rel_uv,
+                camera_id="innomaker_312",
+                observed_monotonic_s=float(pc_entry.get("host_monotonic_s") or pc_now),
+                min_object_area_px=self.pre_close_pocket_policy.min_object_area_px,
             )
-        else:
-            self._q_desc = solve_pinch_ik(
-                sess.kin,
-                self._cur_pick_xyz,
-                gripper_pct=self.open_grip_pct,
-                seed_deg=self._q_pre,
-                pitch_deg=10.0,
-                align_jaw_to_board_y=self.align_jaw_to_board_y,
+            fk_pc = sess.kin.fk(sess.measured_deg)
+            j_pc = (
+                self._wrist_jacobian_override
+                if self._wrist_jacobian_override is not None
+                else compute_jaw_frame_wrist_jacobian(fk_pc["jaw_open_axis"][:2])
             )
-            self._safe_move(f"descend_a{attempt}", self._q_desc, max_speed_deg_s=11.0, hold_s=0.30)
-        self._at_board_level = True
+            pc_gate = evaluate_pre_close_pocket_gate(
+                pc_obs,
+                self.wrist_pre_close_expected_rel_uv,
+                policy=self.pre_close_pocket_policy,
+            )
+            self._last_pre_close_pocket_gate = pc_gate
+            if pc_gate.pixel_error_uv is not None:
+                self._last_pre_close_wrist_error_mm = float(
+                    np.linalg.norm(j_pc @ np.asarray(pc_gate.pixel_error_uv, dtype=np.float64)) * 1000.0
+                )
+
+            # Save annotated pre-close pocket audit overlay
+            vis_pc = pc_entry["image"].copy()
+            if pc_obs.jaw_anchor_uv is not None:
+                fu, fv = int(round(pc_obs.jaw_anchor_uv[0])), int(round(pc_obs.jaw_anchor_uv[1]))
+                cv2.line(vis_pc, (fu, 0), (fu, vis_pc.shape[0]), (255, 0, 255), 2)
+                cv2.line(vis_pc, (0, fv), (vis_pc.shape[1], fv), (255, 0, 255), 2)
+                cv2.rectangle(vis_pc, (fu - 90, fv + 125), (fu + 90, fv + 255), (255, 255, 0), 2)
+                eu = int(round(pc_obs.jaw_anchor_uv[0] + self.wrist_pre_close_expected_rel_uv[0]))
+                ev = int(round(pc_obs.jaw_anchor_uv[1] + self.wrist_pre_close_expected_rel_uv[1]))
+                cv2.circle(vis_pc, (eu, ev), 14, (0, 255, 0), 3)
+                if pc_obs.target_uv is not None:
+                    tu, tv = int(round(pc_obs.target_uv[0])), int(round(pc_obs.target_uv[1]))
+                    cv2.circle(vis_pc, (tu, tv), 14, (0, 0, 255), 3)
+                    cv2.line(vis_pc, (tu, tv), (eu, ev), (0, 255, 255), 3)
+            banner_col = (80, 255, 80) if pc_gate.ok else (80, 80, 255)
+            cv2.rectangle(vis_pc, (0, 0), (vis_pc.shape[1], 36), (0, 0, 0), -1)
+            cv2.putText(
+                vis_pc,
+                f"pre_close a{attempt} c{pc_iter} | {pc_gate.status} | fill={pc_gate.pinch_fill_fraction:.1%} | err={pc_gate.pixel_error_uv}",
+                (10, 25),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.7,
+                banner_col,
+                2,
+                cv2.LINE_AA,
+            )
+            self.out_dir.mkdir(parents=True, exist_ok=True)
+            cv2.imwrite(str(self.out_dir / f"pre_close_pocket_a{attempt}_c{pc_iter}.jpg"), vis_pc)
+
+            if pc_gate.ok or not self._request.allow_visual_servo:
+                _, pc_dec = compute_pre_close_retract_decision(
+                    anchor_target_m=self._anchor_pick_xyz,
+                    current_target_m=self._cur_pick_xyz,
+                    obs=pc_obs,
+                    expected_rel_uv=self.wrist_pre_close_expected_rel_uv,
+                    jacobian_xy_m_per_px=j_pc,
+                    expected_calibration_sha256=self._cam_cal_sha256 or "",
+                    now_monotonic_s=pc_now,
+                    policy=self.pre_close_pocket_policy,
+                    feasibility_check_fn=None,
+                    mode="pre_close_pocket_verified" if pc_gate.ok else "passive_pre_close_pocket",
+                )
+                self._alignment_decisions.append(pc_dec)
+                pc_diag = {
+                    "attempt": attempt,
+                    "pre_close_iter": pc_iter,
+                    "mode": pc_dec.mode,
+                    "pre_close_obs": pc_obs.to_json(),
+                    "pre_close_gate": pc_gate.to_json(),
+                    "decision": pc_dec.to_json(),
+                }
+                if hasattr(sess, "servo_events"):
+                    sess.servo_events.append(pc_diag)
+                events.append(pc_diag)
+                break
+
+            # Never close blindly on empty air: retract vertically to safe +44 mm hover FIRST,
+            # so SyncRoute feasibility checks the actual hover-to-trimmed-hover motion (not board-level drag)!
+            if self.use_constant_pitch_cartesian_z:
+                self._q_pre, _ = self._safe_move_cartesian_z(
+                    f"pre_close_retract_a{attempt}_c{pc_iter}",
+                    self._cur_pick_xyz,
+                    p_desc_start,
+                    gripper_pct=self.open_grip_pct,
+                    seed_deg=self._q_desc,
+                    pitch_deg=10.0,
+                    max_speed_deg_s=13.0,
+                    hold_s=0.15,
+                    n_steps=6,
+                )
+            else:
+                self._safe_move(
+                    f"pre_close_retract_a{attempt}_c{pc_iter}",
+                    self._q_pre,
+                    max_speed_deg_s=13.0,
+                    hold_s=0.15,
+                )
+            self._at_board_level = False
+
+            pc_gate, pc_dec = compute_pre_close_retract_decision(
+                anchor_target_m=self._anchor_pick_xyz,
+                current_target_m=self._cur_pick_xyz,
+                obs=pc_obs,
+                expected_rel_uv=self.wrist_pre_close_expected_rel_uv,
+                jacobian_xy_m_per_px=j_pc,
+                expected_calibration_sha256=self._cam_cal_sha256 or "",
+                now_monotonic_s=pc_now,
+                policy=self.pre_close_pocket_policy,
+                feasibility_check_fn=self._check_target_feasible,
+                mode="pre_close_pocket_retract",
+            )
+            self._alignment_decisions.append(pc_dec)
+            pc_diag = {
+                "attempt": attempt,
+                "pre_close_iter": pc_iter,
+                "mode": pc_dec.mode,
+                "pre_close_obs": pc_obs.to_json(),
+                "pre_close_gate": pc_gate.to_json(),
+                "decision": pc_dec.to_json(),
+            }
+            if hasattr(sess, "servo_events"):
+                sess.servo_events.append(pc_diag)
+            events.append(pc_diag)
+
+            if pc_iter < max_pc_retracks and pc_dec.action == "apply_correction":
+                self._cur_pick_xyz = np.asarray(pc_dec.proposed_target_m, dtype=np.float64)
+                p_pre_pc = self._cur_pick_xyz.copy()
+                p_pre_pc[2] = self._cur_pick_xyz[2] + self._request.approach_clearance_m
+                self._q_pre = solve_pinch_ik(
+                    sess.kin,
+                    p_pre_pc,
+                    gripper_pct=self.open_grip_pct,
+                    seed_deg=self._q_pre,
+                    pitch_deg=hover_pitch,
+                    align_jaw_to_board_y=self.align_jaw_to_board_y,
+                )
+                self._safe_move(
+                    f"pre_close_trim_a{attempt}_c{pc_iter}",
+                    self._q_pre,
+                    max_speed_deg_s=14.0,
+                    hold_s=0.20,
+                )
+                continue
+
+            t1 = time.monotonic()
+            return PhaseOutcome(
+                phase=LifecyclePhase.APPROACH,
+                ok=False,
+                status="pre_close_pocket_abstain",
+                started_s=0.0,
+                ended_s=t1 - t0,
+                duration_s=t1 - t0,
+                message=(
+                    f"Abstained before closing jaws: pre-close pocket check failed "
+                    f"(status={pc_gate.status}, fill={pc_gate.pinch_fill_fraction:.1%}, "
+                    f"err_uv={pc_gate.pixel_error_uv}, reason={pc_gate.abstention_reason})."
+                ),
+                failure_code="pre_close_pocket_misaligned",
+                metrics={
+                    "pre_close_pinch_fill": round(float(pc_gate.pinch_fill_fraction), 4),
+                    "pre_close_error_norm_px": (
+                        None if pc_gate.pixel_error_norm is None else round(float(pc_gate.pixel_error_norm), 2)
+                    ),
+                },
+                events=tuple(events),
+            )
         t1 = time.monotonic()
         return PhaseOutcome(
             phase=LifecyclePhase.APPROACH,

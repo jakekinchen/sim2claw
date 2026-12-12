@@ -828,10 +828,42 @@ def build_three_cam_dashboard(
     return out_path
 
 
+def extract_frames_by_indices(
+    video_path: Path, frame_indices: Sequence[int]
+) -> dict[int, np.ndarray]:
+    """Sequentially decode exact 0-based frames from a (potentially VFR) video file.
+
+    AVFoundation ``.mov`` captures use variable frame rates (VFR), where OpenCV random-access
+    ``CAP_PROP_POS_FRAMES`` seeks by nominal FPS and drifts by tens to hundreds of frames.
+    Walking sequentially with ``cap.grab()`` and calling ``cap.retrieve()`` only on requested
+    indices is bit-exact for VFR videos while avoiding unnecessary color conversions.
+    """
+    targets = {int(i) for i in frame_indices if int(i) >= 0}
+    if not targets or not video_path.exists():
+        return {}
+    cap = cv2.VideoCapture(str(video_path))
+    if not cap.isOpened():
+        cap.release()
+        return {}
+    out: dict[int, np.ndarray] = {}
+    max_idx = max(targets)
+    try:
+        for idx in range(max_idx + 1):
+            if not cap.grab():
+                break
+            if idx in targets:
+                ok, frame = cap.retrieve()
+                if ok and frame is not None:
+                    out[idx] = frame
+    finally:
+        cap.release()
+    return out
+
+
 def extract_frame_nearest_host_s(
     cam_dir: Path, target_host_s: float
 ) -> tuple[np.ndarray | None, float | None, int | None]:
-    """Decode the single frame from ``cam_dir/video.mov`` closest to ``target_host_s``."""
+    """Decode the single frame from ``cam_dir/video.mov`` closest to ``target_host_s`` (VFR-safe)."""
     index_path = cam_dir / "frames.jsonl"
     video_path = cam_dir / "video.mov"
     if not index_path.exists() or not video_path.exists():
@@ -839,6 +871,8 @@ def extract_frame_nearest_host_s(
     best_idx, best_dt, best_stamp = None, float("inf"), None
     with index_path.open("r", encoding="utf-8") as fh:
         for line in fh:
+            if not line.strip():
+                continue
             row = json.loads(line)
             dt = abs(float(row["host_monotonic_s"]) - target_host_s)
             if dt < best_dt:
@@ -847,11 +881,8 @@ def extract_frame_nearest_host_s(
                 best_stamp = float(row["host_monotonic_s"])
     if best_idx is None:
         return None, None, None
-    cap = cv2.VideoCapture(str(video_path))
-    cap.set(cv2.CAP_PROP_POS_FRAMES, best_idx)
-    ok, frame = cap.read()
-    cap.release()
-    return (frame if ok else None), best_stamp, best_idx
+    frames = extract_frames_by_indices(video_path, [best_idx])
+    return frames.get(best_idx), best_stamp, best_idx
 
 
 def build_timeline_contact_sheet(
@@ -878,11 +909,36 @@ def build_timeline_contact_sheet(
         picks = [picks[i] for i in dict.fromkeys(sel)]
 
     order = ("logitech_overhead", "innomaker_833", "innomaker_312")
+    # Batch VFR-safe sequential decoding once per camera across all picked timestamps
+    cam_frames_by_pick: dict[str, list[np.ndarray | None]] = {}
+    for cam in order:
+        cam_dir = bundle_dir / cam
+        index_path = cam_dir / "frames.jsonl"
+        video_path = cam_dir / "video.mov"
+        if not index_path.exists() or not video_path.exists():
+            cam_frames_by_pick[cam] = [None] * len(picks)
+            continue
+        frame_rows = [
+            json.loads(ln)
+            for ln in index_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        if not frame_rows:
+            cam_frames_by_pick[cam] = [None] * len(picks)
+            continue
+        ts_arr = np.array([float(r["host_monotonic_s"]) for r in frame_rows], dtype=np.float64)
+        idx_arr = [int(r["frame"]) for r in frame_rows]
+        chosen_indices = [
+            idx_arr[int(np.argmin(np.abs(ts_arr - float(telemetry_rows[t_idx]["host_monotonic_s"]))))]
+            for _, t_idx in picks
+        ]
+        decoded = extract_frames_by_indices(video_path, chosen_indices)
+        cam_frames_by_pick[cam] = [decoded.get(fi) for fi in chosen_indices]
+
     tile_h = int(round(tile_width * 9 / 16))
     rows_img: list[np.ndarray] = []
-    for label, idx in picks:
+    for pick_pos, (label, idx) in enumerate(picks):
         row = telemetry_rows[idx]
-        hs = float(row["host_monotonic_s"])
         t_rel = float(row["t"])
         meas = row.get("measured_deg", [])
         jaw = row.get("jaw_xyz_m", [])
@@ -892,7 +948,7 @@ def build_timeline_contact_sheet(
         )
         tiles: list[np.ndarray] = []
         for cam in order:
-            frame, _, _ = extract_frame_nearest_host_s(bundle_dir / cam, hs)
+            frame = cam_frames_by_pick[cam][pick_pos]
             if frame is not None:
                 frame = _orient_camera_frame(cam, frame)
                 tile = cv2.resize(frame, (tile_width, tile_h), interpolation=cv2.INTER_AREA)

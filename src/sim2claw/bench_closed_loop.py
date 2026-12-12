@@ -1175,6 +1175,20 @@ DEFAULT_WRIST_JAW_JACOBIAN_M_PER_PX = np.array(
     [[0.000122, -0.000010], [-0.000004, 0.000125]], dtype=np.float64
 )
 
+# Physically anchored innomaker_312 pixel geometry (never derived through biased overhead SoM==FK):
+# - Physical jaw closing gap center directly measured between touching/latched pink pads on T1 (9.02%)
+#   and Phase8 (8.96%): rel = (+6.2, +180.4) and (+3.2, +185.0) -> (+5.0, +183.0) px.
+# - Dead-center close-up pawn waist pocket at descend_hold (0 mm, jet-black gray < 26 core relative to
+#   unoccluded pre_grasp fixed jaw): T1 (+84.9, +140.0), Phase8 (+41.5, +137.7) -> (+55.0, +145.0) px.
+# - Measured constant-80-deg-pitch 42-43 mm descent pixel shift (V2-Run1 (-216.1, +90.1),
+#   18:06 a1 (-212.5, +87.8)) -> (-214.3, +89.0) px.
+# - Implied constant-pitch +44 mm hover setpoint: (+46.3, +164.2) - (-214.3, +89.0) = (+260.6, +75.2) px,
+#   independently cross-checked to 0.02 mm against overhead metrology on 18:06 a1 (+12.11 vs +12.09 mm).
+DEFAULT_WRIST_PHYSICAL_PINCH_GAP_REL_UV: tuple[float, float] = (5.0, 183.0)
+DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV: tuple[float, float] = (55.0, 145.0)
+DEFAULT_WRIST_CONSTANT_PITCH_DESCENT_SHIFT_UV: tuple[float, float] = (-214.3, 89.0)
+DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV: tuple[float, float] = (260.6, 75.2)
+
 
 def compute_jaw_frame_wrist_jacobian(
     jaw_open_axis_xy: Sequence[float],
@@ -1548,6 +1562,132 @@ def detect_wrist_grasp_retention(
         min_area_px=int(min_object_area_px),
         jaw_visible=True,
         jaw_area_px=jaw_area,
+        confidence=float(conf),
+        observed_monotonic_s=float(observed_monotonic_s),
+        abstention_reason=None,
+    )
+
+
+def detect_wrist_pre_close_pocket(
+    img_bgr: np.ndarray,
+    *,
+    jaw_anchor_uv: tuple[float, float] | None = None,
+    moving_jaw_anchor_uv: tuple[float, float] | None = None,
+    expected_rel_uv: tuple[float, float] = DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV,
+    camera_id: str = "innomaker_312",
+    observed_monotonic_s: float = 0.0,
+    min_jaw_area_px: int = 1500,
+    min_object_area_px: int = 12000,
+) -> "WristPreClosePocketObservation":
+    """Verify object placement inside the close-up jaw closing pocket immediately before close.
+
+    Reuses the unoccluded ``jaw_anchor_uv`` captured at ``pre_grasp`` (when supplied) because at
+    grasp depth (``dz = 0 mm``) the target can shadow the right edge of the fixed pink pad and
+    shift a fresh pink centroid by ~35-40 px. Uses a tight jet-black core threshold (``gray < 26``)
+    so dark wooden chessboard squares do not bleed into the pawn silhouette, and measures both:
+      1. Direct physical pinch-zone occupancy in ``u ∈ [fu - 90, fu + 90]``, ``v ∈ [fv + 125, fv + 255]``
+         (centered on the measured jaw closing gap ``(+5, +183)``).
+      2. Compact target centroid in ``u ∈ [fu - 160, fu + 340]``, ``v ∈ [fv - 20, min(mv - 110, fv + 360)]``
+         to compute an exact post-retract XY corrective trim when misaligned.
+    """
+    from .action_harness.wrist_ibvs import WristPreClosePocketObservation
+
+    h_img, w_img = img_bgr.shape[:2]
+    b = img_bgr[:, :, 0].astype(np.int16)
+    g = img_bgr[:, :, 1].astype(np.int16)
+    r = img_bgr[:, :, 2].astype(np.int16)
+
+    pink = ((r > 65) & (r - g > 20) & (r - b > 6) & (b >= g - 22)).astype(np.uint8) * 255
+    pink = cv2.morphologyEx(pink, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    pink = cv2.morphologyEx(pink, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+
+    if jaw_anchor_uv is not None:
+        fu, fv = float(jaw_anchor_uv[0]), float(jaw_anchor_uv[1])
+    else:
+        n_p, _, st_p, c_p = cv2.connectedComponentsWithStats(pink)
+        fixed_cands: list[tuple[int, float, float]] = []
+        for i in range(1, n_p):
+            area = int(st_p[i, cv2.CC_STAT_AREA])
+            if area < int(min_jaw_area_px):
+                continue
+            cu, cv_ = float(c_p[i][0]), float(c_p[i][1])
+            if cv_ < 0.78 * h_img:
+                fixed_cands.append((area, cu, cv_))
+        fixed_cands.sort(key=lambda item: -item[0])
+        if not fixed_cands:
+            return WristPreClosePocketObservation(
+                camera_id=camera_id,
+                jaw_anchor_uv=None,
+                target_uv=None,
+                pinch_fill_fraction=0.0,
+                pinch_area_px=0,
+                object_area_px=0,
+                confidence=0.0,
+                observed_monotonic_s=float(observed_monotonic_s),
+                abstention_reason="pre_close_fixed_jaw_not_detected",
+            )
+        _, fu, fv = fixed_cands[0]
+
+    gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY)
+    dark = (gray < 26).astype(np.uint8) * 255
+    dark[:, : int(0.18 * w_img)] = 0
+    dark = cv2.bitwise_and(dark, cv2.bitwise_not(cv2.dilate(pink, np.ones((11, 11), np.uint8))))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_OPEN, np.ones((7, 7), np.uint8))
+    dark = cv2.morphologyEx(dark, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+
+    pu0 = max(0, int(round(fu - 90.0)))
+    pu1 = min(w_img, int(round(fu + 90.0)))
+    pv0 = max(0, int(round(fv + 125.0)))
+    pv1 = min(h_img, int(round(fv + 255.0)))
+    pinch_patch = dark[pv0:pv1, pu0:pu1]
+    pinch_area = int(np.sum(pinch_patch > 0)) if pinch_patch.size else 0
+    pinch_fill = float(pinch_area / float(pinch_patch.size)) if pinch_patch.size else 0.0
+
+    u0 = max(0, int(round(fu - 160.0)))
+    u1 = min(w_img, int(round(fu + 340.0)))
+    v0 = max(0, int(round(fv - 20.0)))
+    v_cap = (float(moving_jaw_anchor_uv[1]) - 110.0) if moving_jaw_anchor_uv is not None else (fv + 360.0)
+    v1 = min(h_img, int(round(min(v_cap, fv + 360.0))))
+
+    roi = np.zeros_like(dark)
+    if u1 > u0 and v1 > v0:
+        roi[v0:v1, u0:u1] = dark[v0:v1, u0:u1]
+
+    ref_u = fu + float(expected_rel_uv[0])
+    ref_v = fv + float(expected_rel_uv[1])
+    n_d, _, st_d, c_d = cv2.connectedComponentsWithStats(roi)
+    best: tuple[float, int, float, float] | None = None
+    for i in range(1, n_d):
+        area = int(st_d[i, cv2.CC_STAT_AREA])
+        if area < int(min_object_area_px):
+            continue
+        cu, cv_ = float(c_d[i][0]), float(c_d[i][1])
+        dist = float(np.hypot(cu - ref_u, cv_ - ref_v))
+        if best is None or dist < best[0]:
+            best = (dist, area, cu, cv_)
+
+    if best is None:
+        return WristPreClosePocketObservation(
+            camera_id=camera_id,
+            jaw_anchor_uv=(fu, fv),
+            target_uv=None,
+            pinch_fill_fraction=pinch_fill,
+            pinch_area_px=pinch_area,
+            object_area_px=0,
+            confidence=0.85,
+            observed_monotonic_s=float(observed_monotonic_s),
+            abstention_reason=None,
+        )
+
+    _, obj_area, tu, tv = best
+    conf = min(1.0, obj_area / 30000.0)
+    return WristPreClosePocketObservation(
+        camera_id=camera_id,
+        jaw_anchor_uv=(fu, fv),
+        target_uv=(tu, tv),
+        pinch_fill_fraction=pinch_fill,
+        pinch_area_px=pinch_area,
+        object_area_px=obj_area,
         confidence=float(conf),
         observed_monotonic_s=float(observed_monotonic_s),
         abstention_reason=None,

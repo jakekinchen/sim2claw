@@ -14,6 +14,7 @@ from __future__ import annotations
 from datetime import UTC, datetime, timedelta
 import json
 from pathlib import Path
+import time
 from typing import Any
 
 import cv2
@@ -29,14 +30,17 @@ from sim2claw.action_harness import (
     SetOfMarkSelector,
     StationaryDwellGate,
     WristIBVSPolicy,
+    WristPreClosePocketPolicy,
     build_in_place_task_request,
     build_som_prompt_payload,
     classify_grasp_latch,
     compute_grasp_aperture_band,
+    compute_pre_close_retract_decision,
     compute_release_command_from_latch,
     compute_twin_grasp_spec,
     compute_wrist_ibvs_decision,
     evaluate_in_place_benchmark,
+    evaluate_pre_close_pocket_gate,
     evaluate_wrist_corridor_gate,
     parse_and_validate_som_selection,
     render_set_of_mark_overlay,
@@ -51,6 +55,9 @@ from sim2claw.action_harness.adapters.so101_physical import (
 from sim2claw.action_harness.physical_ab_runner import run_physical_in_place_benchmark
 from sim2claw.bench_closed_loop import (
     DEFAULT_BENCH_CAM_CAL,
+    DEFAULT_WRIST_CONSTANT_PITCH_DESCENT_SHIFT_UV,
+    DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
+    DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV,
     BenchCameraCalibration,
     RobotKinematics,
     build_board_grounded_zero_skew_calibration,
@@ -60,6 +67,7 @@ from sim2claw.bench_closed_loop import (
     detect_pink_jaw_centroid,
     detect_wrist_grasp_retention,
     detect_wrist_jaw_and_target,
+    detect_wrist_pre_close_pocket,
     extract_frame_nearest_host_s,
     fit_board_plane_abc,
     fit_zero_skew_pinhole_projection,
@@ -584,7 +592,7 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
         _orient_camera_frame("innomaker_312", fr2),
         observed_monotonic_s=100.0,
         dwell_elapsed_s=0.40,
-        expected_rel_uv=(350.8, 10.6),
+        expected_rel_uv=DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
     )
     assert obs2.abstention_reason is None
     assert obs2.jaw_fixed_uv is not None and obs2.jaw_moving_uv is not None
@@ -595,15 +603,16 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
         anchor_target_m=[-0.0372, 0.7193, 0.8230],
         current_target_m=[-0.0372, 0.7193, 0.8230],
         obs=obs2,
-        expected_rel_uv=(350.8, 10.6),
+        expected_rel_uv=DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
         jacobian_xy_m_per_px=j2,
         expected_calibration_sha256=cal_sha,
         now_monotonic_s=100.1,
         policy=pol,
     )
     assert dec2.action == "apply_correction"
-    # Run 2 aimed +4..+6mm too +X and +8..+10mm too +Y -> wrist IBVS trims cleanly in (-X, -Y)!
-    assert dec2.delta_xyz_m[0] < -0.002 and dec2.delta_xyz_m[1] < -0.002
+    # Run 2 (c1->c2 waistfix) only grazed at 3.87% because rel_u=+341.5 was +81 px right of true center (+260.6, +75.2):
+    # with jaw_open_axis at roll=-15 deg, wrist IBVS trims cleanly in (+X, -Y) onto dead-center waist!
+    assert dec2.delta_xyz_m[0] > 0.004 and dec2.delta_xyz_m[1] < -0.002
 
     # 2. Run 1 off-target front miss caught BEFORE descending AND trimmed in (-X, +Y)!
     ls1 = json.loads((r1_dir / "live_session" / "receipt.json").read_text(encoding="utf-8"))
@@ -615,7 +624,7 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
         _orient_camera_frame("innomaker_312", fr1),
         observed_monotonic_s=100.0,
         dwell_elapsed_s=0.40,
-        expected_rel_uv=(350.8, 10.6),
+        expected_rel_uv=DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
     )
     assert obs1.abstention_reason is None
     fk1 = kin.fk(sr1["measured_deg"])
@@ -624,7 +633,7 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
         anchor_target_m=[-0.0450, 0.6540, 0.8230],
         current_target_m=[-0.0450, 0.6540, 0.8230],
         obs=obs1,
-        expected_rel_uv=(350.8, 10.6),
+        expected_rel_uv=DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
         jacobian_xy_m_per_px=j1,
         expected_calibration_sha256=cal_sha,
         now_monotonic_s=100.1,
@@ -632,7 +641,8 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
     )
     assert not gate1.ok and gate1.corridor_margin_px is not None and gate1.corridor_margin_px < 0.0
     assert dec1.action == "apply_correction"
-    assert dec1.delta_xyz_m[0] < -0.002 and dec1.delta_xyz_m[1] > 0.005
+    # Run 1 missed purely in front (-Y); with the physically anchored setpoint, wrist IBVS trims cleanly forward (+Y)!
+    assert abs(dec1.delta_xyz_m[0]) < 0.003 and dec1.delta_xyz_m[1] > 0.008
 
     # 3. Warm-lamp nighttime recall (phase8 03:33 AM) + post-lift wrist retention discrimination (N4)
     if p8_cb.is_dir() and p8_tel.is_file():
@@ -687,7 +697,7 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
             _orient_camera_frame("innomaker_312", fr_l0),
             observed_monotonic_s=100.0,
             dwell_elapsed_s=0.40,
-            expected_rel_uv=(350.8, 10.6),
+            expected_rel_uv=DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
         )
         assert obs_l0.abstention_reason is None
         assert obs_l0.jaw_moving_uv is not None
@@ -698,15 +708,15 @@ def test_step2_widened_dual_claw_detector_day_night_recall_and_retention() -> No
             anchor_target_m=[-0.04823, 0.65100, 0.8230],
             current_target_m=[-0.04823, 0.65100, 0.8230],
             obs=obs_l0,
-            expected_rel_uv=(350.8, 10.6),
+            expected_rel_uv=DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV,
             jacobian_xy_m_per_px=j_l0,
             expected_calibration_sha256=cal_sha,
             now_monotonic_s=100.1,
             policy=pol,
         )
         assert dec_l0.action == "apply_correction"
-        # Cleanly trims purely forward (+Y) onto c2 without sideways (-X) drift into d2 gap!
-        assert abs(dec_l0.delta_xyz_m[0]) < 0.0025 and dec_l0.delta_xyz_m[1] > 0.006
+        # Cleanly trims onto c2 in (+X, +Y) toward the physically anchored dead-center pocket (away from d2)!
+        assert dec_l0.delta_xyz_m[0] > 0.004 and dec_l0.delta_xyz_m[1] > 0.007
 
 
 def test_step3_zero_skew_brown_conrady_calibration_and_board_plane(tmp_path: Path) -> None:
@@ -974,3 +984,271 @@ def test_step4_aperture_band_and_in_place_benchmark_offline(tmp_path: Path) -> N
     assert res.grasp_aperture_class == "full_waist"
     assert res.return_displacement_mm is not None and res.return_displacement_mm < 1.0
     assert (tmp_path / "in_place_offline_run" / "in_place_benchmark_result.json").is_file()
+
+
+def test_vfr_extract_frame_nearest_host_s_matches_sequential_decode_on_1806() -> None:
+    """Regression test: VFR .mov decoding must be bit-identical to sequential decode (no POS_FRAMES drift)."""
+    r1806 = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "in_place_benchmark_c2_20261211_1806"
+    if not (r1806 / "live_session" / "receipt.json").is_file():
+        pytest.skip("Saved 18:06 physical run unavailable")
+    ls = json.loads((r1806 / "live_session" / "receipt.json").read_text(encoding="utf-8"))
+    cam_dir = Path(ls["camera_bundle"]) / "innomaker_312"
+    if not (cam_dir / "video.mov").is_file():
+        pytest.skip("Saved 18:06 innomaker_312 video unavailable")
+    rows = [
+        json.loads(ln)
+        for ln in (r1806 / "live_session" / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+        if ln.strip()
+    ]
+    sr = [r for r in rows if r.get("phase") == "descend_a1_hold"][-1]
+    frame, _, fidx = extract_frame_nearest_host_s(cam_dir, float(sr["host_monotonic_s"]))
+    assert frame is not None and fidx is not None and fidx > 500
+
+    # Independent sequential reference read
+    cap = cv2.VideoCapture(str(cam_dir / "video.mov"))
+    ref = None
+    for idx in range(fidx + 1):
+        ok, img = cap.read()
+        assert ok
+        if idx == fidx:
+            ref = img
+    cap.release()
+    assert ref is not None
+    assert int(np.max(np.abs(frame.astype(np.int16) - ref.astype(np.int16)))) == 0
+
+
+def test_physical_grasp_pocket_consistency_and_pre_close_gate_across_real_runs() -> None:
+    """Ground-truth invariant: constant-pitch setpoint + descent shift must hit real 9% grasp pocket,
+    and pre-close pocket gate must PASS T1/Phase8 (9%) while REJECTING 18:06 a0/a1 & 17:43 misses!"""
+    # 1. Closed-form physical consistency invariant (prevents biased SoM==FK regressions!)
+    predicted_desc_u = DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV[0] + DEFAULT_WRIST_CONSTANT_PITCH_DESCENT_SHIFT_UV[0]
+    predicted_desc_v = DEFAULT_WRIST_CONSTANT_PITCH_HOVER_REL_UV[1] + DEFAULT_WRIST_CONSTANT_PITCH_DESCENT_SHIFT_UV[1]
+    assert abs(predicted_desc_u - DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV[0]) <= 20.0
+    assert abs(predicted_desc_v - DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV[1]) <= 25.0
+
+    # 2. Real physical recordings replay: T1 (9.02%), Phase8 (8.96%), 17:43 (0.34%), 18:06 a0/a1 (0.34%)
+    p8_dir = Path("/Users/kelly/Developer/skill-bridge/runs/live-readonly-inspection-20261211/phase8_freeze_stall_pick_place")
+    t1_dir = STUDY_DIR / "trial_01_b0_p0_c1_to_c2_B_ff_on"
+    r1743 = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "in_place_benchmark_c2_20261211_1743"
+    r1806 = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "in_place_benchmark_c2_20261211_1806"
+    if not all(p.is_dir() for p in (p8_dir, t1_dir, r1743, r1806)):
+        pytest.skip("Saved real physical runs unavailable")
+
+    def _run_pre_close_replay(
+        run_dir: Path, pre_phase: str, desc_phase: str
+    ) -> tuple[Any, Any, dict[str, Any]]:
+        ls_dir = run_dir / "live_session" if (run_dir / "live_session").is_dir() else run_dir
+        rec = json.loads((ls_dir / "receipt.json").read_text(encoding="utf-8"))
+        bundle_s = rec.get("camera_bundle") or rec.get("camera_bundle_dir") or rec.get("capture", {}).get("bundle_dir")
+        bundle = Path(bundle_s)
+        if not bundle.is_dir():
+            bundle = Path("/Users/kelly/Developer/sim2claw") / bundle_s
+        rows = [
+            json.loads(ln)
+            for ln in (ls_dir / "telemetry.jsonl").read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        r_pre = [r for r in rows if r.get("phase") == pre_phase][-1]
+        r_desc = [r for r in rows if r.get("phase") == desc_phase][-1]
+        fr_pre, _, _ = extract_frame_nearest_host_s(bundle / "innomaker_312", float(r_pre["host_monotonic_s"]))
+        fr_desc, _, _ = extract_frame_nearest_host_s(bundle / "innomaker_312", float(r_desc["host_monotonic_s"]))
+        assert fr_pre is not None and fr_desc is not None
+        det_pre = detect_wrist_jaw_and_target(_orient_camera_frame("innomaker_312", fr_pre))
+        assert det_pre.jaw_fixed_uv is not None
+        obs_pc = detect_wrist_pre_close_pocket(
+            _orient_camera_frame("innomaker_312", fr_desc),
+            jaw_anchor_uv=det_pre.jaw_fixed_uv,
+            moving_jaw_anchor_uv=det_pre.jaw_moving_uv,
+            observed_monotonic_s=100.0,
+        )
+        gate_pc = evaluate_pre_close_pocket_gate(obs_pc, DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV)
+        return obs_pc, gate_pc, r_desc
+
+    obs_t1, gate_t1, _ = _run_pre_close_replay(t1_dir, "pre_grasp_a0_hold", "descend_a0_hold")
+    assert gate_t1.ok and gate_t1.status == "pocket_aligned_ready_to_close"
+    assert obs_t1.pinch_fill_fraction >= 0.85
+
+    obs_p8, gate_p8, _ = _run_pre_close_replay(p8_dir, "pre_grasp_a0_hold", "descend_a0_hold")
+    assert gate_p8.ok and gate_p8.status == "pocket_aligned_ready_to_close"
+    assert obs_p8.pinch_fill_fraction >= 0.65
+
+    obs_1743, gate_1743, _ = _run_pre_close_replay(r1743, "wrist_ibvs_dwell_a0_i2_hold", "descend_a0_hold")
+    assert not gate_1743.ok and gate_1743.status == "pocket_misaligned_retract"
+    assert obs_1743.pinch_fill_fraction < 0.35
+
+    kin = RobotKinematics(RECALIBRATED_FOLLOWER_PROFILE, calibration=load_calibration())
+    cal_sha = "ab6c661f20acfdc0a0e64337fc0838e444e4bd3e5471f9faa3250d512b9c583d"
+    for att, pre_ph, desc_ph in [
+        ("a0", "wrist_ibvs_dwell_a0_i2_hold", "descend_a0_hold"),
+        ("a1", "wrist_ibvs_dwell_a1_i1_hold", "descend_a1_hold"),
+    ]:
+        obs_pc, gate_pc, r_desc = _run_pre_close_replay(r1806, pre_ph, desc_ph)
+        assert not gate_pc.ok and gate_pc.status == "pocket_misaligned_retract", f"18:06 {att} must be caught!"
+        fk = kin.fk(r_desc["measured_deg"])
+        j_world = compute_jaw_frame_wrist_jacobian(fk["jaw_open_axis"][:2])
+        _, dec_pc = compute_pre_close_retract_decision(
+            anchor_target_m=[-0.04562, 0.65798, 0.8230],
+            current_target_m=[-0.04562, 0.65798, 0.8230],
+            obs=obs_pc,
+            expected_rel_uv=DEFAULT_WRIST_PRE_CLOSE_POCKET_REL_UV,
+            jacobian_xy_m_per_px=j_world,
+            expected_calibration_sha256=cal_sha,
+            now_monotonic_s=100.1,
+        )
+        assert dec_pc.action == "apply_correction"
+        # Independently confirmed by overhead metrology (+12.09 mm X): pre-close trim moves cleanly in (+X, +Y)!
+        assert dec_pc.delta_xyz_m[0] > 0.004 and dec_pc.delta_xyz_m[1] > 0.003
+
+
+def test_so101_adapter_pre_close_pocket_retract_trim_and_fail_closed_abstain(tmp_path: Path) -> None:
+    """Verify SO101PhysicalBenchAdapter retracts vertically on pre-close miss, trims + re-descends,
+    and abstains safely without ever commanding grasp_close when pocket remains misaligned."""
+    r1806 = SIM2CLAW_WT / "runs" / "physical_ab_20261211" / "in_place_benchmark_c2_20261211_1806"
+    p8_dir = Path("/Users/kelly/Developer/skill-bridge/runs/live-readonly-inspection-20261211/phase8_freeze_stall_pick_place")
+    if not (SO101_WORKCELL.is_file() and BENCH_CAM_CAL.is_file() and (r1806 / "live_session" / "receipt.json").is_file() and p8_dir.is_dir()):
+        pytest.skip("Saved workcell or 18:06/Phase8 recordings unavailable")
+
+    ls1806 = json.loads((r1806 / "live_session" / "receipt.json").read_text(encoding="utf-8"))
+    rows1806 = [json.loads(ln) for ln in (r1806 / "live_session" / "telemetry.jsonl").read_text().splitlines() if ln.strip()]
+    fr_pre_1806, _, _ = extract_frame_nearest_host_s(
+        Path(ls1806["camera_bundle"]) / "innomaker_312",
+        float([r for r in rows1806 if r.get("phase") == "wrist_ibvs_dwell_a1_i1_hold"][-1]["host_monotonic_s"]),
+    )
+    fr_miss_1806, _, _ = extract_frame_nearest_host_s(
+        Path(ls1806["camera_bundle"]) / "innomaker_312",
+        float([r for r in rows1806 if r.get("phase") == "descend_a1_hold"][-1]["host_monotonic_s"]),
+    )
+    rec_p8 = json.loads((p8_dir / "receipt.json").read_text(encoding="utf-8"))
+    b_p8 = Path(rec_p8["camera_bundle"]) if Path(rec_p8["camera_bundle"]).is_dir() else Path("/Users/kelly/Developer/sim2claw") / rec_p8["camera_bundle"]
+    rows_p8 = [json.loads(ln) for ln in (p8_dir / "telemetry.jsonl").read_text().splitlines() if ln.strip()]
+    fr_ok_p8, _, _ = extract_frame_nearest_host_s(
+        b_p8 / "innomaker_312",
+        float([r for r in rows_p8 if r.get("phase") == "descend_a0_hold"][-1]["host_monotonic_s"]),
+    )
+    assert fr_pre_1806 is not None and fr_miss_1806 is not None and fr_ok_p8 is not None
+    # Shift Phase8 frame vertically by -7 px / horizontally -30 px to share 18:06's fixed-jaw anchor (651, 524) vs Phase8 (681, 531)
+    M_align = np.float32([[1.0, 0.0, -30.0], [0.0, 1.0, -7.0]])
+    fr_ok_aligned = cv2.warpAffine(fr_ok_p8, M_align, (fr_ok_p8.shape[1], fr_ok_p8.shape[0]))
+
+    kin = RobotKinematics(RECALIBRATED_FOLLOWER_PROFILE, calibration=load_calibration())
+    so101_wc = json.loads(SO101_WORKCELL.read_text(encoding="utf-8"))
+    now = datetime.now(UTC)
+    auth = PhysicalExecutionAuthorization(
+        authorization_id="test-pre-close-gate",
+        operator_id="unit_test",
+        operator_ready=True,
+        reviewed_gateway_schema=GATEWAY_SCHEMA,
+        allowed_workcell_sha256=so101_wc["workcell_sha256"],
+        issued_utc=now.isoformat().replace("+00:00", "Z"),
+        expires_utc=(now + timedelta(minutes=10)).isoformat().replace("+00:00", "Z"),
+        max_trials=2,
+    )
+
+    def _make_mock_session_cls(pre_close_frames: list[np.ndarray]) -> tuple[type[Any], list[str]]:
+        moved_labels: list[str] = []
+
+        class _Sess:
+            def __init__(self, *args: Any, **kwargs: Any) -> None:
+                del args, kwargs
+                self.kin = kin
+                self.record_cameras = True
+                self.measured_deg = [-0.5, -101.0, 88.0, -95.0, -75.0, 2.0]
+                self.latched_grip_pct: float | None = None
+                self.servo_events: list[dict[str, Any]] = []
+                self.errors: list[str] = []
+                self._pc_idx = 0
+                self._in_pre_close = False
+                self.receipt: dict[str, Any] = {
+                    "passed": True,
+                    "errors": [],
+                    "use_sysid_v2_active": True,
+                    "tracking_summary": {"arm5_rmse_deg": 0.4, "duration_s": 12.0},
+                    "after_passive": {"all_six_torque_off": True},
+                }
+
+            def __enter__(self) -> "_Sess":
+                return self
+
+            def __exit__(self, *args: Any) -> None:
+                return None
+
+            def move_to(self, label: str, target_deg: Any = None, **kwargs: Any) -> dict[str, Any]:
+                moved_labels.append(label)
+                if label.startswith("pre_close_dwell"):
+                    self._in_pre_close = True
+                elif label.startswith("wrist_ibvs_dwell"):
+                    self._in_pre_close = False
+                if target_deg is not None:
+                    self.measured_deg = list(target_deg)
+                    if label.startswith("grasp_close"):
+                        self.measured_deg[5] = 9.05
+                        self.latched_grip_pct = 7.10
+                return {
+                    "measured_deg": list(self.measured_deg),
+                    "latched_grip_pct": self.latched_grip_pct,
+                    "grip_event": None,
+                }
+
+            def move_waypoints(self, label: str, waypoints: Any, **kwargs: Any) -> dict[str, Any]:
+                return self.move_to(label, waypoints[-1].target_deg, **kwargs)
+
+            def snapshot_live(self, cams: Any = None, **kwargs: Any) -> dict[str, Any]:
+                del cams, kwargs
+                if self._in_pre_close:
+                    img = pre_close_frames[min(self._pc_idx, len(pre_close_frames) - 1)]
+                    self._pc_idx += 1
+                else:
+                    img = fr_pre_1806
+                return {"innomaker_312": {"image": img.copy(), "host_monotonic_s": time.monotonic()}}
+
+        return _Sess, moved_labels
+
+    # Case A: Perturbed hint -> hover IBVS trims toward c2 -> first descend sees 18:06 miss ->
+    # retracts vertically -> trims +7.2mm cleanly -> re-descends -> passes pre-close -> grasps!
+    sess_ok_cls, labels_ok = _make_mock_session_cls([fr_miss_1806, fr_ok_aligned])
+    req = PickPlaceTaskRequest(
+        task_id="test_pc_retract_recover",
+        object_id="pawn_target",
+        pick_pose_hint_m=(-0.0560, 0.6480, 0.8230),
+        place_pose_target_m=(-0.0435, 0.6570, 0.8230),
+        allow_visual_servo=True,
+        max_visual_servo_iters=1,
+        max_grasp_retries=0,
+    )
+    adapter_ok = SO101PhysicalBenchAdapter(
+        out_dir=tmp_path / "pc_recover",
+        workcell_path=SO101_WORKCELL,
+        cam_cal_path=BENCH_CAM_CAL,
+        enable_wrist_ibvs=True,
+        enable_pre_close_pocket_gate=True,
+        pre_close_pocket_policy=WristPreClosePocketPolicy(max_retracks=1),
+        session_factory=sess_ok_cls,
+    )
+    receipt_ok = ActionHarnessRunner().run(adapter_ok, req, out_dir=tmp_path / "pc_recover", physical_auth=auth)
+    assert "pre_close_retract_a0_c0" in labels_ok
+    assert "pre_close_trim_a0_c0" in labels_ok
+    assert "descend_a0_pc1" in labels_ok
+    assert "grasp_close_a0" in labels_ok
+    assert labels_ok.index("pre_close_retract_a0_c0") < labels_ok.index("grasp_close_a0")
+    assert receipt_ok.metrics.grasp_succeeded is True
+    assert (tmp_path / "pc_recover" / "pre_close_pocket_a0_c0.jpg").is_file()
+    assert (tmp_path / "pc_recover" / "pre_close_pocket_a0_c1.jpg").is_file()
+
+    # Case B: Both descends remain misaligned -> NEVER closes jaws on empty air; retracts & abstains safely!
+    sess_bad_cls, labels_bad = _make_mock_session_cls([fr_miss_1806, fr_miss_1806])
+    adapter_bad = SO101PhysicalBenchAdapter(
+        out_dir=tmp_path / "pc_abstain",
+        workcell_path=SO101_WORKCELL,
+        cam_cal_path=BENCH_CAM_CAL,
+        enable_wrist_ibvs=True,
+        enable_pre_close_pocket_gate=True,
+        pre_close_pocket_policy=WristPreClosePocketPolicy(max_retracks=1),
+        session_factory=sess_bad_cls,
+    )
+    receipt_bad = ActionHarnessRunner().run(adapter_bad, req, out_dir=tmp_path / "pc_abstain", physical_auth=auth)
+    assert "pre_close_retract_a0_c0" in labels_bad
+    assert "pre_close_retract_a0_c1" in labels_bad
+    assert "grasp_close_a0" not in labels_bad  # NEVER closed blindly on empty air!
+    assert adapter_bad._at_board_level is False
+    assert receipt_bad.metrics.grasp_succeeded is False
+    assert any(p.failure_code == "pre_close_pocket_misaligned" for p in receipt_bad.phases)

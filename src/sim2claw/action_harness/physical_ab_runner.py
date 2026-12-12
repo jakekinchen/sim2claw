@@ -842,6 +842,11 @@ def run_physical_in_place_benchmark(
             "authorization_id": physical_auth.authorization_id,
             "grasp_aperture_info": adapter._last_grasp_aperture_info,
             "wrist_retention": None if wrist_ret is None else wrist_ret.to_json(),
+            "pre_close_pocket_gate": (
+                None
+                if adapter._last_pre_close_pocket_gate is None
+                else adapter._last_pre_close_pocket_gate.to_json()
+            ),
             "camera_bundle": live_rec.get("camera_bundle"),
             "timeline_image": live_rec.get("timeline_image"),
         },
