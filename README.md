@@ -349,6 +349,24 @@ Do not run physical replay from this README. Complete the workcell-clear and
 registration procedure in
 [`VISUALIZATION_STUDIO.md`](./docs/VISUALIZATION_STUDIO.md) first.
 
+### Direct control from an agent script
+
+Import `read_joints` or `run_controller` from `sim2claw.agent_control` in the
+project's Python environment. `read_joints()` reads six raw encoder positions,
+retained goals, and torque bits on the physical follower. For powered control,
+call `run_controller(callback, duration_s=...)`. Startup checks that every
+stored servo target is within six encoder counts of the measured pose and
+inside the calibrated range, then verifies the hold as all six joints engage. The callback receives elapsed seconds and measured joint
+positions at 20 Hz. Return a dictionary of absolute targets, using degrees for
+the five arm joints and 0–100 for the gripper. Omitted joints retain their last
+targets. Return `None` to end the session and release torque. The gateway limits
+the commanded rate and checks tracking and the modeled workcell along the way.
+
+This local API takes agent-written targets directly through the gateway and
+requires no per-program review files or physical leader. A powered session
+requires a clear, supported arm and an operator at the cutoff. Keep the
+callback short. A missed callback deadline ends the hardware session.
+
 ## Known limitations and next gates
 
 - The D405 stream works, but its observed wrist pose points the optical axis

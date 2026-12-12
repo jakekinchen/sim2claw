@@ -107,6 +107,7 @@
                 <a class="grasp-gallery-shortcut" href="#/tasks/physical_pawn_episode_library_v1">Episode library</a>
                 <a class="grasp-gallery-shortcut" href="#/tasks/pawn_bg_ranked_grasp_v3">Top 7 grasp replays</a>
                 <a class="grasp-gallery-shortcut" href="/visible-divergence.html">Physical ↔ physics</a>
+                <a class="grasp-gallery-shortcut" href="/pendant.html">Robot pendant</a>
                 <div class="recording-feed-switch" id="recording-feed-switch" hidden aria-label="Recorded camera feed"></div>
                 <div class="replay-mode-switch" id="replay-mode-switch" hidden aria-label="Replay view">
                   <button type="button" data-replay-mode="recorded" aria-pressed="false">Reality</button>
@@ -187,6 +188,28 @@
 
               <button class="speed-button" id="speed-toggle" type="button" aria-label="Change replay speed">1×</button>
             </div>
+
+            <section class="fk-topview-dock" id="fk-topview-dock" hidden aria-label="MuJoCo FK orthographic top-view and side-elevation tracks">
+              <header class="fk-topview-head">
+                <div class="fk-topview-title">
+                  <b>FK trajectory tracks</b>
+                  <span class="fk-topview-badge">MuJoCo FK projection · not physical mocap</span>
+                </div>
+                <div class="fk-topview-actions">
+                  <span class="fk-topview-ramp" aria-hidden="true">base <i></i> tip</span>
+                  <button class="fk-topview-toggle" id="fk-topview-toggle" type="button" aria-expanded="true">Hide</button>
+                </div>
+              </header>
+              <div class="fk-topview-body" id="fk-topview-body">
+                <canvas id="fk-topview-canvas" aria-label="Orthographic top view X-Y and side elevation X-Z of MuJoCo arm chain and moving piece"></canvas>
+                <aside class="fk-topview-hud" aria-live="polite">
+                  <div><small>Gripper FK (mm)</small><strong id="fk-hud-gripper">—</strong></div>
+                  <div><small>Moving piece</small><strong id="fk-hud-piece">—</strong></div>
+                  <div><small>Piece ΔXY / ΔZ</small><strong id="fk-hud-piece-delta">—</strong></div>
+                  <div><small>Active contacts</small><strong id="fk-hud-contacts">0</strong></div>
+                </aside>
+              </div>
+            </section>
 
             <div class="metric-strip" id="metric-strip" aria-label="Selected evaluator metrics"></div>
             <button class="mobile-browser-toggle" id="mobile-browser-toggle" type="button" aria-controls="browser-rail" aria-expanded="false">

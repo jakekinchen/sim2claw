@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -30,6 +31,20 @@ EXPECTED_MEASURED_CLOSEOUT_SCHEMA = (
 )
 EXPECTED_MEASURED_RECEIPT_SCHEMA = (
     "sim2claw.observable_registration_measured_state_visual_twin_receipt.v1"
+)
+EXPECTED_MEASURED_TRACE_SCHEMA = (
+    "sim2claw.observable_registration_measured_state_visual_twin_trace.v1"
+)
+EXPECTED_MEASURED_CURVES_SCHEMA = (
+    "sim2claw.observable_registration_measured_state_visual_twin_curves.v1"
+)
+DEFAULT_JOINT_ORDER = (
+    "shoulder_pan",
+    "shoulder_lift",
+    "elbow_flex",
+    "wrist_flex",
+    "wrist_roll",
+    "gripper",
 )
 
 
@@ -70,6 +85,200 @@ def _verified_file(
             f"visible-divergence artifact is outside the repository: {relative_name}"
         )
     return path
+
+
+def _build_verified_diagnostics(
+    *,
+    repo_root: Path,
+    output_root: Path,
+    outputs: dict[str, Any],
+    trajectory: dict[str, Any],
+    result: dict[str, Any],
+    pawn_motion: int,
+    physical_lift: int,
+    expected_frame_count: int,
+) -> dict[str, Any]:
+    """Hash-verify per-sample trace/curves and project measured joint residuals + FK pawn path."""
+    contact_interval = [
+        int(v) for v in (result.get("physical_contact_interval_samples") or [228, 232])
+    ]
+    lift_interval = [
+        int(v) for v in (result.get("physical_lift_interval_samples") or [physical_lift, physical_lift])
+    ]
+    phase_windows = [
+        {
+            "id": "physical_contact",
+            "label": "Physical contact",
+            "samples": contact_interval,
+            "tone": "contact",
+        },
+        {
+            "id": "causal_split",
+            "label": "Sim motion → physical lift",
+            "samples": [pawn_motion, physical_lift],
+            "tone": "divergence",
+        },
+        {
+            "id": "physical_lift",
+            "label": "Physical lift",
+            "samples": lift_interval,
+            "tone": "lift",
+        },
+    ]
+
+    trace_rel = str(outputs.get("trace_path") or "")
+    trace_sha = str(outputs.get("trace_sha256") or "")
+    if not trace_rel or not trace_sha:
+        return {
+            "available": False,
+            "reason": "Receipt does not bind per-sample trace.json",
+            "phase_windows": phase_windows,
+            "simulation_fk_only": True,
+            "physical_mocap": False,
+        }
+
+    trace_path = _verified_file(
+        repo_root=repo_root,
+        output_root=output_root,
+        relative_name=trace_rel,
+        expected_sha256=trace_sha,
+    )
+    trace_doc = _json(trace_path)
+    if trace_doc.get("schema_version") != EXPECTED_MEASURED_TRACE_SCHEMA:
+        raise VisibleDivergenceStudioError("OR34 trace schema does not verify")
+    rows = trace_doc.get("rows")
+    if not isinstance(rows, list) or len(rows) != expected_frame_count:
+        raise VisibleDivergenceStudioError(
+            "OR34 trace sample count does not match canonical timeline"
+        )
+
+    joint_order_raw = trajectory.get("joint_order")
+    joint_names = (
+        [str(name) for name in joint_order_raw]
+        if isinstance(joint_order_raw, list) and len(joint_order_raw) == 6
+        else list(DEFAULT_JOINT_ORDER)
+    )
+    n_joints = len(joint_names)
+
+    sample_times_s: list[float] = []
+    per_joint_residuals: list[list[float]] = [[] for _ in range(n_joints)]
+    joint_rms_deg: list[float] = []
+    sim_pawn_xyz_mm: list[list[float]] = []
+    sim_pawn_tilt_deg: list[float] = []
+
+    sq_sum_all = 0.0
+    sq_sum_per_joint = [0.0] * n_joints
+    sum_per_joint = [0.0] * n_joints
+    max_abs_joint_deg = 0.0
+
+    for row in rows:
+        if not isinstance(row, dict):
+            raise VisibleDivergenceStudioError("OR34 trace row is malformed")
+        measured = row.get("raw_measured_physical")
+        identified = row.get("identified_applied_physical")
+        pawn_pos = row.get("selected_pawn_position_m")
+        if (
+            not isinstance(measured, list)
+            or not isinstance(identified, list)
+            or len(measured) != n_joints
+            or len(identified) != n_joints
+            or not isinstance(pawn_pos, list)
+            or len(pawn_pos) != 3
+        ):
+            raise VisibleDivergenceStudioError(
+                "OR34 trace row is missing verified joint or pawn fields"
+            )
+        sample_times_s.append(round(float(row.get("source_timestamp_seconds") or 0.0), 4))
+        row_sq = 0.0
+        for ji in range(n_joints):
+            diff = float(identified[ji]) - float(measured[ji])
+            per_joint_residuals[ji].append(round(diff, 3))
+            sq = diff * diff
+            row_sq += sq
+            sq_sum_all += sq
+            sq_sum_per_joint[ji] += sq
+            sum_per_joint[ji] += diff
+            if abs(diff) > max_abs_joint_deg:
+                max_abs_joint_deg = abs(diff)
+        joint_rms_deg.append(round(math.sqrt(row_sq / n_joints), 3))
+        sim_pawn_xyz_mm.append(
+            [
+                round(float(pawn_pos[0]) * 1000.0, 2),
+                round(float(pawn_pos[1]) * 1000.0, 2),
+                round(float(pawn_pos[2]) * 1000.0, 2),
+            ]
+        )
+        sim_pawn_tilt_deg.append(round(float(row.get("selected_pawn_tilt_degrees") or 0.0), 2))
+
+    count = len(rows)
+    clip_joint_rms_deg = math.sqrt(sq_sum_all / (count * n_joints))
+    clip_sample_rms_max_deg = max(joint_rms_deg) if joint_rms_deg else 0.0
+
+    motion_energy_residual: list[float | None] | None = None
+    motion_energy_threshold: float | None = None
+    curves_rel = str(outputs.get("motion_curves_path") or "")
+    curves_sha = str(outputs.get("motion_curves_sha256") or "")
+    if curves_rel and curves_sha:
+        curves_path = _verified_file(
+            repo_root=repo_root,
+            output_root=output_root,
+            relative_name=curves_rel,
+            expected_sha256=curves_sha,
+        )
+        curves_doc = _json(curves_path)
+        if curves_doc.get("schema_version") != EXPECTED_MEASURED_CURVES_SCHEMA:
+            raise VisibleDivergenceStudioError("OR34 motion curves schema does not verify")
+        c_rows = curves_doc.get("rows")
+        if not isinstance(c_rows, list) or len(c_rows) != expected_frame_count:
+            raise VisibleDivergenceStudioError(
+                "OR34 motion curves sample count does not match canonical timeline"
+            )
+        motion_energy_residual = [
+            (
+                None
+                if r.get("affine_motion_energy_residual") is None
+                else round(float(r["affine_motion_energy_residual"]), 5)
+            )
+            for r in c_rows
+        ]
+        first_thr = c_rows[0].get("motion_energy_residual_threshold") if c_rows else None
+        motion_energy_threshold = float(first_thr) if first_thr is not None else None
+
+    return {
+        "available": True,
+        "trace_sha256": trace_sha,
+        "simulation_fk_only": True,
+        "physical_mocap": False,
+        "residual_definition": "identified_applied_minus_raw_measured_degrees",
+        "joint_names": joint_names,
+        "sample_times_s": sample_times_s,
+        "signed_joint_residuals_deg": per_joint_residuals,
+        "joint_rms_deg": joint_rms_deg,
+        "summary": {
+            "clip_joint_rms_deg": round(clip_joint_rms_deg, 3),
+            "clip_sample_rms_max_deg": round(clip_sample_rms_max_deg, 3),
+            "clip_max_abs_joint_deg": round(max_abs_joint_deg, 3),
+            "per_joint_clip_rms_deg": [
+                round(math.sqrt(sq / count), 3) for sq in sq_sum_per_joint
+            ],
+            "per_joint_clip_bias_deg": [
+                round(s / count, 3) for s in sum_per_joint
+            ],
+            "end_effector_rms_mm": round(
+                float(trajectory.get("identified_minus_measured_end_effector_rms_mm") or 0.0),
+                3,
+            ),
+            "end_effector_p95_mm": round(
+                float(trajectory.get("identified_minus_measured_end_effector_p95_mm") or 0.0),
+                3,
+            ),
+        },
+        "sim_pawn_xyz_mm": sim_pawn_xyz_mm,
+        "sim_pawn_tilt_deg": sim_pawn_tilt_deg,
+        "phase_windows": phase_windows,
+        "motion_energy_residual": motion_energy_residual,
+        "motion_energy_threshold": motion_energy_threshold,
+    }
 
 
 def _with_measured_state_variant(
@@ -189,10 +398,21 @@ def _with_measured_state_variant(
             "tone": "contact",
         },
     ]
+    diagnostics = _build_verified_diagnostics(
+        repo_root=repo_root,
+        output_root=output_root,
+        outputs=outputs,
+        trajectory=trajectory,
+        result=result,
+        pawn_motion=pawn_motion,
+        physical_lift=physical_lift,
+        expected_frame_count=531,
+    )
     baseline_variant = {
         "id": "identified_plant",
         "label": "Identified plant",
         "subtitle": "Gateway commands → fitted effective plant",
+        "proof_badge": "Identified-plant command replay · display-warped diagnostic",
         "artifact_sha256": baseline["artifact_sha256"],
         "simulator": baseline["media"]["simulator"],
         "markers": baseline["markers"],
@@ -205,6 +425,7 @@ def _with_measured_state_variant(
         "id": "measured_state",
         "label": "Raw measured state",
         "subtitle": "531 follower readings → natural MuJoCo object",
+        "proof_badge": "Observation-conditioned FK mirror · display-warped diagnostic",
         "artifact_sha256": receipt["artifact_sha256"],
         "simulator": measured_media["simulator"],
         "markers": measured_markers,
@@ -229,6 +450,7 @@ def _with_measured_state_variant(
             "identified_plant": baseline_variant,
         },
         "trajectory_comparison": trajectory,
+        "diagnostics": diagnostics,
         "observation_conditioned": True,
         "action_only_transfer": False,
     }

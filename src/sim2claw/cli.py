@@ -197,6 +197,14 @@ def build_parser() -> argparse.ArgumentParser:
             "disabled by default and incompatible with --read-only"
         ),
     )
+    studio.add_argument(
+        "--enable-physical-pendant",
+        action="store_true",
+        help=(
+            "explicitly expose the deadman-gated physical Pendant executor on loopback; "
+            "disabled by default and incompatible with --read-only"
+        ),
+    )
     real_to_sim = subparsers.add_parser(
         "real-to-sim-transfer",
         help=(
@@ -1513,6 +1521,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             open_browser=not args.no_open,
             read_only=args.read_only,
             enable_physical_demo=args.enable_physical_demo,
+            enable_physical_pendant=args.enable_physical_pendant,
         )
         return 0
     if args.command == "real-to-sim-transfer":

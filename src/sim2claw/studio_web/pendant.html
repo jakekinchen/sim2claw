@@ -1,0 +1,550 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="theme-color" content="#f2f4f2">
+    <title>Pendant — sim2claw</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/branding/logo-mark.svg">
+    <link rel="stylesheet" href="/pendant.css">
+  </head>
+  <body>
+    <main class="pendant-shell" id="pendant-shell">
+      <!-- Live Camera Panel (supports Side-by-Side Split Bench view or compact floating PiP) -->
+      <section class="pip-card is-split" id="pip-card" hidden aria-label="Live workcell camera feeds">
+        <header class="pip-dock-head">
+          <div class="pip-dock-title">
+            <strong>Physical cameras</strong>
+          </div>
+          <div class="pip-head-actions">
+            <div class="pip-layout-switch" role="group" aria-label="Camera layout">
+              <button type="button" id="pip-mode-single" class="is-active" title="Single camera view">1-up</button>
+              <button type="button" id="pip-mode-grid" title="All cameras stacked">All</button>
+            </div>
+            <button class="pip-util-btn" id="pip-dock-toggle" type="button" title="Toggle split dock vs floating bubble">PiP</button>
+            <button class="pip-close" id="pip-close-btn" type="button" aria-label="Close camera preview">×</button>
+          </div>
+        </header>
+
+        <div class="pip-media" id="pip-single-wrap">
+          <img id="pip-stream" alt="Live camera display preview">
+          <div class="pip-empty" id="pip-empty">
+            <span id="pip-empty-text">Connecting camera stream…</span>
+          </div>
+          <div class="pip-top-bar">
+            <div class="pip-switch" role="group" aria-label="Camera source">
+              <button type="button" data-pip-cam="logitech-overhead" class="is-active">C922</button>
+              <button type="button" data-pip-cam="logitech-workspace">Wide</button>
+              <button type="button" data-pip-cam="d405-wrist">D405</button>
+            </div>
+          </div>
+          <span class="pip-caption">Display preview · uncalibrated</span>
+        </div>
+
+        <div class="pip-grid" id="pip-grid" hidden aria-label="All workcell camera streams">
+          <figure class="pip-grid-tile" data-grid-cam="logitech-overhead">
+            <img data-grid-img="logitech-overhead" alt="C922 overhead display preview">
+            <div class="pip-tile-empty" data-grid-empty="logitech-overhead">C922 unavailable</div>
+            <figcaption>C922 Overhead · uncalibrated</figcaption>
+          </figure>
+          <figure class="pip-grid-tile" data-grid-cam="logitech-workspace">
+            <img data-grid-img="logitech-workspace" alt="Wide side display preview">
+            <div class="pip-tile-empty" data-grid-empty="logitech-workspace">Wide unavailable</div>
+            <figcaption>Wide Side · uncalibrated</figcaption>
+          </figure>
+          <figure class="pip-grid-tile" data-grid-cam="d405-wrist">
+            <img data-grid-img="d405-wrist" alt="D405 wrist display preview">
+            <div class="pip-tile-empty" data-grid-empty="d405-wrist">D405 unavailable</div>
+            <figcaption>D405 Wrist · uncalibrated</figcaption>
+          </figure>
+        </div>
+
+        <footer class="pip-dock-foot">
+          <span id="pip-foot-note">Display preview · uncalibrated · 10 fps loopback MJPEG</span>
+        </footer>
+      </section>
+
+      <!-- Main 3D Workcell Viewport + Floating Chrome -->
+      <div class="stage-shell" id="stage-shell">
+        <div class="stage-viewport" id="stage-viewport">
+          <canvas id="pendant-canvas" aria-label="Interactive 3D SO-101 robot pendant stage"></canvas>
+        </div>
+
+        <!-- Top-left bar: Studio exit, Live Mirror toggle, Cameras split toggle, Camera viewpoint -->
+        <div class="top-left-bar">
+          <a class="icon-circle" href="/#/replay" aria-label="Back to sim2claw Studio" title="Back to sim2claw Studio">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+              <path d="M18 6 6 18M6 6l12 12"/>
+            </svg>
+          </a>
+          <button class="mode-chip" id="authority-chip" type="button" aria-pressed="false" title="Toggle read-only live encoder mirror (zero servo writes)">
+            <i class="mode-dot" aria-hidden="true"></i>
+            <span id="authority-chip-label">SO-101 · Simulation</span>
+          </button>
+          <button class="mode-chip" id="top-cameras-btn" type="button" aria-pressed="false" title="Open side-by-side live workcell cameras">
+            <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <rect x="3" y="5" width="18" height="14" rx="2.5"/>
+              <circle cx="12" cy="12" r="3"/>
+            </svg>
+            <span id="top-cameras-label">Cameras</span>
+          </button>
+          <button class="mode-chip" id="top-view-btn" type="button" title="Cycle 3D camera viewpoint (Bench / Overhead / Side / TCP)">
+            <span id="top-view-label">View · Bench</span>
+          </button>
+          <button class="estop-pill" id="estop-btn" type="button" hidden title="Emergency stop and immediately release torque on all 6 servos (Esc)">
+            <span>E-STOP</span>
+          </button>
+          <div class="pose-legend-row" id="pose-legend" hidden>
+            <div class="pose-legend">
+              <span id="pose-legend-arm">Solid arm · measured pose</span>
+              <span id="pose-legend-ghost">Ghost arm · preview target</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Subtle transient toast for camera / action feedback -->
+        <div class="stage-toast" id="stage-toast" role="status" aria-live="polite" hidden></div>
+
+        <!-- Top-right floating control card (defaults to Move / Target Planner) -->
+        <aside class="floating-card" id="guided-card" aria-live="polite">
+          <div class="safety-chip" id="safety-warning-chip" hidden role="status"></div>
+
+          <!-- Move view: End-Effector Target Planner + SyncRoute Verification + Joint Jog -->
+          <section class="card-pane" data-pane="move" id="pane-move">
+            <header class="card-head">
+              <h1>Move gripper</h1>
+              <div class="segmented" role="tablist" aria-label="Move space">
+                <button class="is-active" data-move-space="cartesian" type="button" role="tab" aria-selected="true">Drag</button>
+                <button data-move-space="joints" type="button" role="tab" aria-selected="false">Joints</button>
+              </div>
+            </header>
+            <div class="pendant-entry" id="pendant-viewer-entry" hidden>
+              <span><strong>Viewer mode</strong><br>Dragging previews the target.</span>
+              <a class="pill-btn pill-secondary" id="pendant-operator-link" href="/operator" hidden>Open live control</a>
+            </div>
+            <div class="pendant-entry" id="pendant-operator-entry" hidden>
+              <span><strong>Live control</strong><br>Unlock, check the bench, then arm drag.</span>
+              <a class="pill-btn pill-secondary" href="/">Back to viewer</a>
+            </div>
+
+            <div class="move-body" id="move-cartesian-body">
+              <p class="card-sub" id="move-target-help">Drag the orange handle. Scroll to lift or lower. Drag empty space to orbit.</p>
+
+              <div class="drag-plane" role="group" aria-label="Drag direction">
+                <button type="button" data-plane="board" aria-pressed="true">Board</button>
+                <button type="button" data-plane="height" aria-pressed="false">Height</button>
+                <button type="button" data-plane="screen" aria-pressed="false">Screen</button>
+              </div>
+              <div id="drag-feedback" role="status">
+                <span id="drag-message">Grab the orange handle</span>
+                <span id="height-value"></span>
+              </div>
+              <button type="button" id="ready-preview" class="pill-btn pill-secondary" hidden>Get Ready · Preview posture</button>
+              <div class="axis-jog-list">
+                <div class="wrist-jog-row">
+                  <span>Wrist</span>
+                  <div class="jog-pair">
+                    <button type="button" data-wrist-rot="pitch" data-wrist-deg="-8">P−</button>
+                    <button type="button" data-wrist-rot="pitch" data-wrist-deg="8">P+</button>
+                    <button type="button" data-wrist-rot="roll" data-wrist-deg="-12">R−</button>
+                    <button type="button" data-wrist-rot="roll" data-wrist-deg="12">R+</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="gripper-row">
+                <span>Gripper</span>
+                <input id="gripper-slider" type="range" min="0" max="100" value="32" aria-label="Gripper opening percent">
+                <output id="gripper-pct">32%</output>
+              </div>
+
+              <details class="fine-control" id="precision">
+                <summary>Precision controls</summary>
+                <div class="fine-content">
+              <!-- Direct World XYZ Target Form -->
+              <form class="xyz-target-form" id="xyz-target-form" autocomplete="off">
+                <label class="xyz-field">
+                  <span class="axis-tag axis-x">X</span>
+                  <input id="target-x-input" type="number" step="any" aria-label="Target X in millimeters">
+                </label>
+                <label class="xyz-field">
+                  <span class="axis-tag axis-y">Y</span>
+                  <input id="target-y-input" type="number" step="any" aria-label="Target Y in millimeters">
+                </label>
+                <label class="xyz-field">
+                  <span class="axis-tag axis-z">Z</span>
+                  <input id="target-z-input" type="number" step="any" aria-label="Target Z in millimeters">
+                </label>
+                <button class="xyz-solve-btn" id="target-solve-btn" type="submit" title="Solve IK & run SyncRoute check">Solve</button>
+              </form>
+
+              <!-- Board Square / Preset Quick Target -->
+              <div class="preset-row">
+                <select id="target-preset-select" aria-label="Quick workcell target or chessboard square">
+                  <option value="">Jump to preset / square…</option>
+                </select>
+                <select id="hover-height-select" aria-label="Board click hover height">
+                  <option value="0.045" selected>+45 mm</option>
+                  <option value="0.065">+65 mm</option>
+                  <option value="0.095">+95 mm</option>
+                </select>
+              </div>
+
+              <!-- Frame / Step / Approach Controls -->
+              <div class="control-strip">
+                <div class="mini-seg" role="group" aria-label="Coordinate frame">
+                  <button type="button" data-gizmo-frame="world" class="is-active">World</button>
+                  <button type="button" data-gizmo-frame="tool">Tool</button>
+                </div>
+                <div class="mini-seg" role="group" aria-label="Jog step size">
+                  <button type="button" data-step-mm="2">2</button>
+                  <button type="button" data-step-mm="10" class="is-active">10</button>
+                  <button type="button" data-step-mm="25">25</button>
+                </div>
+                <div class="mini-seg" role="group" aria-label="Wrist orientation mode">
+                  <button type="button" data-approach-mode="preserve" class="is-active" title="Preserve current jaw pointing direction">Keep</button>
+                  <button type="button" data-approach-mode="downward" title="Bias jaw downward toward table">Down</button>
+                  <button type="button" data-approach-mode="free" title="Position-only IK">Free</button>
+                </div>
+              </div>
+
+              <!-- Axis Jog Rows -->
+              <div class="axis-jog-list">
+                <div class="axis-jog-row">
+                  <span class="axis-pill axis-x">X</span>
+                  <output id="tcp-x-val">—</output>
+                  <div class="jog-pair">
+                    <button type="button" data-jog-axis="0" data-jog-sign="-1">−10</button>
+                    <button type="button" data-jog-axis="0" data-jog-sign="1">+10</button>
+                  </div>
+                </div>
+                <div class="axis-jog-row">
+                  <span class="axis-pill axis-y">Y</span>
+                  <output id="tcp-y-val">—</output>
+                  <div class="jog-pair">
+                    <button type="button" data-jog-axis="1" data-jog-sign="-1">−10</button>
+                    <button type="button" data-jog-axis="1" data-jog-sign="1">+10</button>
+                  </div>
+                </div>
+                <div class="axis-jog-row">
+                  <span class="axis-pill axis-z">Z</span>
+                  <output id="tcp-z-val">—</output>
+                  <div class="jog-pair">
+                    <button type="button" data-jog-axis="2" data-jog-sign="-1">−10</button>
+                    <button type="button" data-jog-axis="2" data-jog-sign="1">+10</button>
+                  </div>
+                </div>
+                </div></div>
+              </details>
+              <details class="fine-control">
+                <summary>Engineering details</summary>
+                <p id="mobility-readout"></p>
+
+              <div class="sync-banner is-ok" id="sync-route-banner" role="status">
+                <div class="sync-banner-top">
+                  <strong id="sync-route-status">Waiting for pose</strong>
+                  <span id="sync-route-metrics">—</span>
+                </div>
+                <p id="sync-route-reason" hidden></p>
+              </div>
+
+              </details>
+              <!-- Execution Authority Switch (Sim Preview default vs. Opt-In Gated Live Hardware) -->
+              <div class="exec-mode-bar" id="exec-mode-bar">
+                <span class="exec-mode-label">Execution</span>
+                <div class="mini-seg" role="tablist" aria-label="Execution authority mode">
+                  <button type="button" data-exec-mode="sim" class="is-active" role="tab" aria-selected="true">Sim Preview</button>
+                  <button type="button" data-exec-mode="live" role="tab" aria-selected="false">Live Hardware</button>
+                </div>
+              </div>
+
+              <!-- Stage 2 Live Hardware Arming Gate & Tracking Telemetry -->
+              <div class="live-exec-drawer" id="live-exec-drawer" hidden>
+                <p class="live-exec-disabled" id="live-exec-disabled-note" hidden>
+                  Physical control is closed pending readiness checks and supervised review.
+                </p>
+
+                <!-- Private network distinct operator unlock (viewer password alone never unlocks motion) -->
+                <form class="operator-auth-box" id="operator-auth-box" hidden autocomplete="off">
+                  <div class="operator-auth-head">
+                    <strong>Unlock live control</strong>
+                    <span>Use your operator passphrase.</span>
+                  </div>
+                  <div class="operator-auth-row">
+                    <input id="operator-password-input" type="password" placeholder="Operator passphrase" aria-label="Operator passphrase">
+                    <button type="submit" class="xyz-solve-btn" id="operator-unlock-btn">Unlock</button>
+                  </div>
+                  <p class="operator-auth-error" id="operator-auth-error" hidden></p>
+                </form>
+
+                <div class="operator-unlocked-bar" id="operator-unlocked-bar" hidden>
+                  <span>Operator unlocked (private network)</span>
+                  <button type="button" class="text-btn" id="operator-lock-btn">Lock &amp; E-STOP</button>
+                </div>
+
+                <div class="live-exec-gates" id="live-exec-gates">
+                  <div class="live-exec-mirror-warn" id="live-exec-mirror-warn" hidden>
+                    <span>Connect Live Mirror so start pose matches the real arm.</span>
+                    <button type="button" class="text-btn" id="live-exec-connect-mirror">Connect</button>
+                  </div>
+                  <div class="live-exec-mirror-warn" id="live-exec-camera-warn" hidden>
+                    <span>Open physical cameras to watch the real arm while dragging.</span>
+                    <button type="button" class="text-btn" id="live-exec-open-cameras">Cameras</button>
+                  </div>
+                  <label class="gate-check">
+                    <input type="checkbox" id="chk-workcell-clear">
+                    <span>Workcell clear &amp; arm supported</span>
+                  </label>
+                  <label class="gate-check">
+                    <input type="checkbox" id="chk-cutoff-ready">
+                    <span>Physical supply cutoff within reach</span>
+                  </label>
+                  <label class="gate-check is-live-drag-gate">
+                    <input type="checkbox" id="chk-live-drag-arm" disabled>
+                    <span>Arm live drag</span>
+                  </label>
+                  <p class="live-drag-banner" id="live-drag-armed-banner" hidden>
+                    Hold the center handle and wait for the robot. Drag when ready. The target stops at the reachable boundary. Release or press Esc to stop.
+                  </p>
+                  <label class="gate-check is-subtle">
+                    <input type="checkbox" id="chk-use-ff">
+                    <span>SysID v2 gravity &amp; stick-slip feedforward</span>
+                  </label>
+                </div>
+                <div class="exec-telemetry" id="exec-telemetry-strip" hidden role="status">
+                  <div class="exec-telemetry-head">
+                    <strong id="exec-telemetry-state">Idle</strong>
+                    <span id="exec-telemetry-metrics">0% · err 0.0°</span>
+                  </div>
+                  <div class="exec-progress-track">
+                    <div class="exec-progress-fill" id="exec-progress-fill" style="width: 0%"></div>
+                  </div>
+                  <p id="exec-telemetry-detail" hidden></p>
+                </div>
+              </div>
+
+              <div class="card-actions">
+                <button class="pill-btn pill-secondary" id="move-align-btn" type="button">Snap ghost</button>
+                <button class="pill-btn pill-primary" id="move-hold-btn" type="button">
+                  <span class="hold-sweep" id="move-hold-sweep" aria-hidden="true"></span>
+                  <span class="btn-label" id="move-hold-label">Hold to preview</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="move-body" id="move-joints-body" hidden>
+              <p class="card-sub">Recalibrated follower EEPROM bounds · SyncRoute checked.</p>
+              <div class="joint-sliders" id="joint-sliders"></div>
+              <div class="sync-banner is-ok" id="joints-sync-banner" role="status">
+                <div class="sync-banner-top">
+                  <strong id="joints-sync-status">Waiting for pose</strong>
+                  <span id="joints-sync-metrics">Clear —</span>
+                </div>
+                <p id="joints-sync-reason" hidden></p>
+              </div>
+            </div>
+          </section>
+
+          <!-- Teach view: Waypoint capture & live passive mirror -->
+          <section class="card-pane" data-pane="teach" id="pane-teach" hidden>
+            <header class="card-head">
+              <h1>Teach poses</h1>
+              <span class="tiny-tag" id="teach-mode-tag">Sim freedrive</span>
+            </header>
+            <p class="card-sub" id="teach-subtitle">Drag the 3D ghost handles or link the live follower arm to capture waypoints.</p>
+            <button class="mirror-banner" id="teach-live-mirror-btn" type="button" aria-pressed="false">
+              <span class="mirror-banner-dot" aria-hidden="true"></span>
+              <span id="teach-live-mirror-label">Connect Live Mirror (Read-Only)</span>
+            </button>
+            <div class="waypoint-list" id="waypoint-list"></div>
+            <div class="card-actions">
+              <button class="pill-btn pill-secondary" id="teach-record-btn" type="button">Record pose</button>
+              <button class="pill-btn pill-primary" id="teach-hold-btn" type="button">
+                <span class="btn-label" id="teach-hold-label">Hold to preview</span>
+              </button>
+            </div>
+          </section>
+
+          <!-- Home view: Live Bench Overview -->
+          <section class="card-pane" data-pane="home" id="pane-home" hidden>
+            <header class="card-head">
+              <h1>SO-101 Workcell</h1>
+              <span class="tiny-tag ok" id="home-status-tag">SyncRoute Ready</span>
+            </header>
+            <p class="card-sub">Canonical bench twin · recalibrated EEPROM bounds · read-only simulation preview.</p>
+            <dl class="home-stats">
+              <div><dt>Actual TCP (mm)</dt><dd id="home-tcp-val">—</dd></div>
+              <div><dt>Target TCP (mm)</dt><dd id="home-target-tcp-val">—</dd></div>
+              <div><dt>Lowest Clearance</dt><dd id="home-clearance-val">—</dd></div>
+              <div><dt>Housing Gap</dt><dd id="home-housing-val">—</dd></div>
+              <div><dt>Dome Coverage</dt><dd id="home-coverage-val">0 / 6</dd></div>
+              <div><dt>Authority</dt><dd id="home-authority-val">Sim preview</dd></div>
+            </dl>
+            <div class="card-actions">
+              <button class="pill-btn pill-secondary" id="home-goto-home-btn" type="button">Plan Home</button>
+              <button class="pill-btn pill-primary" id="home-live-bench-btn" type="button">Live Bench + Video</button>
+            </div>
+          </section>
+
+          <!-- Settings / Calibration Dome Preview (explicitly non-authoritative preview) -->
+          <section class="card-pane" data-pane="settings" id="pane-calibrate" hidden>
+            <header class="card-head">
+              <h1 id="cal-heading">Move to pose (1 of 6)</h1>
+              <button class="help-circle" id="cal-help-toggle" type="button" aria-label="Calibration boundary details" aria-expanded="false">?</button>
+            </header>
+            <p class="card-sub" id="cal-subtitle">Simulation viewpoint preview over the calibration dome.</p>
+            <p class="card-meta" id="cal-pose-meta">High center overhead</p>
+            <div class="progress-track" aria-label="Calibration sweep progress">
+              <div class="progress-fill" id="cal-progress-fill" style="width: 0%"></div>
+            </div>
+            <div class="card-actions">
+              <button class="pill-btn pill-secondary" id="cal-skip-btn" type="button">Skip</button>
+              <button class="pill-btn pill-primary" id="hold-move-btn" type="button">
+                <span class="hold-sweep" id="hold-sweep" aria-hidden="true"></span>
+                <span class="btn-label" id="hold-move-label">Hold to preview</span>
+              </button>
+            </div>
+            <div class="card-help" id="cal-help-box" hidden>
+              <p>Solves real MuJoCo IK + SyncRoute checks over six dome viewpoints. Simulation preview only (<code>physical_authority: false</code>) — physical camera calibration requires printed-target capture and separate verification.</p>
+              <div class="help-toggles">
+                <label class="mini-toggle">
+                  <span>Finish</span>
+                  <select id="appearance-select" aria-label="Robot surface finish">
+                    <option value="studio_graphite" selected>Studio Graphite</option>
+                    <option value="workcell_original">Workcell Original</option>
+                  </select>
+                </label>
+                <button class="text-btn" id="cal-reset-btn" type="button">Restart sweep</button>
+              </div>
+            </div>
+          </section>
+        </aside>
+
+        <!-- Optional floating joint readout micro-pill -->
+        <div class="joint-hud-popover" id="joint-hud-popover" hidden aria-label="Live joint angles">
+          <div class="joint-hud-grid" id="joint-hud-grid"></div>
+        </div>
+
+        <!-- Optional floating activity log & safety authority popovers -->
+        <div class="dock-popover" id="log-popover" hidden aria-label="Pendant activity log">
+          <header><b>Activity</b><button type="button" class="text-btn" id="close-log-btn">Done</button></header>
+          <ul id="activity-log-list"></ul>
+        </div>
+        <div class="dock-popover" id="alerts-popover" hidden aria-label="Safety and authority notices">
+          <header><b>Safety &amp; Authority</b><button type="button" class="text-btn" id="close-alerts-btn">Done</button></header>
+          <div class="authority-notice">
+            <strong id="authority-notice-heading">Stage 1 · Read-only live twin &amp; SyncRoute planner</strong>
+            <p><code>physical_authority: false</code> by default. Physical moves require loopback <code>--enable-physical-pendant</code>, explicit clear/cutoff confirmation, and continuous deadman hold (400 ms watchdog + verified torque release).</p>
+            <p id="gateway-status-copy">Checking loopback gateway status…</p>
+          </div>
+        </div>
+
+        <!-- Bottom floating quick actions + dock -->
+        <div class="bottom-chrome">
+          <div class="quick-pills" aria-label="Quick controls">
+            <button class="quick-pill" id="btn-joints-hud" type="button" aria-pressed="false" title="Toggle live joint readout">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 7h6M4 12h6M4 17h6"/>
+                <path d="M15 6v5l-2 3v3M19 6v5l2 3v3M14 11h6"/>
+              </svg>
+            </button>
+            <button class="quick-pill" id="btn-camera-cycle" type="button" title="Cycle 3D camera viewpoint">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 8a2 2 0 0 1 2-2h2l1.5-2h5L16 6h2a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2Z"/>
+                <circle cx="12" cy="13" r="3.2"/>
+              </svg>
+            </button>
+            <button class="quick-pill" id="btn-pip-camera" type="button" aria-pressed="false" title="Toggle side-by-side live cameras">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <rect x="3" y="5" width="18" height="14" rx="2.5"/>
+                <rect x="12" y="11" width="6.5" height="5" rx="1" fill="currentColor" opacity="0.22"/>
+                <circle cx="7.5" cy="9.5" r="1.2" fill="currentColor"/>
+              </svg>
+            </button>
+            <button class="quick-pill" id="btn-brake" type="button" aria-pressed="false" title="Brake / halt simulation preview">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                <circle cx="12" cy="12" r="5.5"/>
+                <path d="M12 9.4v3.1M12 14.8h.01"/>
+                <path d="M5.2 6.8a9 9 0 0 0 0 10.4M18.8 6.8a9 9 0 0 1 0 10.4"/>
+              </svg>
+            </button>
+            <button class="quick-pill" id="btn-home-pose" type="button" title="Plan target to workcell home pose">
+              <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M4 11.5 12 4.5l8 7"/>
+                <path d="M6.5 10v8.5h11V10"/>
+                <path d="M12 13v3M10.5 14.5h3"/>
+              </svg>
+            </button>
+          </div>
+
+          <nav class="floating-dock" aria-label="Pendant navigation and controls">
+            <div class="dock-tabs" role="tablist">
+              <button class="dock-tab" data-tab="home" type="button" role="tab" aria-selected="false">
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M3.5 11 12 4l8.5 7"/><path d="M6 9.5V19h12V9.5"/>
+                </svg>
+                <span>Home</span>
+              </button>
+              <button class="dock-tab is-active" data-tab="move" type="button" role="tab" aria-selected="true">
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/>
+                </svg>
+                <span>Move</span>
+              </button>
+              <button class="dock-tab" data-tab="teach" type="button" role="tab" aria-selected="false">
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="5" y="4" width="14" height="16" rx="2"/>
+                  <path d="M8.5 9h7M8.5 13h7M8.5 17h4"/>
+                </svg>
+                <span>Teach</span>
+              </button>
+              <button class="dock-tab" data-tab="settings" type="button" role="tab" aria-selected="false">
+                <svg viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="3"/>
+                  <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3h.1a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8v.1a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1Z"/>
+                </svg>
+                <span>Dome</span>
+              </button>
+            </div>
+
+            <div class="dock-status" id="dock-status" aria-live="polite">
+              <i class="status-dot" aria-hidden="true"></i>
+              <span id="dock-status-text">Idle</span>
+            </div>
+
+            <div class="dock-controls">
+              <button class="dock-chip" id="dock-teach-toggle" type="button" aria-pressed="false">
+                <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 11V6a2 2 0 0 0-4 0v3M14 9V4a2 2 0 0 0-4 0v6M10 10V6a2 2 0 0 0-4 0v8c0 3.3 2.7 6 6 6h2a6 6 0 0 0 6-6v-3a2 2 0 0 0-2-2Z"/>
+                </svg>
+                <span>Live</span>
+              </button>
+              <button class="dock-speed" id="dock-speed-btn" type="button" title="Cycle preview motion speed">
+                <span class="speed-fill" id="speed-fill" style="width: 75%"></span>
+                <span class="speed-inner">
+                  <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round">
+                    <path d="M12 13l4-4"/><path d="M5.6 18.4a9 9 0 1 1 12.8 0"/>
+                  </svg>
+                  <b id="dock-speed-text">75%</b>
+                </span>
+              </button>
+              <button class="dock-icon" id="dock-log-btn" type="button" aria-expanded="false" title="Activity log">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M5 6h14a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H9l-4 3v-3H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2Z"/>
+                </svg>
+              </button>
+              <button class="dock-icon has-dot" id="dock-alerts-btn" type="button" aria-expanded="false" title="Safety and authority notices">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                  <path d="M18 8a6 6 0 1 0-12 0c0 7-3 8-3 8h18s-3-1-3-8"/>
+                  <path d="M13.7 20a2 2 0 0 1-3.4 0"/>
+                </svg>
+              </button>
+            </div>
+          </nav>
+        </div>
+      </div>
+    </main>
+
+    <script type="module" src="/pendant.js"></script>
+  </body>
+</html>

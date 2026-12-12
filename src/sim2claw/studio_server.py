@@ -28,6 +28,13 @@ from .physical_sim_replay import replay_physical_recording
 from .observable_registration_studio_publication import (
     load_observable_registration_studio_proof,
 )
+from .pendant_executor import (
+    PENDANT_HARDWARE_REVIEWED,
+    PendantExecutorConflict,
+    PendantExecutorError,
+    PendantPhysicalExecutor,
+)
+from .pendant_studio import PendantKinematicsService, PendantStudioError
 from .visible_divergence_studio import (
     VisibleDivergenceStudioError,
     load_visible_divergence_studio,
@@ -201,6 +208,7 @@ class StudioServer(ThreadingHTTPServer):
         *,
         read_only: bool = False,
         enable_physical_demo: bool = False,
+        enable_physical_pendant: bool = False,
     ):
         self.repo_root = repo_root.resolve()
         self.read_only = read_only
@@ -214,18 +222,36 @@ class StudioServer(ThreadingHTTPServer):
             raise ValueError(
                 "The physical demo requires an interactive loopback Studio server."
             )
+        if enable_physical_pendant and not self.recorder_control_enabled:
+            raise ValueError(
+                "Physical Pendant execution requires an interactive loopback Studio server."
+            )
         self.physical_demo_enabled = bool(
             enable_physical_demo and self.recorder_control_enabled
+        )
+        self.physical_pendant_enabled = bool(
+            enable_physical_pendant and self.recorder_control_enabled
         )
         self.recorder: TeleopRecordingManager | None = None
         self.live_workspace: LiveWorkspaceService | None = None
         self.task_orchestrator: TaskOrchestratorService | None = None
         self.demo_loop_controller: DemoLoopController | None = None
+        self.pendant_executor: PendantPhysicalExecutor | None = None
         self.simulator_replay_lock = threading.Lock()
         if not read_only:
             self.recorder = TeleopRecordingManager(repo_root=self.repo_root)
             self.live_workspace = LiveWorkspaceService(self.recorder)
             if self.recorder_control_enabled:
+                if self.physical_pendant_enabled:
+                    self.pendant_executor = PendantPhysicalExecutor(
+                        self.repo_root,
+                        kinematics_provider=self.get_pendant_service,
+                        readiness=self.live_workspace.pendant_ready,
+                        before_arm_hook=self.live_workspace.release_serial_gateway,
+                    )
+                    self.live_workspace.active_arm_provider = (
+                        self.pendant_executor.live_arm_observation
+                    )
                 if self.physical_demo_enabled:
                     self.demo_loop_controller = DemoLoopController(
                         self.repo_root,
@@ -269,9 +295,19 @@ class StudioServer(ThreadingHTTPServer):
                 )
         self.scene_manifests: dict[str, dict[str, Any]] = {}
         self.scene_synthesis_proposal: dict[str, Any] | None = None
+        self._pendant_lock = threading.Lock()
+        self._pendant_service: PendantKinematicsService | None = None
         super().__init__(address, StudioRequestHandler)
 
+    def get_pendant_service(self) -> PendantKinematicsService:
+        with self._pendant_lock:
+            if self._pendant_service is None:
+                self._pendant_service = PendantKinematicsService()
+            return self._pendant_service
+
     def server_close(self) -> None:
+        if self.pendant_executor is not None:
+            self.pendant_executor.shutdown()
         if self.task_orchestrator is not None:
             self.task_orchestrator.shutdown()
         if self.demo_loop_controller is not None:
@@ -281,6 +317,9 @@ class StudioServer(ThreadingHTTPServer):
         if self.recorder is not None:
             self.recorder.shutdown()
         super().server_close()
+
+
+# Keep actuation closed pending separate physical review and supervised acceptance.
 
 
 class StudioRequestHandler(BaseHTTPRequestHandler):
@@ -336,6 +375,34 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     },
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
+            return
+        if path == "/api/pendant/bootstrap":
+            try:
+                self._send_json({**self.server.get_pendant_service().bootstrap(), "read_only": self.server.read_only})
+            except (PendantStudioError, OSError, ValueError) as error:
+                self._send_json(
+                    {"ok": False, "error": str(error)},
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            return
+        if path == "/api/pendant/execute/status":
+            if self.server.pendant_executor is None:
+                self._send_json(
+                    {
+                        "ok": True,
+                        "enabled": False,
+                        "physical_authority": False,
+                        "state": "disabled",
+                        "note": (
+                            "Physical Pendant execution is closed by default. "
+                            "Start Studio on loopback with --enable-physical-pendant to opt in."
+                        ),
+                    }
+                )
+            else:
+                self._send_json({"ok": True, **self.server.pendant_executor.snapshot(),
+                                 "hardware_reviewed": PENDANT_HARDWARE_REVIEWED,
+                                 "physical_authority": PENDANT_HARDWARE_REVIEWED})
             return
         if path == "/api/visible-divergence":
             try:
@@ -640,6 +707,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                     "mode": "read_only_evidence" if self.server.read_only else "interactive",
                     "read_only": self.server.read_only,
                     "physical_authority": False,
+                    "physical_pendant_enabled": self.server.physical_pendant_enabled,
                     "physical_motion_endpoint": (
                         "operator_gated_relative_time_slew_bounded_tracking"
                     ),
@@ -664,6 +732,148 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         path = unquote(urlsplit(self.path).path)
+        if path in {"/api/pendant/fk", "/api/pendant/ik", "/api/pendant/plan"}:
+            if self.headers.get_content_type() != "application/json":
+                self._send_json(
+                    {"ok": False, "error": "Pendant kinematics requests require application/json."},
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+                return
+            try:
+                payload = self._read_json_body()
+                service = self.server.get_pendant_service()
+                if path == "/api/pendant/fk":
+                    result = service.forward_kinematics(payload.get("joints_rad") or [])
+                elif path == "/api/pendant/ik" and payload.get("drag") is True:
+                    result = service.project_drag(
+                        current_joints_rad=payload.get("current_joints_rad") or [],
+                        target_tcp_xyz_m=payload.get("target_tcp_xyz_m"),
+                        delta_xyz_m=payload.get("delta_xyz_m"),
+                        frame=payload.get("frame", "world"),
+                        approach_mode=payload.get("approach_mode", "preserve"),
+                    )
+                elif path == "/api/pendant/ik":
+                    result = service.solve_ik(
+                        current_joints_rad=payload.get("current_joints_rad") or [],
+                        target_tcp_xyz_m=payload.get("target_tcp_xyz_m"),
+                        delta_xyz_m=payload.get("delta_xyz_m"),
+                        frame=str(payload.get("frame") or "world"),
+                        approach_mode=str(payload.get("approach_mode") or "free"),
+                        delta_wrist_pitch_rad=float(
+                            payload.get("delta_wrist_pitch_rad") or 0.0
+                        ),
+                        delta_wrist_roll_rad=float(
+                            payload.get("delta_wrist_roll_rad") or 0.0
+                        ),
+                        wrist_roll_rad=(
+                            float(payload["wrist_roll_rad"])
+                            if payload.get("wrist_roll_rad") is not None
+                            else None
+                        ),
+                        gripper_rad=(
+                            float(payload["gripper_rad"])
+                            if payload.get("gripper_rad") is not None
+                            else None
+                        ),
+                    )
+                elif payload.get("get_ready") is True:
+                    result = service.ready_plan(payload.get("start_joints_rad") or [],
+                                                payload.get("speed_percent", 75),
+                                                bool(payload.get("use_feedforward")))
+                else:
+                    result = service.plan_trajectory(
+                        requested_tcp_xyz_m=payload.get("requested_tcp_xyz_m"),
+                        speed_percent=payload.get("speed_percent", 75),
+                        use_feedforward=bool(payload.get("use_feedforward")),
+                        start_joints_rad=payload.get("start_joints_rad") or [],
+                        target_joints_rad=payload.get("target_joints_rad"),
+                        target_tcp_xyz_m=payload.get("target_tcp_xyz_m"),
+                        approach_mode=str(payload.get("approach_mode") or "preserve"),
+                        wrist_roll_rad=(
+                            float(payload["wrist_roll_rad"])
+                            if payload.get("wrist_roll_rad") is not None
+                            else None
+                        ),
+                        gripper_rad=(
+                            float(payload["gripper_rad"])
+                            if payload.get("gripper_rad") is not None
+                            else None
+                        ),
+                    )
+                self._send_json(result)
+            except (PendantStudioError, ValueError, TypeError, json.JSONDecodeError) as error:
+                self._send_json({"ok": False, "error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
+        if path in {
+            "/api/pendant/execute/start",
+            "/api/pendant/execute/heartbeat",
+            "/api/pendant/execute/release",
+            "/api/pendant/execute/estop",
+            "/api/pendant/execute/drag/start",
+            "/api/pendant/execute/drag/update",
+        }:
+            if not self.server.physical_pendant_enabled or self.server.pendant_executor is None:
+                self._send_json(
+                    {
+                        "ok": False,
+                        "enabled": False,
+                        "physical_authority": False,
+                        "error": (
+                            "Physical Pendant execution is disabled on this server. "
+                            "Restart Studio on loopback with --enable-physical-pendant to opt in."
+                        ),
+                    },
+                    HTTPStatus.FORBIDDEN,
+                    close_connection=True,
+                )
+                return
+            if path == "/api/pendant/execute/estop":
+                self._send_json(
+                    {"ok": True, "execute": self.server.pendant_executor.emergency_stop()}
+                )
+                return
+            if self.headers.get_content_type() != "application/json":
+                self._send_json(
+                    {"ok": False, "error": "Pendant execution requests require application/json."},
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                )
+                return
+            try:
+                payload = self._read_json_body()
+                if path.endswith("/start"):
+                    if not PENDANT_HARDWARE_REVIEWED:
+                        raise PendantExecutorError("Hardware review pending. Simulation only.")
+                    live = self.server.live_workspace
+                    token = payload.get("live_session_id")
+                    if not payload.get("gesture_id") or not token or not live.pendant_ready(token):
+                        raise PendantExecutorError("A held gesture and fresh camera stream are required.")
+                    observed = live.last_arm_sample_monotonic
+                    if observed is None or not 0 <= live.clock()-observed < 1:
+                        raise PendantExecutorError("Wait for fresh encoder feedback.")
+                    payload["measured_sample_age_s"] = live.clock()-observed
+                if path == "/api/pendant/execute/start":
+                    status_payload = self.server.pendant_executor.start_move(payload)
+                elif path == "/api/pendant/execute/heartbeat":
+                    status_payload = self.server.pendant_executor.heartbeat(
+                        str(payload.get("session_id") or ""), payload.get("gesture_id"), payload.get("seq"),
+                        payload.get("ready_token"),
+                    )
+                elif path == "/api/pendant/execute/drag/start":
+                    status_payload = self.server.pendant_executor.start_drag(payload)
+                elif path == "/api/pendant/execute/drag/update":
+                    status_payload = self.server.pendant_executor.update_drag(payload)
+                else:
+                    if not payload.get("session_id"):
+                        raise PendantExecutorError("Release requires an active session.")
+                    status_payload = self.server.pendant_executor.release(
+                        payload.get("session_id")
+                    )
+                self._send_json({"ok": True, "execute": status_payload})
+            except PendantExecutorConflict as error:
+                self._send_json({"ok": False, "error": str(error)}, HTTPStatus.CONFLICT)
+            except (PendantExecutorError, ValueError, TypeError, json.JSONDecodeError) as error:
+                self._send_json({"ok": False, "error": str(error)}, HTTPStatus.BAD_REQUEST)
+            return
         if not self.server.recorder_control_enabled:
             self._send_json(
                 {"ok": False, "error": "Recorder control is available only on loopback."},
@@ -848,14 +1058,17 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             if process.stdout is None:
                 raise LiveWorkspaceError("Live camera process did not expose a stream.")
             while True:
-                block = process.stdout.read(64 * 1024)
+                block = process.stdout.read1(64 * 1024)
                 if not block:
                     break
                 self.wfile.write(block)
                 self.wfile.flush()
+                live = self.server.live_workspace
+                live.stream_activity[token, camera_id] = live.clock()
         except (BrokenPipeError, ConnectionResetError, LiveWorkspaceError):
             pass
         finally:
+            self.server.live_workspace.stream_activity.pop((token, camera_id), None)
             self.server.live_workspace.close_camera(process)
 
     def _read_json_body(self) -> dict[str, Any]:
@@ -1010,12 +1223,14 @@ def create_server(
     repo_root: Path = REPO_ROOT,
     read_only: bool = False,
     enable_physical_demo: bool = False,
+    enable_physical_pendant: bool = False,
 ) -> StudioServer:
     return StudioServer(
         (host, port),
         repo_root=repo_root,
         read_only=read_only,
         enable_physical_demo=enable_physical_demo,
+        enable_physical_pendant=enable_physical_pendant,
     )
 
 
@@ -1026,6 +1241,7 @@ def serve_studio(
     open_browser: bool = True,
     read_only: bool = False,
     enable_physical_demo: bool = False,
+    enable_physical_pendant: bool = False,
 ) -> None:
     try:
         server = create_server(
@@ -1033,6 +1249,7 @@ def serve_studio(
             port,
             read_only=read_only,
             enable_physical_demo=enable_physical_demo,
+            enable_physical_pendant=enable_physical_pendant,
         )
     except OSError as error:
         if error.errno == errno.EADDRINUSE:
@@ -1051,6 +1268,8 @@ def serve_studio(
         print(
             "loopback recorder enabled; physical demo "
             + ("explicitly enabled" if enable_physical_demo else "closed by default")
+            + "; physical pendant "
+            + ("explicitly enabled" if enable_physical_pendant else "closed by default")
             + "; promotion remains closed",
             flush=True,
         )

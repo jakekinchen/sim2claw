@@ -593,9 +593,14 @@ def execute_physical_canary_normalization(
     preflight = (preflight_fn or _default_preflight)()
     identity = _identity_from_preflight(preflight)
     _require(identity == packet["hardware_identity"], "normalization hardware identity drifted")
-    current, _, _ = _validate_limits(preflight)
+    current, lower, upper = _validate_limits(preflight)
     anchor = np.asarray(packet["anchor_degrees"], dtype=np.float64)
     _require(np.all(np.abs(_anchor_delta(current, anchor)) <= CANARY_START_TOLERANCE_DEGREES), "fresh follower pose does not match normalization anchor")
+    # The generic gateway establishes its observed hold before running the packet.
+    _require(
+        np.all((current >= lower) & (current <= upper)),
+        "Follower pose is outside the calibrated powered range for the normalization startup hold.",
+    )
     actions = np.asarray(packet["actions_degrees"], dtype="<f8")
     timestamps = np.asarray(packet["timestamps_seconds"], dtype="<f8")
     _require(np.all(actions[0] >= np.asarray(packet["calibrated_minimum_degrees"], dtype=np.float64)) and np.all(actions[0] <= np.asarray(packet["calibrated_maximum_degrees"], dtype=np.float64)), "normalization first command exceeds sealed limits")

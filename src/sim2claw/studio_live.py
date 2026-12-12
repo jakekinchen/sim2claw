@@ -16,11 +16,13 @@ import threading
 import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Callable
 
 import mujoco
 import numpy as np
 
+from .digital_follower import ROOT as REPO_ROOT, normalize_raw, read_follower_passive
 from .overhead_video import OverheadVideoError, list_avfoundation_cameras
 from .physical_gateway import GatewayIdentity, SO101PhysicalGateway
 from .physical_sim_replay import physical_values_to_sim
@@ -31,6 +33,8 @@ from .current_workcell import (
     initialize_robot_poses,
 )
 from .state_trace import build_scene_manifest
+from .sync_route import RECALIBRATED_FOLLOWER_PROFILE, SyncRoute
+from .sync_session import exclusive_session
 
 
 LIVE_WORKSPACE_SCHEMA = "sim2claw.live_workspace.v1"
@@ -188,7 +192,7 @@ class PhysicalPoseMirror:
                 raise LiveWorkspaceError(f"Current simulator is missing {name}.")
             self.actuator_ids.append(actuator_id)
             self.qpos_addresses.append(int(self.model.jnt_qposadr[joint_id]))
-        self.bounds = self.model.actuator_ctrlrange[self.actuator_ids].copy()
+        self.bounds = SyncRoute(RECALIBRATED_FOLLOWER_PROFILE).limits.copy()
         self.frame_index = -1
         self.started = time.monotonic()
 
@@ -242,6 +246,25 @@ class PhysicalPoseMirror:
 GatewayFactory = Callable[..., SO101PhysicalGateway]
 PopenFactory = Callable[..., subprocess.Popen[bytes]]
 RunFactory = Callable[..., subprocess.CompletedProcess[bytes]]
+PassiveFollowerReader = Callable[[str, Path], dict[str, Any]]
+
+
+def _default_passive_follower_read(port: str, calibration_path: Path) -> dict[str, Any]:
+    """Zero-write passive six-servo readback coordinated through exclusive_session."""
+    with exclusive_session(REPO_ROOT):
+        calibration = json.loads(calibration_path.read_text(encoding="utf-8"))
+        report = read_follower_passive(port)
+    follower_units = normalize_raw(calibration, report["raw"])
+    return {
+        "schema_version": LIVE_ARM_SCHEMA,
+        "leader_degrees": None,
+        "follower_degrees": [round(float(v), 4) for v in follower_units],
+        "physical_follower_torque_enabled": not bool(report["all_six_torque_off"]),
+        "torque_bits": [int(v) for v in report["torque"]],
+        "all_six_torque_off": bool(report["all_six_torque_off"]),
+        "register_writes_sent": 0,
+        "physical_motion_commanded": False,
+    }
 
 
 class LiveWorkspaceService:
@@ -253,6 +276,8 @@ class LiveWorkspaceService:
         *,
         camera_discovery: Callable[[], dict[str, Any]] = discover_live_cameras,
         gateway_factory: GatewayFactory = SO101PhysicalGateway,
+        passive_follower_reader: PassiveFollowerReader = _default_passive_follower_read,
+        active_arm_provider: Callable[[], tuple[dict[str, Any], str] | None] | None = None,
         popen_factory: PopenFactory = subprocess.Popen,
         run_factory: RunFactory = subprocess.run,
         clock: Callable[[], float] = time.monotonic,
@@ -260,6 +285,8 @@ class LiveWorkspaceService:
         self.recorder = recorder
         self.camera_discovery = camera_discovery
         self.gateway_factory = gateway_factory
+        self.passive_follower_reader = passive_follower_reader
+        self.active_arm_provider = active_arm_provider
         self.popen_factory = popen_factory
         self.run_factory = run_factory
         self.clock = clock
@@ -275,6 +302,7 @@ class LiveWorkspaceService:
         self.camera_cache_monotonic: float | None = None
         self.camera_processes: dict[int, subprocess.Popen[bytes]] = {}
         self.camera_process_ids: dict[int, str] = {}
+        self.stream_activity: dict[tuple[str, str], float] = {}
         self.snapshot_camera_ids: set[str] = set()
         self.stop_event = threading.Event()
         self.reaper = threading.Thread(
@@ -283,6 +311,14 @@ class LiveWorkspaceService:
             daemon=True,
         )
         self.reaper.start()
+
+    def pendant_ready(self, token: str) -> bool:
+        # No blocking camera or serial operations in the motion watchdog.
+        now = self.clock()
+        return self.leases.get(token, -1) > now and any(
+            0 <= now-self.stream_activity.get((token, cam), -1e6) < .4
+            for cam in ("logitech-overhead", "logitech-workspace", "d405-wrist")
+        )
 
     def _recorder_state(self) -> dict[str, Any]:
         with self.recorder.lock:
@@ -351,6 +387,8 @@ class LiveWorkspaceService:
             self.gateway_error = f"Telemetry shutdown reported: {error}"
 
     def _ensure_gateway(self, preflight: dict[str, Any]) -> None:
+        if self.active_arm_provider and self.active_arm_provider() is not None:
+            return
         if self.gateway is not None:
             return
         if not preflight["modes"]["physical_follower"]["ready"]:
@@ -426,7 +464,32 @@ class LiveWorkspaceService:
                 "physical_authority": False,
             }
 
-    def _sample_arm(self, recorder_state: dict[str, Any]) -> tuple[dict[str, Any] | None, str]:
+    @staticmethod
+    def _follower_passive_config(
+        preflight: dict[str, Any],
+    ) -> tuple[str, Path, str | None] | None:
+        follower_dev = (preflight.get("devices") or {}).get("follower") or {}
+        follower_cal = (preflight.get("calibrations") or {}).get("follower") or {}
+        port = follower_dev.get("port")
+        cal_path = follower_cal.get("path")
+        if (
+            follower_dev.get("connected")
+            and port
+            and follower_cal.get("present")
+            and cal_path
+        ):
+            return str(port), Path(str(cal_path)), follower_cal.get("sha256")
+        return None
+
+    def _sample_arm(
+        self,
+        recorder_state: dict[str, Any],
+        preflight: dict[str, Any] | None = None,
+    ) -> tuple[dict[str, Any] | None, str]:
+        if self.active_arm_provider is not None:
+            provided = self.active_arm_provider()
+            if provided is not None:
+                return provided
         last_sample = recorder_state.get("last_sample") or {}
         active_physical = (
             recorder_state.get("mode") == "physical_follower"
@@ -446,17 +509,31 @@ class LiveWorkspaceService:
                 },
                 "physical_recorder_follower_observation",
             )
-        if self.gateway is None:
-            return None, "no_fresh_physical_joint_observation"
-        try:
-            return (
-                self.gateway.sample_read_only(),
-                "physical_gateway_torque_off_joint_observation",
-            )
-        except Exception as error:
-            self.gateway_error = str(error)
-            self._close_gateway()
-            return None, "physical_gateway_read_failed"
+        if self.gateway is not None:
+            try:
+                return (
+                    self.gateway.sample_read_only(),
+                    "physical_gateway_torque_off_joint_observation",
+                )
+            except Exception as error:
+                self.gateway_error = str(error)
+                self._close_gateway()
+                # Fall through to passive zero-write readback if follower is present
+        passive_cfg = self._follower_passive_config(preflight or {})
+        if passive_cfg is not None:
+            port, cal_path, _digest = passive_cfg
+            try:
+                sample = self.passive_follower_reader(port, cal_path)
+                self.gateway_error = None
+                return sample, "physical_follower_passive_zero_write"
+            except Exception as error:
+                self.gateway_error = str(error)
+                return None, "physical_follower_passive_read_failed"
+        return None, (
+            "physical_gateway_read_failed"
+            if self.gateway_error
+            else "no_fresh_physical_joint_observation"
+        )
 
     def _snapshot_locked(
         self,
@@ -470,15 +547,19 @@ class LiveWorkspaceService:
             self._renew(token)
         preflight = preflight or self._preflight()
         recorder_state = self._recorder_state()
-        connected = bool(preflight["modes"]["physical_follower"]["ready"])
+        passive_cfg = self._follower_passive_config(preflight)
+        paired_ready = bool(preflight["modes"]["physical_follower"]["ready"])
+        connected = bool(paired_ready or passive_cfg is not None)
         pose_source = "no_fresh_physical_joint_observation"
         if token is not None and sample and connected:
-            if self.gateway is None:
+            if paired_ready and self.gateway is None:
                 self._ensure_gateway(preflight)
-            arm_sample, pose_source = self._sample_arm(recorder_state)
-            if arm_sample is not None:
+            arm_sample, pose_source = self._sample_arm(recorder_state, preflight)
+            if arm_sample is not None and arm_sample.get("pending"):
+                self.last_arm_sample = self.last_arm_sample_monotonic = None
+            elif arm_sample is not None:
                 self.last_arm_sample = arm_sample
-                self.last_arm_sample_monotonic = self.clock()
+                self.last_arm_sample_monotonic = arm_sample.get("observed_monotonic", self.clock())
 
         age = (
             self.clock() - self.last_arm_sample_monotonic
@@ -495,16 +576,20 @@ class LiveWorkspaceService:
             if connected
             else "offline"
         )
+        follower_cal = (preflight.get("calibrations") or {}).get("follower") or {}
         arm = {
             "schema_version": LIVE_ARM_SCHEMA,
             "status": status,
             "connected": connected,
+            "follower_only_passive_available": passive_cfg is not None,
+            "paired_gateway_ready": paired_ready,
             "fresh": fresh,
             "sample_age_seconds": round(age, 3) if age is not None else None,
             "pose_source": pose_source,
             "joint_names": list(ROBOT_JOINTS),
             "leader_port": preflight["devices"]["leader"].get("port"),
             "follower_port": preflight["devices"]["follower"].get("port"),
+            "follower_profile_sha256": follower_cal.get("sha256"),
             "follower_degrees": (
                 self.last_arm_sample.get("follower_degrees")
                 if fresh and self.last_arm_sample
@@ -514,6 +599,21 @@ class LiveWorkspaceService:
                 self.last_arm_sample.get("leader_degrees")
                 if fresh and self.last_arm_sample
                 else None
+            ),
+            "torque_bits": (
+                self.last_arm_sample.get("torque_bits")
+                if fresh and self.last_arm_sample
+                else None
+            ),
+            "all_six_torque_off": (
+                self.last_arm_sample.get("all_six_torque_off")
+                if fresh and self.last_arm_sample
+                else None
+            ),
+            "register_writes_sent": (
+                self.last_arm_sample.get("register_writes_sent", 0)
+                if fresh and self.last_arm_sample
+                else 0
             ),
             "physical_follower_torque_enabled": (
                 bool(self.last_arm_sample.get("physical_follower_torque_enabled"))
@@ -830,6 +930,11 @@ class LiveWorkspaceService:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=1.0)
+
+    def release_serial_gateway(self) -> None:
+        """Close only the read-only serial gateway while keeping live cameras open."""
+        with self.lock:
+            self._close_gateway()
 
     def release_hardware(self, *, clear_sessions: bool = True) -> None:
         with self.lock:

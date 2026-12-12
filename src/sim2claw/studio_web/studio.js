@@ -193,6 +193,14 @@ const elements = {
   threeCanvas: document.querySelector("#three-canvas"),
   threeStatus: document.querySelector("#three-status"),
   threeReset: document.querySelector("#three-reset"),
+  fkTopViewDock: document.querySelector("#fk-topview-dock"),
+  fkTopViewBody: document.querySelector("#fk-topview-body"),
+  fkTopViewToggle: document.querySelector("#fk-topview-toggle"),
+  fkTopViewCanvas: document.querySelector("#fk-topview-canvas"),
+  fkHudGripper: document.querySelector("#fk-hud-gripper"),
+  fkHudPiece: document.querySelector("#fk-hud-piece"),
+  fkHudPieceDelta: document.querySelector("#fk-hud-piece-delta"),
+  fkHudContacts: document.querySelector("#fk-hud-contacts"),
   visualTwinCanvas: document.querySelector("#visual-twin-canvas"),
   visualTwinSeam: document.querySelector("#visual-twin-seam"),
   visualTwinToolbar: document.querySelector("#visual-twin-toolbar"),
@@ -2237,6 +2245,385 @@ function whenThreeReady() {
   });
 }
 
+const FK_CHAIN_CANDIDATES = [
+  ["left_base", "left_shoulder", "left_upper_arm", "left_lower_arm", "left_wrist", "left_gripper"],
+  ["base", "shoulder", "upper_arm", "lower_arm", "wrist", "gripper"],
+  ["right_base", "right_shoulder", "right_upper_arm", "right_lower_arm", "right_wrist", "right_gripper"],
+];
+
+let fkTraceCache = null;
+let fkLastSpatialPayload = null;
+let fkTopViewCollapsed = false;
+
+function fkChainColor(idx, total) {
+  const t = total > 1 ? idx / (total - 1) : 1;
+  if (t <= 0.5) {
+    const u = t * 2;
+    return `rgb(${Math.round(79 + 47 * u)},${Math.round(98 + 80 * u)},${Math.round(232 + 23 * u)})`;
+  }
+  const u = (t - 0.5) * 2;
+  return `rgb(${Math.round(126 + 112 * u)},${Math.round(178 + 70 * u)},255)`;
+}
+
+function buildFkTraceCache(trace) {
+  if (!trace?.frames?.length || !Array.isArray(trace.body_names)) return null;
+  if (fkTraceCache && fkTraceCache.trace === trace) return fkTraceCache;
+  const names = trace.body_names;
+  const idxByName = new Map(names.map((name, i) => [name, i]));
+
+  // Pick the arm chain present in the trace (preferring the one with largest gripper motion)
+  let bestChain = [];
+  let bestMotion = -1;
+  for (const candidate of FK_CHAIN_CANDIDATES) {
+    const indices = candidate.map((n) => idxByName.get(n)).filter((i) => i !== undefined);
+    if (indices.length < 2) continue;
+    const tipIdx = indices[indices.length - 1];
+    const p0 = trace.frames[0].p;
+    let span = 0;
+    for (let f = 1; f < trace.frames.length; f += 1) {
+      const pf = trace.frames[f].p;
+      span += Math.hypot(
+        pf[tipIdx * 3] - p0[tipIdx * 3],
+        pf[tipIdx * 3 + 1] - p0[tipIdx * 3 + 1],
+        pf[tipIdx * 3 + 2] - p0[tipIdx * 3 + 2],
+      );
+    }
+    if (span > bestMotion) {
+      bestMotion = span;
+      bestChain = indices;
+    }
+  }
+
+  // Identify moving piece (pawn/rook/etc.) with largest displacement over the trace
+  let pieceIdx = -1;
+  let pieceName = "";
+  let pieceMaxDisp = 0.002;
+  for (let bi = 0; bi < names.length; bi += 1) {
+    const n = names[bi];
+    if (!/(pawn|rook|knight|bishop|queen|king|piece|mug)/i.test(n)) continue;
+    const p0 = trace.frames[0].p;
+    const x0 = p0[bi * 3];
+    const y0 = p0[bi * 3 + 1];
+    const z0 = p0[bi * 3 + 2];
+    let maxD = 0;
+    for (let f = 1; f < trace.frames.length; f += 1) {
+      const pf = trace.frames[f].p;
+      const d = Math.hypot(pf[bi * 3] - x0, pf[bi * 3 + 1] - y0, pf[bi * 3 + 2] - z0);
+      if (d > maxD) maxD = d;
+    }
+    if (maxD > pieceMaxDisp) {
+      pieceMaxDisp = maxD;
+      pieceIdx = bi;
+      pieceName = n;
+    }
+  }
+
+  const tipIdx = bestChain.length ? bestChain[bestChain.length - 1] : -1;
+  const tipPath = [];
+  const piecePath = [];
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  let minZ = Infinity;
+  let maxZ = -Infinity;
+  const includePt = (x, y, z) => {
+    if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) return;
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (z < minZ) minZ = z;
+    if (z > maxZ) maxZ = z;
+  };
+  for (const frame of trace.frames) {
+    for (const ci of bestChain) {
+      includePt(frame.p[ci * 3] * 1000, frame.p[ci * 3 + 1] * 1000, frame.p[ci * 3 + 2] * 1000);
+    }
+    if (tipIdx >= 0) {
+      tipPath.push([
+        frame.p[tipIdx * 3] * 1000,
+        frame.p[tipIdx * 3 + 1] * 1000,
+        frame.p[tipIdx * 3 + 2] * 1000,
+      ]);
+    }
+    if (pieceIdx >= 0) {
+      const pt = [
+        frame.p[pieceIdx * 3] * 1000,
+        frame.p[pieceIdx * 3 + 1] * 1000,
+        frame.p[pieceIdx * 3 + 2] * 1000,
+      ];
+      piecePath.push(pt);
+      includePt(pt[0], pt[1], pt[2]);
+    }
+  }
+  if (!Number.isFinite(minX)) {
+    minX = -200; maxX = 200; minY = -200; maxY = 200; minZ = 0; maxZ = 300;
+  }
+  const padXY = 36;
+  const padZ = 24;
+  fkTraceCache = {
+    trace,
+    bestChain,
+    tipIdx,
+    pieceIdx,
+    pieceName,
+    tipPath,
+    piecePath,
+    bounds: {
+      xMin: minX - padXY,
+      xMax: maxX + padXY,
+      yMin: minY - padXY,
+      yMax: maxY + padXY,
+      zMin: Math.min(0, minZ - padZ),
+      zMax: maxZ + padZ,
+    },
+  };
+  return fkTraceCache;
+}
+
+function updateFkTopViewVisibility() {
+  if (!elements.fkTopViewDock) return;
+  const episode = selectedEpisode();
+  const visible = Boolean(
+    state.view === "replay"
+    && episode
+    && ["visual", "compare"].includes(state.replayMode)
+    && hasSimulatorTwin(episode),
+  );
+  elements.fkTopViewDock.hidden = !visible;
+  if (elements.fkTopViewBody) elements.fkTopViewBody.hidden = fkTopViewCollapsed;
+  if (visible && !fkTopViewCollapsed && fkLastSpatialPayload) {
+    renderFkTopView(fkLastSpatialPayload);
+  }
+}
+
+function renderFkTopView(payload) {
+  fkLastSpatialPayload = payload;
+  if (!elements.fkTopViewCanvas || !elements.fkTopViewDock || elements.fkTopViewDock.hidden || fkTopViewCollapsed) {
+    return;
+  }
+  const cache = buildFkTraceCache(payload?.trace);
+  if (!cache) return;
+  const { first, second, alpha, frameIndex, contacts = [] } = payload;
+  const interpPosMm = (bi) => [
+    (first.p[bi * 3] + (second.p[bi * 3] - first.p[bi * 3]) * alpha) * 1000,
+    (first.p[bi * 3 + 1] + (second.p[bi * 3 + 1] - first.p[bi * 3 + 1]) * alpha) * 1000,
+    (first.p[bi * 3 + 2] + (second.p[bi * 3 + 2] - first.p[bi * 3 + 2]) * alpha) * 1000,
+  ];
+
+  const tipNow = cache.tipIdx >= 0 ? interpPosMm(cache.tipIdx) : null;
+  const pieceNow = cache.pieceIdx >= 0 ? interpPosMm(cache.pieceIdx) : null;
+  if (elements.fkHudGripper) {
+    elements.fkHudGripper.textContent = tipNow
+      ? `${tipNow[0].toFixed(0)}, ${tipNow[1].toFixed(0)}, ${tipNow[2].toFixed(0)}`
+      : "—";
+  }
+  if (elements.fkHudPiece) {
+    elements.fkHudPiece.textContent = cache.pieceName ? formatIdentifier(cache.pieceName) : "None moved";
+  }
+  if (elements.fkHudPieceDelta) {
+    if (pieceNow && cache.piecePath.length) {
+      const p0 = cache.piecePath[0];
+      const dxy = Math.hypot(pieceNow[0] - p0[0], pieceNow[1] - p0[1]);
+      const dz = pieceNow[2] - p0[2];
+      elements.fkHudPieceDelta.textContent = `${dxy.toFixed(1)} / ${dz >= 0 ? "+" : ""}${dz.toFixed(1)} mm`;
+    } else {
+      elements.fkHudPieceDelta.textContent = "—";
+    }
+  }
+  if (elements.fkHudContacts) {
+    elements.fkHudContacts.textContent = String(contacts.length || 0);
+  }
+
+  const canvas = elements.fkTopViewCanvas;
+  const rect = canvas.getBoundingClientRect();
+  const w = Math.max(260, Math.round(rect.width || 620));
+  const h = Math.max(150, Math.round(rect.height || 176));
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  if (canvas.width !== Math.round(w * dpr) || canvas.height !== Math.round(h * dpr)) {
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(h * dpr);
+  }
+  const ctx = canvas.getContext("2d");
+  if (!ctx) return;
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  ctx.fillStyle = "#0b0e13";
+  ctx.fillRect(0, 0, w, h);
+
+  const splitX = Math.round(w * 0.56);
+  ctx.strokeStyle = "#1d2532";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(splitX + 0.5, 6);
+  ctx.lineTo(splitX + 0.5, h - 6);
+  ctx.stroke();
+
+  const b = cache.bounds;
+  const drawOrthoPane = ({ x0, y0, pw, ph, title, xLabel, uMin, uMax, vMin, vMax, project }) => {
+    ctx.fillStyle = "#9bb0ca";
+    ctx.font = '600 10px ui-monospace, "SFMono-Regular", Menlo, monospace';
+    ctx.textAlign = "left";
+    ctx.textBaseline = "top";
+    ctx.fillText(title, x0, 6);
+
+    const spanU = Math.max(80, uMax - uMin);
+    const spanV = Math.max(80, vMax - vMin);
+    const ratio = pw / Math.max(1, ph);
+    let halfU = spanU * 0.5;
+    let halfV = spanV * 0.5;
+    if (halfU / halfV < ratio) halfU = halfV * ratio;
+    else halfV = halfU / ratio;
+    const cu = (uMin + uMax) * 0.5;
+    const cv = (vMin + vMax) * 0.5;
+    const au0 = cu - halfU;
+    const au1 = cu + halfU;
+    const av0 = cv - halfV;
+    const av1 = cv + halfV;
+    const toPx = (u, v) => [
+      x0 + ((u - au0) / (au1 - au0)) * pw,
+      y0 + (1 - (v - av0) / (av1 - av0)) * ph,
+    ];
+
+    ctx.fillStyle = "#0f141d";
+    ctx.fillRect(x0, y0, pw, ph);
+    ctx.strokeStyle = "#243044";
+    ctx.strokeRect(x0 + 0.5, y0 + 0.5, pw - 1, ph - 1);
+
+    ctx.font = '500 9px ui-monospace, "SFMono-Regular", Menlo, monospace';
+    for (const frac of [0, 0.25, 0.5, 0.75, 1]) {
+      const gx = x0 + frac * pw;
+      const gy = y0 + frac * ph;
+      if (frac > 0 && frac < 1) {
+        ctx.strokeStyle = "#192231";
+        ctx.beginPath();
+        ctx.moveTo(gx, y0);
+        ctx.lineTo(gx, y0 + ph);
+        ctx.moveTo(x0, gy);
+        ctx.lineTo(x0 + pw, gy);
+        ctx.stroke();
+      }
+      if (frac === 0 || frac === 0.5 || frac === 1) {
+        const uv = Math.round(au0 + frac * (au1 - au0));
+        const vv = Math.round(av1 - frac * (av1 - av0));
+        ctx.fillStyle = "#7a8da6";
+        ctx.textAlign = frac === 0 ? "left" : frac === 1 ? "right" : "center";
+        ctx.textBaseline = "top";
+        ctx.fillText(String(uv), gx, y0 + ph + 3);
+        ctx.textAlign = "right";
+        ctx.textBaseline = frac === 0 ? "top" : frac === 1 ? "bottom" : "middle";
+        ctx.fillText(String(vv), x0 - 4, gy);
+      }
+    }
+    ctx.fillStyle = "#8a9cb6";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "bottom";
+    ctx.fillText(xLabel, x0 + pw / 2, h - 1);
+
+    const strokePath = (pts, endIdx, color, lineWidth) => {
+      if (pts.length < 2) return;
+      const limit = Math.min(pts.length - 1, endIdx);
+      if (limit < 1) return;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = lineWidth;
+      ctx.beginPath();
+      for (let i = 0; i <= limit; i += 1) {
+        const [u, v] = project(pts[i]);
+        const [px, py] = toPx(u, v);
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      }
+      ctx.stroke();
+    };
+
+    // Full faint tip path + bright active tip path
+    strokePath(cache.tipPath, cache.tipPath.length - 1, "rgba(126, 178, 255, 0.24)", 1.2);
+    strokePath(cache.tipPath, frameIndex, "#7eb2ff", 2);
+    // Moving piece path in amber
+    if (cache.piecePath.length) {
+      strokePath(cache.piecePath, cache.piecePath.length - 1, "rgba(245, 158, 11, 0.26)", 1.2);
+      strokePath(cache.piecePath, frameIndex, "#f59e0b", 2.1);
+    }
+
+    // Active contacts (orange dots)
+    for (const c of contacts) {
+      if (!Array.isArray(c) || c.length < 5) continue;
+      const [u, v] = project([c[2] * 1000, c[3] * 1000, c[4] * 1000]);
+      const [cx, cy] = toPx(u, v);
+      ctx.fillStyle = "rgba(255, 106, 51, 0.85)";
+      ctx.beginPath();
+      ctx.arc(cx, cy, 3.2, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // Current kinematic chain with base -> tip gradient
+    if (cache.bestChain.length) {
+      const chainPx = cache.bestChain.map((bi) => {
+        const [u, v] = project(interpPosMm(bi));
+        return toPx(u, v);
+      });
+      ctx.strokeStyle = "rgba(155, 190, 255, 0.85)";
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      chainPx.forEach(([px, py], i) => {
+        if (i === 0) ctx.moveTo(px, py);
+        else ctx.lineTo(px, py);
+      });
+      ctx.stroke();
+      chainPx.forEach(([px, py], i) => {
+        ctx.fillStyle = fkChainColor(i, chainPx.length);
+        ctx.strokeStyle = "#0b0e13";
+        ctx.lineWidth = 1.1;
+        ctx.beginPath();
+        ctx.arc(px, py, i === chainPx.length - 1 ? 3.8 : 2.8, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      });
+    }
+
+    // Current tracked piece marker
+    if (pieceNow) {
+      const [u, v] = project(pieceNow);
+      const [px, py] = toPx(u, v);
+      ctx.fillStyle = "#fbbf24";
+      ctx.strokeStyle = "#0b0e13";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(px, py, 4.2, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.stroke();
+    }
+  };
+
+  drawOrthoPane({
+    x0: 38,
+    y0: 22,
+    pw: Math.max(80, splitX - 50),
+    ph: Math.max(60, h - 46),
+    title: "Top view X–Y (board plane, mm)",
+    xLabel: "X (mm)",
+    uMin: b.xMin,
+    uMax: b.xMax,
+    vMin: b.yMin,
+    vMax: b.yMax,
+    project: (pt) => [pt[0], pt[1]],
+  });
+
+  drawOrthoPane({
+    x0: splitX + 40,
+    y0: 22,
+    pw: Math.max(80, w - splitX - 52),
+    ph: Math.max(60, h - 46),
+    title: "Side elevation X–Z (Z up, mm)",
+    xLabel: "X (mm)",
+    uMin: b.xMin,
+    uMax: b.xMax,
+    vMin: b.zMin,
+    vMax: b.zMax,
+    project: (pt) => [pt[0], pt[2]],
+  });
+}
+
 async function ensureThreeViewer() {
   if (state.threeViewer) return state.threeViewer;
   if (state.threeViewerPromise) return state.threeViewerPromise;
@@ -2249,6 +2636,9 @@ async function ensureThreeViewer() {
     });
     viewer.onTime = ({ fraction, current }) => {
       if (state.replayMode === "visual") updateProgress(fraction, current);
+    };
+    viewer.onSpatialFrame = (spatial) => {
+      renderFkTopView(spatial);
     };
     viewer.onPlayState = (playing) => {
       if (state.replayMode !== "visual") return;
@@ -2695,6 +3085,7 @@ function setReplayMode(mode, { pauseCurrent = true } = {}) {
     renderTimelineTicks(episode);
   }
   updateVisualTwinSeam();
+  updateFkTopViewVisibility();
 }
 
 function updateTransportSemantics(episode) {
@@ -4685,8 +5076,15 @@ elements.video.addEventListener("seeked", drawVisualTwinFrame);
 window.addEventListener("resize", () => {
   updateVisualTwinSeam();
   drawVisualTwinFrame();
+  if (fkLastSpatialPayload) renderFkTopView(fkLastSpatialPayload);
 });
 elements.threeReset.addEventListener("click", () => state.threeViewer?.resetCamera());
+elements.fkTopViewToggle?.addEventListener("click", () => {
+  fkTopViewCollapsed = !fkTopViewCollapsed;
+  elements.fkTopViewToggle.setAttribute("aria-expanded", String(!fkTopViewCollapsed));
+  text(elements.fkTopViewToggle, fkTopViewCollapsed ? "Show" : "Hide");
+  updateFkTopViewVisibility();
+});
 elements.liveSimulationReset.addEventListener("click", () => state.liveSimViewer?.resetCamera());
 elements.liveWorkspaceReset.addEventListener("click", () => state.liveWorkspaceViewer?.resetCamera());
 document.querySelectorAll("[data-live-mode]").forEach((button) => {

@@ -332,6 +332,63 @@ class StudioLiveTest(unittest.TestCase):
         finally:
             service.shutdown()
 
+    def test_follower_only_passive_readback_works_without_leader_arm(self) -> None:
+        class FollowerOnlyRecorder(FakeRecorder):
+            def preflight(self) -> dict[str, Any]:
+                return {
+                    "devices": {
+                        "leader": {"connected": False, "port": None},
+                        "follower": {"connected": True, "port": "/dev/follower-only"},
+                    },
+                    "calibrations": {
+                        "leader": {"present": False, "path": None, "sha256": None},
+                        "follower": {
+                            "present": True,
+                            "path": "/tmp/so101_follower.json",
+                            "sha256": "f9bcd248f93c859fac2fe51e672b514b1b87e1fc0049bebd0a77f68f8f3c3f50",
+                        },
+                    },
+                    "modes": {"physical_follower": {"ready": False}},
+                }
+
+        reads: list[tuple[str, str]] = []
+
+        def fake_passive_read(port: str, cal_path: Any) -> dict[str, Any]:
+            reads.append((port, str(cal_path)))
+            return {
+                "schema_version": "sim2claw.live_arm_observation.v1",
+                "leader_degrees": None,
+                "follower_degrees": [-9.0, -105.0, 95.5, -103.0, 130.0, 0.5],
+                "physical_follower_torque_enabled": False,
+                "torque_bits": [0, 0, 0, 0, 0, 0],
+                "all_six_torque_off": True,
+                "register_writes_sent": 0,
+                "physical_motion_commanded": False,
+            }
+
+        service = LiveWorkspaceService(
+            FollowerOnlyRecorder(ready=False),
+            camera_discovery=_camera_inventory,
+            gateway_factory=FakeGateway,
+            passive_follower_reader=fake_passive_read,
+        )
+        service.mirror = FakeMirror()  # type: ignore[assignment]
+        try:
+            live = service.start_session()
+            self.assertEqual(FakeGateway.instances, [])
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(live["arm"]["status"], "live")
+            self.assertTrue(live["arm"]["connected"])
+            self.assertTrue(live["arm"]["fresh"])
+            self.assertEqual(
+                live["arm"]["pose_source"], "physical_follower_passive_zero_write"
+            )
+            self.assertEqual(live["arm"]["register_writes_sent"], 0)
+            self.assertTrue(live["arm"]["all_six_torque_off"])
+            self.assertEqual(live["arm"]["follower_degrees"][1], -105.0)
+        finally:
+            service.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
