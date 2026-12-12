@@ -2194,6 +2194,16 @@ class SO101PhysicalBenchAdapter:
         sess = self._ensure_session_open()
         t0 = time.monotonic()
         place_xyz = np.asarray(self._request.place_pose_target_m, dtype=np.float64)
+        # For in-place pick-and-replace benchmarks (P -> lift -> P), once closed-loop wrist IBVS
+        # has visually centered the jaws on the physical object at self._cur_pick_xyz, return it to
+        # that exact visually-aligned FK coordinate rather than an uncompensated initial hint.
+        is_in_place = str((self._request.extra or {}).get("benchmark_kind", "")) == "in_place_pick_and_replace"
+        has_wrist_align = any(
+            d.mode == "closed_loop_wrist_ibvs" and d.action in ("apply_correction", "within_tolerance")
+            for d in self._alignment_decisions
+        )
+        if is_in_place and has_wrist_align:
+            place_xyz = self._cur_pick_xyz.copy()
         p_hi = place_xyz.copy()
         p_hi[2] = max(place_xyz[2] + self._request.lift_height_m, self._cur_pick_xyz[2] + self._request.lift_height_m)
         q_hi = solve_pinch_ik(
