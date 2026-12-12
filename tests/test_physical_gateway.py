@@ -784,6 +784,27 @@ class PhysicalGatewayTest(unittest.TestCase):
         gateway.close()
         self.assertFalse(self.follower.bus.torque)
 
+    def test_sync_hold_distinguishes_target_error_from_encoder_change(self) -> None:
+        gateway = SO101PhysicalGateway(
+            self.identity, device_factory=self.factory, sleep=lambda _seconds: None
+        )
+        measured = self.follower.values.copy()
+        hold_target = measured.copy()
+        hold_target[3] += 4.0
+        # Simulate a projected hold goal and a stationary physical encoder.
+        gateway.sync_hold_anchor = lambda _observation: hold_target.copy()
+        try:
+            with self.assertRaisesRegex(
+                PhysicalGatewayError, r"wrist_flex target minus reading \+4.00°, encoder change \+0.00°"
+            ) as raised:
+                gateway.synchronize_to_leader()
+            details = raised.exception.details
+            np.testing.assert_allclose(details["follower_hold_start_degrees"], measured)
+            np.testing.assert_allclose(details["follower_hold_target_degrees"], hold_target)
+            np.testing.assert_allclose(details["follower_encoder_change_degrees"], np.zeros(6))
+        finally:
+            gateway.close()
+
     def test_sync_refuses_large_pose_mismatch_before_torque(self) -> None:
         self.follower.values[1] = STALL_TIMEOUT_SECONDS * 10
         with self.assertRaisesRegex(

@@ -1596,6 +1596,68 @@ class SO101PhysicalGateway:
             ),
         }
 
+    def sync_hold_anchor(self, measured: np.ndarray) -> np.ndarray:
+        """Use the nearest legal wrist goal for the measured folded-rest take-up."""
+        anchor = measured.copy()
+        if (self.verify_arm_goal_readback
+            and self.identity.follower_calibration_sha256 ==
+                "5f8357c4370b2dca98c48b063b6f702144cb3f2a56176c44c4e366e49c85bb88"
+            and measured[1] < -100 and measured[2] > 90
+            and self.lower_limits[3] - 4 * 360 / 4095 - 1e-9 <= measured[3] < self.lower_limits[3]):
+            anchor[3] = self.lower_limits[3]
+        return anchor
+
+    def _activate_verified_sync_hold(self, target: np.ndarray, *, goal_reused: bool = False) -> None:
+        """Latch verified hold goals and engage the six axes as one group."""
+        bus = self.follower.bus
+        trace = self.arm_goal_readback = {"requested": target.tolist(), "goal_reused": goal_reused, "phases": []}
+
+        def bank(register, normalize=False):
+            values = bus.sync_read(register, normalize=normalize, num_retry=0)
+            if set(values) != set(ROBOT_JOINTS) or not np.isfinite(list(values.values())).all():
+                raise PhysicalGatewayError(f"Incomplete startup {register} readback.")
+            return np.array([values[j] for j in ROBOT_JOINTS])
+
+        def verify_phase(name):
+            phase = {"phase": name, "time": self.clock()}
+            trace["phases"].append(phase)
+            torque = bank("Torque_Enable")
+            phase["torque"] = torque.tolist()
+            actual = bank("Present_Position", True)
+            phase["position"] = actual.tolist()
+            goals = bank("Goal_Position", True)
+            phase["goals"] = goals.tolist()
+            phase["loaded_axes"] = [
+                self.read_motor_diagnostic_block(j)
+                for j in ("shoulder_lift", "elbow_flex", "wrist_flex")
+            ]
+            residual = actual - target
+            residual[4] = shortest_delta_degrees(actual[4], target[4])
+            if (np.any(np.abs(goals - target) > 0.2)
+                or np.any(self.sync_hold_anchor(actual) < self.lower_limits) or np.any(actual > self.upper_limits)
+                or np.max(np.abs(residual[:5])) > POST_HOLD_BODY_TOLERANCE_DEG
+                or abs(residual[5]) > POST_HOLD_GRIPPER_TOLERANCE
+                or any(row["status"] for row in phase["loaded_axes"])):
+                raise PhysicalGatewayError(f"Startup hold failed during {name}.", details=trace)
+            return torque
+
+        try:
+            torque = verify_phase("retained_goal" if goal_reused else "after_goal")
+            if goal_reused and np.any(torque != 0):
+                raise PhysicalGatewayError("Torque changed before staged group enable.", details=trace)
+            if np.all(torque == 0):
+                bus.sync_write("Torque_Enable", 1, normalize=False, num_retry=0)
+            elif not np.all(torque == 1):
+                raise PhysicalGatewayError("Partial torque engagement after hold goal.", details=trace)
+            if not np.all(verify_phase("activation_readback") == 1):
+                raise PhysicalGatewayError("Group torque engagement failed.", details=trace)
+            bus.sync_write("Lock", 1, normalize=False, num_retry=0)
+            if not np.all(bank("Lock") == 1):
+                raise PhysicalGatewayError("Servo lock readback failed.", details=trace)
+        except Exception:
+            self.close()
+            raise
+
     def synchronize_to_leader(self) -> dict[str, Any]:
         """Ramp a nearby follower to the leader pose while retaining torque ownership."""
 
@@ -1656,28 +1718,58 @@ class SO101PhysicalGateway:
         torque = self._read_optional("Torque_Enable")
         if torque is not None and any(float(value) != 0.0 for value in torque.values()):
             raise PhysicalGatewayError("Follower torque was not off before sync.")
-        self._send_follower_action(_position_dict(follower))
-        self._enable_follower_torque()
+        measured_start = follower.copy()
+        follower = self.sync_hold_anchor(measured_start)
+        if self.verify_arm_goal_readback and (np.any(follower < self.lower_limits) or np.any(follower > self.upper_limits)):
+            raise PhysicalGatewayError("Initial hold goal outside the calibrated range.")
+        delta = target - follower
+        if self.verify_arm_goal_readback:
+            saved_goals = self.follower.bus.sync_read("Goal_Position", normalize=True, num_retry=0)
+            if set(saved_goals) != set(ROBOT_JOINTS):
+                raise PhysicalGatewayError("Incomplete retained hold goal readback.")
+            retained = np.asarray([saved_goals[joint] for joint in ROBOT_JOINTS])
+            reuse = bool(np.allclose(retained, follower, rtol=0, atol=1e-8))
+            if not reuse:
+                self._send_follower_action(_position_dict(follower))
+            self._activate_verified_sync_hold(follower, goal_reused=reuse)
+        else:
+            self._send_follower_action(_position_dict(follower))
+            self._enable_follower_torque()
         self.torque_enabled = True
         self.sleep(HOLD_SETTLE_SECONDS)
         held = action_vector(self.follower.get_observation())
+        _finite(held, "follower position after startup hold")
         hold_residual = follower - held
-        hold_residual[4] = shortest_delta_degrees(
-            float(follower[4]),
-            float(held[4]),
-        )
-        if (
-            float(np.max(np.abs(hold_residual[:5]))) > POST_HOLD_BODY_TOLERANCE_DEG
-            or abs(float(hold_residual[5])) > POST_HOLD_GRIPPER_TOLERANCE
-        ):
+        hold_residual[4] = shortest_delta_degrees(follower[4], held[4])
+        encoder_change = held - measured_start
+        encoder_change[4] = shortest_delta_degrees(held[4], measured_start[4])
+        hold_readback = {
+            "follower_hold_start_degrees": measured_start.tolist(),
+            "follower_hold_target_degrees": follower.tolist(),
+            "follower_hold_actual_degrees": held.tolist(),
+            "follower_hold_residual_degrees": hold_residual.tolist(),
+            "follower_encoder_change_degrees": encoder_change.tolist(),
+        }
+        if self.arm_goal_readback is not None:
+            self.arm_goal_readback["settled_hold"] = hold_readback
+        body_index = int(np.argmax(np.abs(hold_residual[:5])))
+        faults = []
+        if abs(hold_residual[body_index]) > POST_HOLD_BODY_TOLERANCE_DEG:
+            faults.append(
+                f"{ROBOT_JOINTS[body_index]} target minus reading "
+                f"{hold_residual[body_index]:+.2f}°, encoder change "
+                f"{encoder_change[body_index]:+.2f}° since pre-arm"
+            )
+        if abs(hold_residual[5]) > POST_HOLD_GRIPPER_TOLERANCE:
+            faults.append(
+                f"gripper target minus reading {hold_residual[5]:+.2f} percentage points, "
+                f"encoder change {encoder_change[5]:+.2f} points since pre-arm"
+            )
+        if faults:
             raise PhysicalGatewayError(
-                "Follower moved unexpectedly while establishing the sync hold.",
+                "Follower startup hold missed its target. " + ". ".join(faults) + ".",
                 details=_pose_diagnostics(
-                    "sync_initial_hold",
-                    leader=leader,
-                    follower=held,
-                    follower_hold_start_degrees=follower.tolist(),
-                    follower_hold_residual_degrees=hold_residual.tolist(),
+                    "sync_initial_hold", leader=leader, follower=held, **hold_readback
                 ),
             )
 
