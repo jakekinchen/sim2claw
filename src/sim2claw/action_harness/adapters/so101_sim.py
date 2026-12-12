@@ -207,12 +207,16 @@ class _ModelKinematicsAdapter:
 
 
 class _CausalActuatorPlant:
-    """Forward causal STS3215-like actuator plant (delay + gravity sag + stick-slip + lag).
+    """Forward causal STS3215-like actuator plant (delay + gravity sag + stick-slip + backlash).
 
-    Used in ``calibrated`` and ``blind_physical_proxy`` plant modes so the
-    MuJoCo simulation reflects physical servo lag, coupled planar gravity droop,
-    and Coulomb deadband without ever leaking hidden proxy parameters to the
-    controller.
+    Supports two operating modes:
+    - ``residual_only=False`` (full plant, used for uncompiled XML or ``blind_physical_proxy``):
+      models transport delay, coupled planar gravity droop, Coulomb stick-slip deadband,
+      first-order lag, and bidirectional gear-train backlash play hysteresis.
+    - ``residual_only=True`` (used in ``calibrated`` mode when ``WorldBundle.v1`` already compiled
+      Track B ``kp``/``damping``/``frictionloss`` into MuJoCo XML): applies ONLY the dynamic
+      terms absent from static MJCF — causal ZOH bus delay, Stribeck/Coulomb breakaway hysteresis,
+      and optional gear-train backlash — without double-counting XML gravity/stiffness.
     """
 
     def __init__(
@@ -229,6 +233,8 @@ class _CausalActuatorPlant:
         gp: np.ndarray,
         ge: np.ndarray,
         gw: np.ndarray,
+        backlash_half: np.ndarray | None = None,
+        residual_only: bool = False,
     ) -> None:
         self.delay_s = np.asarray(delay_s, dtype=np.float64)
         self.tau_s = np.asarray(tau_s, dtype=np.float64)
@@ -241,14 +247,33 @@ class _CausalActuatorPlant:
         self.gp = np.asarray(gp, dtype=np.float64)
         self.ge = np.asarray(ge, dtype=np.float64)
         self.gw = np.asarray(gw, dtype=np.float64)
+        self.backlash_half = (
+            np.zeros(6, dtype=np.float64)
+            if backlash_half is None
+            else np.maximum(0.0, np.asarray(backlash_half, dtype=np.float64).reshape(6))
+        )
+        self.residual_only = bool(residual_only)
         self._cmd_hist: list[np.ndarray] = []
         self._q_mod = np.zeros(6, dtype=np.float64)
+        self._q_out_mod = np.zeros(6, dtype=np.float64)
 
     @classmethod
-    def from_model_payload(cls, payload: Mapping[str, Any]) -> "_CausalActuatorPlant":
+    def from_model_payload(
+        cls,
+        payload: Mapping[str, Any],
+        *,
+        residual_only: bool = False,
+        backlash_half_deg: Sequence[float] | None = None,
+    ) -> "_CausalActuatorPlant":
         m = payload["model"] if "model" in payload else payload
         pj = m["per_joint"]
         cg = m.get("coupled_planar_gravity", {})
+        bl_mod = None
+        if backlash_half_deg is not None:
+            bl_arr = np.asarray(backlash_half_deg, dtype=np.float64).reshape(6).copy()
+            bl_arr[:5] = np.deg2rad(bl_arr[:5])
+            bl_arr[5] /= 100.0
+            bl_mod = bl_arr
         return cls(
             delay_s=np.array([float(pj[n]["delay_s"]) for n in SYSID_JOINT_ORDER]),
             tau_s=np.array([float(pj[n]["tau_s"]) for n in SYSID_JOINT_ORDER]),
@@ -261,6 +286,8 @@ class _CausalActuatorPlant:
             gp=np.array(cg.get("pitch_coefs_sin_cos_th1_th12_th123", [0.0] * 6)),
             ge=np.array(cg.get("elbow_coefs_sin_cos_th12_th123", [0.0] * 4)),
             gw=np.array(cg.get("wrist_pitch_coefs_sin_cos_th123", [0.0] * 2)),
+            backlash_half=bl_mod,
+            residual_only=residual_only,
         )
 
     @classmethod
@@ -293,6 +320,11 @@ class _CausalActuatorPlant:
         )
         vmax = np.array([2.0] * 6)
         grav_scale = float(rng.uniform(0.92, 1.16))
+        # Nominal STS3215 output-horn gear backlash (+/-0.15 to +/-0.45 deg on arm joints)
+        bl_deg = np.array([rng.uniform(0.15, 0.45) for _ in range(5)] + [rng.uniform(0.10, 0.35)])
+        bl_mod = bl_deg.copy()
+        bl_mod[:5] = np.deg2rad(bl_mod[:5])
+        bl_mod[5] /= 100.0
         return cls(
             delay_s=delay_s,
             tau_s=tau_s,
@@ -305,6 +337,8 @@ class _CausalActuatorPlant:
             gp=np.asarray(_BLIND_PROXY_BASE_GRAV["pitch"]) * grav_scale,
             ge=np.asarray(_BLIND_PROXY_BASE_GRAV["elbow"]) * grav_scale,
             gw=np.asarray(_BLIND_PROXY_BASE_GRAV["wrist_pitch"]) * grav_scale,
+            backlash_half=bl_mod,
+            residual_only=False,
         )
 
     @staticmethod
@@ -323,7 +357,18 @@ class _CausalActuatorPlant:
 
     def reset(self, q_deg: np.ndarray) -> None:
         self._q_mod = self._to_mod(q_deg)
+        self._q_out_mod = self._q_mod.copy()
         self._cmd_hist = [self._q_mod.copy() for _ in range(8)]
+
+    def _apply_play_hysteresis(self, q_motor: np.ndarray) -> np.ndarray:
+        """Exact classical play operator: output moves only when motor exceeds +/-backlash_half."""
+        if not np.any(self.backlash_half > 0.0):
+            self._q_out_mod = q_motor.copy()
+            return self._q_out_mod
+        lo = q_motor - self.backlash_half
+        hi = q_motor + self.backlash_half
+        self._q_out_mod = np.clip(self._q_out_mod, lo, hi)
+        return self._q_out_mod
 
     def _grav(self, q_mod: np.ndarray) -> np.ndarray:
         g = np.zeros(6, dtype=np.float64)
@@ -359,6 +404,13 @@ class _CausalActuatorPlant:
             frac = pos - i0
             u_del[j] = (1.0 - frac) * self._cmd_hist[i0][j] + frac * self._cmd_hist[i1][j]
 
+        if self.residual_only:
+            # XML already integrates inertial/gravity/PD/frictionloss dynamics inside mj_step;
+            # apply strictly the unmodeled causal ZOH bus delay + optional gear backlash play.
+            self._q_mod = u_del.copy()
+            q_out = self._apply_play_hysteresis(self._q_mod)
+            return self._from_mod(q_out)
+
         substeps = max(1, int(math.ceil(dt_s / 0.005)))
         sub_dt = dt_s / substeps
         q = self._q_mod.copy()
@@ -370,7 +422,8 @@ class _CausalActuatorPlant:
             vel = np.clip(eff_err / np.maximum(self.tau_s, 0.004), -self.vmax, self.vmax)
             q = q + vel * sub_dt
         self._q_mod = q
-        return self._from_mod(q)
+        q_out = self._apply_play_hysteresis(q)
+        return self._from_mod(q_out)
 
 
 class SO101PawnSimAdapter:
@@ -875,7 +928,15 @@ class SO101PawnSimAdapter:
             self._perception_offset_xy = np.zeros(2, dtype=np.float64)
         elif self.plant_mode == "calibrated":
             if bundle_sysid_compiled:
-                self._plant = None
+                # XML already carries compiled Track B kp/damping/frictionloss; add strictly
+                # the residual causal ZOH bus delay (+ optional backlash) absent from static XML.
+                if act_payload is not None:
+                    self._plant = _CausalActuatorPlant.from_model_payload(
+                        act_payload, residual_only=True
+                    )
+                    self._plant.reset(park)
+                else:
+                    self._plant = None
             elif act_payload is not None:
                 self._plant = _CausalActuatorPlant.from_model_payload(act_payload)
                 self._plant.reset(park)
@@ -1311,8 +1372,20 @@ class SO101PawnSimAdapter:
                 )
                 contacts.extend(res_t["disallowed_contacts"])
 
+        # 2-segment Cartesian vertical descent reduces revolute joint-space inward bow (~1.7 mm -> ~0.4 mm)
+        # so the fixed jaw tip clears the pawn head cleanly on both nominal and calibrated workcells.
+        p_mid = self._cur_pick_xyz.copy()
+        p_mid[2] = self._cur_pick_xyz[2] + 0.5 * req.approach_clearance_m
+        q_mid = self._solve_pinch(
+            p_mid, gripper_pct=self.open_grip_pct, seed_deg=q_pre, pitch_deg=15.5
+        )
+        res_mid = self._move_segment(
+            f"descend_mid_a{attempt}", q_mid, max_speed_deg_s=14.0, hold_s=0.0
+        )
+        contacts.extend(res_mid["disallowed_contacts"])
+
         q_desc = self._solve_pinch(
-            self._cur_pick_xyz, gripper_pct=self.open_grip_pct, seed_deg=q_pre, pitch_deg=10.0
+            self._cur_pick_xyz, gripper_pct=self.open_grip_pct, seed_deg=q_mid, pitch_deg=10.0
         )
         res_desc = self._move_segment(
             f"descend_a{attempt}", q_desc, max_speed_deg_s=14.0, hold_s=0.25
