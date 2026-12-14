@@ -120,6 +120,27 @@ identity retain their separate meanings. Current G1 covers only the ten direct
 sources in the recipe, not the full transitive asset closure required by G2.
 The task is not currently a battery-removal simulator or trained capability.
 
+## Managed execution across embodiments (2026-12-14; planning only)
+
+[Decision 0014](../decisions/0014-managed-robotics-execution.md) governs
+successor common execution semantics. Share task-level action intent,
+completion/refusal/cancellation events, observation identities, resource
+ownership and receipt lineage, not a universal joint vector or controller
+clock. Arm manipulation and duck posture/locomotion keep their native
+contracts and safety gates; the shared workcell owns explicit scheduling and
+contact checks. A dock/stabilize outcome can be a precondition for an arm
+service invocation only after its own evaluator and interlock are satisfied.
+No agent-managed sleeps to synchronize ordinary motion. An event-conditioned
+dwell is only appropriate when time is material to the task.
+
+Preserve G0--G7, the existing battery hardware decision, mechanical unknowns,
+and the separate repository ownership. Local VLM inference may later assist
+task-level choices through the same managed interface; it must not replace
+native control loops. Use the Mac first under a measured resource budget; a
+future CUDA node such as DGX Spark is optional and does not bypass the
+local-first or reference-evaluator rules. This note authorizes neither
+physical service nor changes to the active MicroDuck training queue.
+
 ## Local compute first
 
 The inspected workstation is an Apple M3 Ultra with 96 GiB unified memory.

@@ -3,6 +3,16 @@
 The build proceeds from requirements to fresh implementation. No phase imports
 implementation from `sim2claw-imported-archive`.
 
+## Forward architecture direction — 2026-12-14
+
+[Decision 0014](decisions/0014-managed-robotics-execution.md) defines the
+proposed common execution boundary and dependency order for future Gyroid
+integration. It reconciles the December capability stack, action harness,
+Neon qualification, Studio orchestration and experience acquisition without
+creating a parallel robotics stack. It is a roadmap, not a new live campaign.
+The July implementation state and frozen research claims below remain
+historical evidence; the live manifest and role compiler govern execution.
+
 ## Current implementation state — 2026-07-18
 
 The owner-directed Polycam chess-table request advanced the repository through
@@ -123,31 +133,95 @@ Gate: the separately owned CPU/fp32 evaluator passes every consequence and
 action-ownership gate for the declared rung. Planned stages and actions remain
 explicit in the claim.
 
-### Phase 4D — Teleoperation and sim-plus-real anchoring
+### Phase 4D — Unified experience acquisition (owner direction, 2026-12-14)
 
-Collect a small diverse source set, not exhaustive task instances. The first
-simulation recipe targets 10--20 good leader/follower source episodes plus
-repo-native constructive experts, expanded into 500--2,000 validated episodes
-for one grasp family. Cover near/far, left/right, central/edge, approach style,
-placement speed, and recovery modes; prevent rare contact/recovery data from
-being drowned out by transit.
+Treat teleoperation as an optional experience source, not a prerequisite for
+skill acquisition. Preserve previous teleoperation cohorts and frozen
+experiments as historical evidence; the earlier 10–20 demonstration /
+500–2,000 episode recipe is a comparison baseline, not a required quota.
 
-Physical teleoperation is later and separately authorized. Record leader
-targets, follower commands, actual state, timestamps, pose sensing, available
-effort/current, and outcomes. Use real episodes to anchor rather than replace
-the simulation mixture.
+Use a common versioned experience envelope across constructive simulation
+teachers, motion planning, simulated exploration/RL, authorized physical
+practice, retrieved or egocentric demonstrations, and operator teleoperation.
+Code-as-policy is an optional experimental teacher, not a parallel runtime. Record
+task and embodiment identity, source type, observation/action timestamps and
+frames, commands versus measured state, uncertainty, intervention provenance,
+termination, outcomes, evaluator identity and admission/rejection reasons.
+Keep raw evidence immutable; adapters normalize metadata without pretending
+different proof classes or action spaces are interchangeable. Reference the
+existing canonical source episode and action receipts by identity; add decision
+observations, requested actions, executed outcomes and model/runtime lineage
+only where not already represented. Do not duplicate native telemetry.
 
-Gate: synchronized data lineage, frozen sim/real mixture identity, evaluator-
-owned simulation and physical verdicts, and no authority inferred from data
-collection alone.
+Select acquisition methods by expected information gain, cost, safety and
+evidence quality, deterministically when possible. Prefer constructive experts,
+executable hypotheses and simulation;
+request additional viewpoints when geometry is uncertain; request human
+guidance when autonomous discovery is inefficient or the objective is
+ambiguous. Learned ACT/VLA/flow-matching policies may distill validated
+agent-generated or human trajectories; RL may refine contact-sensitive
+behavior. Prefer supervised imitation of verified demonstrations before RL
+when a learning deficit is identified; no particular learning method is mandatory. A separate evaluator
+owns reward/outcome verification and promotion; no self-certified success.
 
-## Phase 5 — Gateway
+Make active perception an optional runtime capability: an observer may
+request calibrated views, attach frame/pose covariance and provenance, and
+update the shared world estimate. Fiducials remain useful reference evidence,
+not a mandatory deployment input. Start with saved-image/replay fixtures;
+physical camera or robot movement requires separately granted authority.
 
-Design one versioned observation/action/acknowledgement protocol. Prove it
-locally between a real policy-server process and a MuJoCo client before any
-remote bind or robot adapter exists.
+First proposed software slice: map existing episode/source-recorder,
+gateway, SkillBridge and Neon localization interfaces to the envelope; build
+fixture adapters for constructive simulation and existing teleop evidence,
+plus an abstention/additional-observation request. Keep physical execution
+disabled. Compare autonomous-only, demonstration-seeded and hybrid
+acquisition on identical frozen tasks and evaluation budgets. Track verified
+skill success/generalization, human intervention minutes per accepted skill,
+attempts, compute/wall time, resets, safety refusals and evidence completeness.
+For model-driven acquisition also track decisions/tokens per successful task,
+verified useful episodes per compute-hour and, when measured, per kWh.
 
-Gate: exact transport replay with no policy-quality or hardware overclaim.
+Gate: schema and negative fixtures, immutable lineage, source-specific proof
+classes, no held-out leakage, independently evaluated outcomes, replayable
+rejections and no authority inferred from acquisition. This is a strategic
+roadmap proposal only: no campaign activation, hardware access, training,
+paid compute or policy promotion is authorized by this edit. The live role
+compiler and existing safety/physical prerequisites remain authoritative.
+
+## Phase 5 — Managed execution and gateway convergence
+
+Retain the existing policy-server/MuJoCo transport proof and native policy
+ABIs. For successor integration, reconcile the published action harness,
+capability registry/gateway and motion primitives against [Decision 0014](decisions/0014-managed-robotics-execution.md).
+Reuse existing contracts and adapters before introducing new types. The
+pick/place lifecycle and panel press/slide are domain implementations, not
+competing general runtimes. The model sees a task-relevant structured
+action surface; the runtime owns measured completion, timeouts, recovery
+limits, cancellation, safety and fresh observations. Preserve the reviewed
+physical gateway as a separate hardware enforcement boundary.
+
+First acceptance: one existing pick/place scenario and one panel interaction
+in simulation share invocation/outcome semantics and evidence references,
+with fault fixtures for stale observations, refusal, blocked motion, timeout,
+cancellation and duplicate requests. Independent consequence evaluators and
+proof classes remain unchanged. This is an integration gate, not a new
+universal joint ABI or a requirement to rewrite either domain runner.
+
+### Phase 5A — Local embodied inference (parallel, software only)
+
+Qualify one local vision-language inference adapter on the existing Mac
+before adding routing or compute infrastructure. Use pinned model and
+quantization identities, structured output validation, bounded context,
+cancellation, memory and latency telemetry. Compare with classical baselines,
+base checkpoints and a separately budgeted frontier reference when authorized;
+candidate Lento and Gemma checkpoints are experiments, not dependencies.
+Measure useful verified work per compute-hour and costs, not just token rate.
+See Decision 0014 for the experiment and promotion boundaries.
+
+Gate: a saved-observation replay and bounded simulation run return compatible
+outcomes and fail closed on malformed actions or unavailable models. No
+physical authority, paid compute, training or policy-quality claim follows
+from transport or inference compatibility alone.
 
 ## Phase 6 — Physical prerequisites
 
