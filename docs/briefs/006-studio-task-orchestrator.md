@@ -17,6 +17,21 @@ through a server-side model adapter. The exact provider identifier must be
 resolved and frozen by that adapter; the implementation must fail closed
 rather than silently substitute another model.
 
+## Successor direction (2026-12-14; planning only)
+
+The completed B--G experiment below retains its original exact provider,
+ACT-only allowlist, evaluator and receipt bindings. Future work follows
+[Decision 0014](../decisions/0014-managed-robotics-execution.md): extend the
+existing server-side model adapter to interchangeable local/cloud providers
+and use a task-filtered view of the existing certified capability registry,
+rather than build another registry or retain an ACT-only production interface.
+The orchestrator proposes a structured action; the managed runtime validates,
+executes, observes and verifies it before the next conflicting action.
+Completion events can wake the orchestrator; it need not guess motor-settling
+times or poll for each action. Preserve observe-only, simulation, shadow and
+separately authorized physical modes. Start with offline/simulation contracts;
+this note neither changes the historical experiment nor promotes a skill.
+
 ## Objective
 
 Add a bounded dynamic task runtime to Studio. While a user-controlled session

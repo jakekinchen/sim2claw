@@ -31,6 +31,19 @@ independent audit receipts also live under `outputs/operations-audit/`.
 Preserve the feedback journal there. Existing evidence and frozen source paths
 remain in place so citations and hashes retain their meaning.
 
+## Forward Gyroid architecture (2026-12-14)
+
+- [Decision 0014: managed robotics execution](decisions/0014-managed-robotics-execution.md)
+  — shared execution semantics, runtime/capability ownership, local inference,
+  evidence acquisition and dependency-ordered integration gates. Includes
+  pinned branch sources for the December capability stack and action harness.
+- [Manual build plan](BUILD_PLAN.md) — revised Phase 4D (unified experience)
+  and Phase 5 (managed gateway convergence and local inference).
+
+These are successor planning documents, not active campaign cards or grants of
+authority. Existing implementation and historical proof remain scoped to
+their actual commits and evaluators.
+
 ## Historical implementation and reference index
 
 The links below preserve the July 2026 implementation index. Descriptions such

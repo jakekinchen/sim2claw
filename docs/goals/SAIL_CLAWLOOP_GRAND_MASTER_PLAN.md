@@ -22,6 +22,26 @@ milestone ledger here rather than reconstructing a plan from chat history.
 
 ---
 
+## Successor integration note (2026-12-14; planning only)
+
+This plan preserves the original SAIL/ClawLoop research program and its
+frozen claims. Its historical status is not live execution authority; the
+current-state manifest and generated GOAL.md select that authority. OR156
+remains at its external-input boundary. See
+[Decision 0014](../decisions/0014-managed-robotics-execution.md) for the
+future shared managed runtime and [Phase 4D](../BUILD_PLAN.md#phase-4d--unified-experience-acquisition-owner-direction-2026-12-14)
+for the experience roadmap.
+
+Future runtime failures should reference native immutable action receipts,
+commanded/measured trajectories, timestamp/frame and calibration identities,
+observations and independent verdicts. Route discriminating evidence through
+existing SAIL admission and twin-worthiness mechanisms, not a second learning
+ledger. A tracking failure, missing observable or sim-to-real discrepancy
+is a hypothesis input, not proof of a missing mechanism. Preserve exact
+action bytes in action-frozen studies and do not reopen a closed campaign,
+alter evaluation splits, fit on held-outs, or promote a simulator/policy
+without the existing independent gates and authority.
+
 ## 1. Mission
 
 Build and evaluate a system in which deterministic calibration machinery and
