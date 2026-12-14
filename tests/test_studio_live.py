@@ -354,8 +354,11 @@ class StudioLiveTest(unittest.TestCase):
         reads: list[tuple[str, str]] = []
 
         def fake_passive_read(port: str, cal_path: Any) -> dict[str, Any]:
+            if reads:
+                raise ConnectionError("fixture lost readback")
             reads.append((port, str(cal_path)))
             return {
+                "startup_assessment": {"state": "goal_mismatch", "hardware_authority": False},
                 "schema_version": "sim2claw.live_arm_observation.v1",
                 "leader_degrees": None,
                 "follower_degrees": [-9.0, -105.0, 95.5, -103.0, 130.0, 0.5],
@@ -386,9 +389,35 @@ class StudioLiveTest(unittest.TestCase):
             self.assertEqual(live["arm"]["register_writes_sent"], 0)
             self.assertTrue(live["arm"]["all_six_torque_off"])
             self.assertEqual(live["arm"]["follower_degrees"][1], -105.0)
+            self.assertEqual(live["arm"]["startup_assessment"]["state"], "goal_mismatch")
+            lost = service.snapshot(live["session_id"], sample=True)
+            self.assertFalse(lost["arm"]["fresh"])
+            self.assertIsNone(lost["arm"]["startup_assessment"])
         finally:
             service.shutdown()
 
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_pendant_camera_activity_and_encoder_age_are_bound_to_lease():
+    now = [10.]
+    service = LiveWorkspaceService(FakeRecorder(), clock=lambda:now[0],
+                                   camera_discovery=_camera_inventory, gateway_factory=FakeGateway)
+    service.mirror = FakeMirror()
+    try:
+        token = service.start_session()["session_id"]
+        service.stream_activity["different", "logitech-overhead"] = now[0]
+        assert not service.pendant_ready(token)
+        service.stream_activity[token, "logitech-overhead"] = now[0]
+        assert service.pendant_ready(token)
+        now[0] += .41
+        assert not service.pendant_ready(token)
+        service.active_arm_provider = lambda: ({"pending":True}, "arming")
+        assert not service.snapshot(token, sample=True)["arm"]["fresh"]
+        assert token not in service.encoder_activity
+        service.end_session(token)
+        assert not service.pendant_ready(token)
+    finally:
+        service.shutdown()

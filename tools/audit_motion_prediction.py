@@ -135,7 +135,9 @@ def diagnostic(path, kind, service, models):
         receipt = json.loads(path.read_text())
         rows = receipt["trace"]
         info.update(
-            final_state=receipt["final_state"], stop_reason=receipt["stop_reason"]
+            final_state=receipt["final_state"],
+            stop_reason=receipt["stop_reason"],
+            proof_class=receipt.get("proof_class"),
         )
         if len(rows) != receipt["samples_completed"]:
             info["count_mismatch"] = True
@@ -150,8 +152,10 @@ def diagnostic(path, kind, service, models):
                 return dict(info, unscored="incomplete attempt", samples=len(rows))
     if len(rows) < 3:
         return dict(info, unscored="insufficient samples", samples=len(rows))
-    if kind == "bench":
-        stamps = [r["observability_timestamps"] for r in rows]
+    stamps = [r.get("observability_timestamps") for r in rows]
+    if kind == "bench" or (kind == "pendant" and any(s is not None for s in stamps)):
+        if not all(isinstance(s, dict) for s in stamps):
+            raise ValueError("Partial write/read timestamps")
         tc = np.array(
             [s["follower_command_call_completed_monotonic_seconds"] for s in stamps]
         )

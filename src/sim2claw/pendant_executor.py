@@ -28,6 +28,7 @@ import math
 import secrets
 import threading
 import time
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
@@ -35,6 +36,7 @@ from typing import Any, Callable, Mapping, Sequence
 import numpy as np
 
 from .digital_follower import CONTROL_HZ, make_digital_gateway
+from .release_evidence import MAX_GAP_S, RELEASE_SAMPLES, release_issue
 from .pendant_studio import PendantKinematicsService, _sim_rad_to_physical_units
 from .physical_gateway import (
     BODY_COMMAND_RATE_LIMIT_DEG_S,
@@ -81,7 +83,7 @@ class PendantExecutorConflict(PendantExecutorError):
 def _load_default_feedforward() -> tuple[SysIDv2Feedforward | None, str | None]:
     if DEFAULT_SYSID_V2_MODEL.is_file():
         return (
-            SysIDv2Feedforward.from_json(DEFAULT_SYSID_V2_MODEL),
+            SysIDv2Feedforward.from_json(DEFAULT_SYSID_V2_MODEL, max_ff_offset_deg=2.65),
             str(DEFAULT_SYSID_V2_MODEL),
         )
     return None, None
@@ -89,6 +91,13 @@ def _load_default_feedforward() -> tuple[SysIDv2Feedforward | None, str | None]:
 
 # No user flag or HTTP request can lift the pending hardware review.
 PENDANT_HARDWARE_REVIEWED = False
+
+
+@dataclass
+class _Release:
+    report: dict[str, Any] | None = None
+    issue: str | None = None
+    exception: bool = False
 
 
 class PendantPhysicalExecutor:
@@ -376,8 +385,13 @@ class PendantPhysicalExecutor:
         self._trace = []
         self._live_session = str(payload.get("live_session_id") or "")
         self._requested = payload.get("requested_tcp_xyz_m")
+        self._original_requested = self._requested
+        self._trace_intent = dict(
+            intent_generation=None, intent_seq=None, intent_received_monotonic_s=None,
+            intent_blocked=None, intent_clamped=None, intent_accepted_degrees=None,
+        )
         self._motion_id = payload.get("motion_sha256")
-        self.state.update(ready_token=None, requested_error_mm=None, executed_motion_sha256=None,
+        self.state.update(ready_token=None, requested_error_mm=None, hold_peak_mm=None, executed_motion_sha256=None,
                           requested_tcp_xyz_m=self._requested, motion_sha256=self._motion_id,
                           endpoint_error_mm=None, observed_tcp_xyz_m=None, target_reached=False)
 
@@ -442,7 +456,20 @@ class PendantPhysicalExecutor:
             return actual
         return start.copy()
 
-    def _sample(self, gateway, route, cmd, measured, elapsed, desired, start):
+    def _trace_decision(self, now, *, stale=None, goal=None):
+        # Drag callers hold the goal lock. A newer target may arrive during route checks or I/O.
+        return dict(
+            self._trace_intent,
+            decision_monotonic_s=now,
+            original_requested_tcp_xyz_m=self._original_requested,
+            requested=self._requested,
+            accepted=self.state.get("target_degrees"),
+            decision_goal_degrees=None if goal is None else goal.tolist(),
+            intent_stale=stale,
+            active_intent_monotonic_s=self._last_intent,
+        )
+
+    def _sample(self, gateway, route, cmd, measured, elapsed, desired, start, *, decision):
         if (cmd.shape != (6,) or not np.isfinite(cmd).all()
                 or np.any(cmd < gateway.lower_limits) or np.any(cmd > gateway.upper_limits)
                 or np.any(abs(cmd-start) >= EXCURSION)):
@@ -464,12 +491,14 @@ class PendantPhysicalExecutor:
                 or sample.get("elapsed_seconds", elapsed) != elapsed
                 or sample.get("elapsed_s", elapsed) != elapsed):
             raise PendantExecutorError("stale_or_invalid_feedback")
-        self._trace.append(dict(t=elapsed, desired=desired.tolist(), command=sent.tolist(),
-                                actual=actual.tolist(), requested=self._requested,
-                                accepted=self.state.get("target_degrees"),
+        stamps = sample.get("observability_timestamps")
+        active_intent = decision["active_intent_monotonic_s"]
+        self._trace.append(dict(decision, t=elapsed, desired=desired.tolist(), command=sent.tolist(),
+                                actual=actual.tolist(),
+                                observability_timestamps=dict(stamps) if isinstance(stamps, Mapping) else None,
                                 sample_ms=1000*(read_at-sent_at),
-                                intent_age_ms=None if self._last_intent is None else
-                                1000*(sent_at-self._last_intent)))
+                                intent_age_ms=None if active_intent is None else
+                                1000*(sent_at-active_intent)))
         if not np.array_equal(sent, cmd):
             raise PendantExecutorError("Gateway command diverged from checked trajectory.")
         if np.max(abs(desired[:5]-actual[:5])) > MAX_DRAG_TRACKING_ERROR_DEG:
@@ -491,14 +520,28 @@ class PendantPhysicalExecutor:
         error = float(np.linalg.norm(observed-endpoint)*1000)
         requested_error = (float(np.linalg.norm(observed-self._requested)*1000)
                            if self._requested is not None else error)
+        # A single good final tick can mask a miss during the commanded hold.
+        # Check the original Cartesian request, including any planning residual.
+        peak = None
+        if self._requested is not None:
+            tail = self._trace[-6:]
+            gaps = np.diff([s["t"] for s in tail])
+            if (len(tail) != 6 or not np.allclose([s["desired"] for s in tail], goal, rtol=0, atol=1e-6)
+                    or not np.all((gaps > 0) & (gaps <= .100001))
+                    or tail[-1]["t"] - tail[0]["t"] < .249999):
+                raise PendantExecutorError("endpoint_unverified")
+            distances = [np.linalg.norm(tcp(s["actual"])-self._requested)*1000 for s in tail]
+            if not np.isfinite(distances).all():
+                raise PendantExecutorError("endpoint_unverified")
+            peak = float(max(distances))
         self._alive()
         with self.lock:
-            self.state.update(endpoint_error_mm=error, observed_tcp_xyz_m=observed.tolist(),
+            self.state.update(endpoint_error_mm=error, hold_peak_mm=peak, observed_tcp_xyz_m=observed.tolist(),
                               requested_error_mm=requested_error)
-        if (self.clock()-self._last_feedback_s > .15 or error > 3 or requested_error > 6
+        if (self.clock()-self._last_feedback_s > .15 or error > 3 or requested_error > 3
+                or (peak is not None and peak > 3)
                 or max(abs(measured[:5]-goal[:5])) > 1 or abs(measured[5]-goal[5]) > 2):
             raise PendantExecutorError("endpoint_unverified")
-        self.state["target_reached"] = True
 
     def heartbeat(self, session_id: str, owner=None, seq=None, ready_token=None) -> dict[str, Any]:
         with self.lock:
@@ -737,6 +780,17 @@ class PendantPhysicalExecutor:
             ):
                 return self.snapshot()
             self._requested = payload.get("target_tcp_xyz_m")
+            if self._original_requested is None:
+                self._original_requested = self._requested
+            # Only a published target gets a generation here. Heartbeats can advance _generation.
+            self._trace_intent = dict(
+                intent_generation=generation,
+                intent_seq=payload.get("seq"),
+                intent_received_monotonic_s=received,
+                intent_blocked=blocked,
+                intent_clamped=clamped,
+                intent_accepted_degrees=None if blocked else candidate_phys.tolist(),
+            )
             self.state["requested_tcp_xyz_m"] = self._requested
             self._last_intent = None if blocked else received
             self.state["drag_target_clamped"] = clamped
@@ -791,7 +845,10 @@ class PendantPhysicalExecutor:
         with self.lock:
             worker = self.thread
         if worker is not None and worker.is_alive():
-            worker.join(timeout=3.0)
+            # The worker owns the bus through the entire post-disable observation.
+            worker.join(timeout=3.0 + RELEASE_SAMPLES * MAX_GAP_S)
+            if worker.is_alive():
+                raise PendantExecutorError("Shutdown timed out while awaiting torque release evidence.")
 
     def _check_deadman_or_abort(self) -> str | None:
         if self.estop_event.is_set():
@@ -834,6 +891,21 @@ class PendantPhysicalExecutor:
         except Exception:
             return None
 
+    def _release_gateway(self, gateway, result: _Release) -> None:
+        # ExitStack calls this before yielding exclusive ownership to another client.
+        with self.lock:
+            self.state["state"] = "releasing"
+            self.state["phase"] = "releasing"
+        try:
+            if gateway.connected:
+                result.report = gateway.release_with_trace()
+                result.issue = release_issue(result.report)
+            else:
+                gateway.close()
+        except Exception as error:
+            result.issue = f"Torque release error ({error}) — verify physical supply cutoff."
+            result.exception = True
+
     def _run_session(
         self,
         session_id: str,
@@ -844,8 +916,7 @@ class PendantPhysicalExecutor:
         use_feedforward: bool,
     ) -> None:
         gateway = None
-        release_report: dict[str, Any] | None = None
-        release_verified: bool | None = None
+        release = _Release()
         final_state = "completed"
         final_reason: str | None = None
         final_error: str | None = None
@@ -861,7 +932,7 @@ class PendantPhysicalExecutor:
             if self.before_arm_hook is not None:
                 self.before_arm_hook()
 
-            with self.exclusive_lock_factory():
+            with self.exclusive_lock_factory(), contextlib.ExitStack() as shutdown:
                 pre_abort = self._check_deadman_or_abort()
                 if pre_abort is not None:
                     final_state = "aborted" if pre_abort != "deadman_released" else "stopped"
@@ -869,6 +940,7 @@ class PendantPhysicalExecutor:
                     return
 
                 gateway = self.gateway_factory()
+                shutdown.callback(self._release_gateway, gateway, release)
                 route = self.route_factory(gateway.identity.follower_calibration_sha256)
 
                 registration = self._arm(gateway, route)
@@ -972,7 +1044,7 @@ class PendantPhysicalExecutor:
                     else:
                         governor.position = cmd.copy()
                     measured = self._sample(gateway, route, cmd, measured, now-start_time,
-                                            q_des, measured_start)
+                                            q_des, measured_start, decision=self._trace_decision(now))
                     err = q_des - measured
                     step_max_err = float(np.max(np.abs(err[:5])))
                     max_err_deg = max(max_err_deg, step_max_err)
@@ -1015,34 +1087,15 @@ class PendantPhysicalExecutor:
             final_reason = "unexpected_error"
             final_error = f"{type(error).__name__}: {error}"
         finally:
-            if gateway is not None:
-                with self.lock:
-                    self.state["state"] = "releasing"
-                    self.state["phase"] = "releasing"
-                try:
-                    if getattr(gateway, "connected", False):
-                        release_report = gateway.release_with_trace()
-                        release_verified = bool(
-                            not release_report.get("errors")
-                            and release_report.get("all_off_sampled")
-                        )
-                        if not release_verified:
-                            final_state = "error"
-                            final_reason = "release_verification_failed"
-                            final_error = (
-                                "Follower torque release could not be verified — "
-                                "check physical supply cutoff."
-                            )
-                    else:
-                        gateway.close()
-                        release_verified = None
-                except Exception as rel_err:
-                    release_verified = False
-                    final_state = "error"
-                    final_reason = "release_exception"
-                    final_error = (
-                        f"Torque release error ({rel_err}) — verify physical supply cutoff."
-                    )
+            release_report = release.report
+            release_verified = None if release_report is None else release.issue is None
+            if measured_start_list is not None and release_report is None and not release.issue:
+                release.issue = "Gateway disconnected without a release trace."
+            if release.issue:
+                release_verified = False
+                final_state = "error"
+                final_reason = "release_exception" if release.exception else "release_verification_failed"
+                final_error = f"{final_error} / {release.issue}" if final_error else release.issue
 
             completed_at = datetime.now(UTC).isoformat()
             receipt_payload = {
@@ -1064,6 +1117,8 @@ class PendantPhysicalExecutor:
                 "executed_motion_sha256": self.state.get("executed_motion_sha256"),
                 "observed_tcp_xyz_m": self.state.get("observed_tcp_xyz_m"),
                 "endpoint_error_mm": self.state.get("endpoint_error_mm"),
+                "requested_error_mm": self.state.get("requested_error_mm"),
+                "hold_peak_mm": self.state.get("hold_peak_mm"),
                 "trace": self._trace,
                 "samples_completed": samples_completed,
                 "total_steps": total_steps,
@@ -1077,6 +1132,7 @@ class PendantPhysicalExecutor:
             with self.lock:
                 self.state.update(
                     {
+                        "target_reached": final_state == "completed" and release_verified is True,
                         "state": final_state,
                         "phase": final_state,
                         "stop_reason": final_reason,
@@ -1095,8 +1151,7 @@ class PendantPhysicalExecutor:
         use_feedforward: bool,
     ) -> None:
         gateway = None
-        release_report: dict[str, Any] | None = None
-        release_verified: bool | None = None
+        release = _Release()
         final_state = "stopped"
         final_reason: str | None = None
         final_error: str | None = None
@@ -1112,7 +1167,7 @@ class PendantPhysicalExecutor:
             if self.before_arm_hook is not None:
                 self.before_arm_hook()
 
-            with self.exclusive_lock_factory():
+            with self.exclusive_lock_factory(), contextlib.ExitStack() as shutdown:
                 pre_abort = self._check_deadman_or_abort()
                 if pre_abort is not None:
                     final_state = "stopped" if pre_abort == "deadman_released" else "aborted"
@@ -1120,6 +1175,7 @@ class PendantPhysicalExecutor:
                     return
 
                 gateway = self.gateway_factory()
+                shutdown.callback(self._release_gateway, gateway, release)
                 route = self.route_factory(gateway.identity.follower_calibration_sha256)
 
                 registration = self._arm(gateway, route)
@@ -1253,6 +1309,7 @@ class PendantPhysicalExecutor:
                             q_des = prev_cmd.copy()
                             self._last_intent = None
                             self.state["target_degrees"] = goal.tolist()
+                        decision = self._trace_decision(now, stale=stale, goal=goal)
                     final_target_list = [round(float(v), 3) for v in goal]
 
                     delta = goal - q_des
@@ -1293,7 +1350,7 @@ class PendantPhysicalExecutor:
 
                     cmd = governor.advance(cmd)
                     measured = self._sample(gateway, route, cmd, measured, now-start_time,
-                                            next_des, measured_start)
+                                            next_des, measured_start, decision=decision)
                     err = next_des - measured
                     step_max_err = float(np.max(np.abs(err[:5])))
                     max_err_deg = max(max_err_deg, step_max_err)
@@ -1343,34 +1400,15 @@ class PendantPhysicalExecutor:
             final_reason = "unexpected_error"
             final_error = f"{type(error).__name__}: {error}"
         finally:
-            if gateway is not None:
-                with self.lock:
-                    self.state["state"] = "releasing"
-                    self.state["phase"] = "releasing"
-                try:
-                    if getattr(gateway, "connected", False):
-                        release_report = gateway.release_with_trace()
-                        release_verified = bool(
-                            not release_report.get("errors")
-                            and release_report.get("all_off_sampled")
-                        )
-                        if not release_verified:
-                            final_state = "error"
-                            final_reason = "release_verification_failed"
-                            final_error = (
-                                "Follower torque release could not be verified — "
-                                "check physical supply cutoff."
-                            )
-                    else:
-                        gateway.close()
-                        release_verified = None
-                except Exception as rel_err:
-                    release_verified = False
-                    final_state = "error"
-                    final_reason = "release_exception"
-                    final_error = (
-                        f"Torque release error ({rel_err}) — verify physical supply cutoff."
-                    )
+            release_report = release.report
+            release_verified = None if release_report is None else release.issue is None
+            if measured_start_list is not None and release_report is None and not release.issue:
+                release.issue = "Gateway disconnected without a release trace."
+            if release.issue:
+                release_verified = False
+                final_state = "error"
+                final_reason = "release_exception" if release.exception else "release_verification_failed"
+                final_error = f"{final_error} / {release.issue}" if final_error else release.issue
 
             completed_at = datetime.now(UTC).isoformat()
             receipt_payload = {

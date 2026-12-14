@@ -61,3 +61,47 @@ def test_tcp_matches_pendant_fk():
     np.testing.assert_allclose(
         audit.tcp_mm(service, [q])[0], np.array(nominal) * 1000, atol=0.001
     )
+
+
+def test_pendant_replay_never_blends_clock_sources(monkeypatch, tmp_path):
+    import json
+
+    path = tmp_path / "receipt.json"
+    rows = [{"command": [0] * 6, "actual": [0] * 6, "t": i} for i in range(3)]
+
+    def run():
+        path.write_text(
+            json.dumps(
+                {
+                    "trace": rows,
+                    "final_state": "stopped",
+                    "stop_reason": "test",
+                    "samples_completed": 3,
+                    "proof_class": "fake_gateway_drag",
+                }
+            )
+        )
+        return audit.diagnostic(path, "pendant", None, [])
+
+    monkeypatch.setattr(
+        audit, "score", lambda svc, models, te, tc, *args: {"te": te, "tc": tc}
+    )
+    coarse = run()
+    assert coarse["clock"] == "coarse same-tick approximation"
+    for i, row in enumerate(rows):
+        row["observability_timestamps"] = {
+            "follower_command_call_completed_monotonic_seconds": 10 + i * 0.05,
+            "follower_position_read_completed_monotonic_seconds": 10.003 + i * 0.05,
+        }
+    result = run()
+    assert result["proof_class"] == "fake_gateway_drag"
+    np.testing.assert_allclose(result["te"], [0, 0.05, 0.1])
+    np.testing.assert_allclose(result["tc"], [-0.003, 0.047, 0.097])
+    rows[1]["observability_timestamps"][
+        "follower_position_read_completed_monotonic_seconds"
+    ] = 10.2
+    with pytest.raises(ValueError, match="ordering"):
+        run()
+    rows[1].pop("observability_timestamps")
+    with pytest.raises(ValueError, match="Partial"):
+        run()

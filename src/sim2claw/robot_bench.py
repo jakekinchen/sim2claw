@@ -15,7 +15,7 @@ and ``exclusive_session`` so an agent can:
    joints; stall-safe contact latching on gripper).
 4. ``preview_plan(...)`` — 100% offline trajectory compilation + dense 20 Hz
    ``SyncRoute`` + calibrated-limit validation before touching hardware.
-5. ``execute_plan(...)`` — cold-boot-safe arming through ``SO101PhysicalGateway``
+5. ``execute_plan(...)`` — verified startup through ``SO101PhysicalGateway``
    with all 3 cameras verified recording BEFORE torque enable through post-
    release independent zero-write verification, auto-generating
    ``telemetry.jsonl``, ``timeline.jpg``, and ``tracking_plot.png``.
@@ -24,6 +24,7 @@ and ``exclusive_session`` so an agent can:
 from __future__ import annotations
 
 import argparse
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 import json
@@ -43,14 +44,23 @@ from .digital_follower import (
     ROOT,
     follower_endpoint,
     make_digital_gateway,
+    preview_power_transition,
     read_follower_passive,
 )
 from .physical_gateway import (
     PhysicalGatewayError,
     ROBOT_JOINTS,
     SO101PhysicalGateway,
+    shortest_delta_degrees,
 )
 from .physical_sim_replay import physical_values_to_sim
+from .release_evidence import (
+    MAX_GAP_S,
+    RAW_TOLERANCE,
+    release_issue,
+    release_offsets,
+    startup_assessment,
+)
 from .sync_capture import Camera, Capture, assigned_cameras, inventory
 from .sync_route import RECALIBRATED_FOLLOWER_PROFILE, SyncRoute
 from .sync_session import exclusive_session
@@ -898,6 +908,22 @@ def build_timeline_contact_sheet(
 # --- 100% Read-only workcell observation -------------------------------------
 
 
+def _housing_summary(preview):
+    housing = preview["housing"]
+    if not housing:
+        return "Housing clearance unknown | No verified model comparison"
+    rest = "passed" if preview["rest_geometry"] and not preview["rest_geometry_issue"] else "blocked"
+    recognition = (preview.get("natural_rest") or {}).get("exact_pose_match")
+    prefix = "Natural rest observed, support unverified | " if recognition else ""
+    warning = "Box distance disputed | " if housing.get("collision_shape_gap_disputed") else ""
+    return (
+        f"{prefix}Static power geometry {rest} | {warning}Modeled wrist margin "
+        f"{housing['collision_shape_gap_mm']:.3f} gap - {housing['guard_bias_mm']:.3f} reference "
+        f"- {housing['required_clearance_mm']:.2f} minimum = {housing['guard_margin_mm']:+.2f} mm "
+        "| Wrist and bracket gaps unmeasured"
+    )
+
+
 def observe_workcell(
     out_dir: Path,
     *,
@@ -912,6 +938,10 @@ def observe_workcell(
         port, profile = follower_endpoint()
         passive = read_follower_passive(port)
 
+    assessment = startup_assessment(passive)
+    if assessment["state"] == "invalid_observation":
+        raise PhysicalGatewayError(assessment["issue"], details=assessment)
+    transition = preview_power_transition(passive, profile, DEFAULT_CALIBRATION_PATH)
     cal = load_calibration()
     raw = list(passive["raw"])
     q_deg = raw_to_units(cal, raw)
@@ -957,9 +987,12 @@ def observe_workcell(
     dashboard_path = None
     if frames_by_cam:
         header = [
-            f"SO-101 Workcell Observation | {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')} | torque={passive['torque']} | sync_route_ok={fk['sync_route_ok']}",
-            f"q_deg={[round(float(x), 2) for x in q_deg]} | raw={raw} | retained_goals={passive['retained_goal_raw']}",
-            f"jaw_xyz_mm={[round(x * 1000, 1) for x in fk['jaw_xyz_m']]} | above_board={fk['jaw_above_board_mm']:.1f}mm | jaw_clear={fk['lowest_jaw_above_table_mm']:.1f}mm | gap={fk['housing_gap_mm']:.1f}mm",
+            f"SO-101 Workcell Observation | {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')} | alignment={assessment['state']} | torque={passive['torque']}",
+            _housing_summary(transition),
+            f"Encoder (56) {raw} | Stored command (42) {passive['retained_goal_raw']} "
+            f"| Goal feedback (67) {passive.get('goal_feedback_raw') or 'unknown'}",
+            f"q_deg={[round(float(x), 2) for x in q_deg]}",
+            f"jaw_xyz_mm={[round(x * 1000, 1) for x in fk['jaw_xyz_m']]} | above_board={fk['jaw_above_board_mm']:.1f}mm | jaw_clear={fk['lowest_jaw_above_table_mm']:.1f}mm",
         ]
         dashboard_path = str(
             build_three_cam_dashboard(
@@ -973,6 +1006,8 @@ def observe_workcell(
         "port": port,
         "profile_sha256": profile,
         "passive": passive,
+        "startup_assessment": assessment,
+        "power_transition": transition,
         "q_deg": q_deg.tolist(),
         "fk": fk,
         "camera_files": camera_files,
@@ -983,6 +1018,206 @@ def observe_workcell(
 
 
 # --- Live camera-recorded execution through SO101PhysicalGateway -------------
+
+
+def _sample_evidence(sample: Mapping[str, Any]) -> dict[str, Any]:
+    """Keep gateway timing and current provenance with each recorded row.
+
+    host_monotonic_s timestamps the returned sample, after the command and
+    position read. Preserve missing fields as unknown on older gateways.
+    """
+    return {name: sample.get(name) for name in (
+        "observability_timestamps",
+        "current_telemetry_hz",
+        "current_telemetry_elapsed_seconds",
+        "current_telemetry_sample_age_seconds",
+        "current_telemetry_stale",
+        "current_telemetry_refreshed_this_sample",
+        "current_telemetry_missed_samples",
+        "bus_read_retries_this_sample",
+        "rate_limited",
+    )}
+
+
+def _activation_refused(exc: BaseException | None) -> bool:
+    """Missing startup evidence must never exempt a session from release checks."""
+    return (
+        isinstance(exc, PhysicalGatewayError) and isinstance(exc.details, dict)
+        and exc.details.get("stage") == "digital_leader_startup"
+        and exc.details.get("activation_attempted") is False
+    )
+
+
+PARK_ALIGN_MIN_HOLD_SAMPLES = 6
+PARK_ALIGN_MIN_HOLD_SPAN_S = 0.25
+PARK_ALIGN_ARM_TOL_DEG = 1.0
+PARK_ALIGN_JAW_TOL_PCT = 2.0
+PARK_ALIGN_HOLD_S = 0.50
+PARK_ALIGN_RAMP_MAX_STEP = 0.5
+DESIGNATED_PARK_LABELS = frozenset({"park_rest", "park_3030", "park"})
+DESIGNATED_PARK_HOLD_PHASES = frozenset(f"{label}_hold" for label in DESIGNATED_PARK_LABELS)
+
+
+def evaluate_runner_startup(
+    passive: Mapping[str, Any],
+    *,
+    sync_stale_goals: bool = False,
+) -> dict[str, Any]:
+    """Single startup policy shared by waypoint and closed-loop runners.
+
+    The default (``sync_stale_goals=False``) enforces retained-goal alignment
+    within ``RAW_TOLERANCE`` (6 counts) with zero pre-enable goal writes.
+    Explicit recovery (``sync_stale_goals=True``) admits only a verified
+    all-off ``goal_mismatch`` state and delegates measured-pose goal
+    synchronization to ``SO101PhysicalGateway.arm_digital_leader``, which
+    treats the goal write as potentially energizing.
+    """
+    assessment = startup_assessment(passive)
+    will_sync = bool(sync_stale_goals and assessment["state"] == "goal_mismatch")
+    admitted = assessment["issue"] is None or will_sync
+    return {
+        "policy": "explicit_goal_sync_recovery" if sync_stale_goals else "retained_goal_only",
+        "sync_stale_goals": bool(sync_stale_goals),
+        "will_sync_goals": will_sync,
+        "admitted": admitted,
+        "refusal": None if admitted else assessment["issue"],
+        "startup_assessment": assessment,
+    }
+
+
+def plan_terminal_goal_alignment(
+    telemetry_rows: Sequence[Mapping[str, Any]],
+    expected_target: Sequence[float],
+    calibration: Mapping[str, Any],
+    *,
+    lower: np.ndarray,
+    upper: np.ndarray,
+    route: SyncRoute,
+    last_cmd: Sequence[float],
+    in_latch: bool = False,
+    now_monotonic_s: float | None = None,
+    allowed_phases: Sequence[str] | frozenset[str] = DESIGNATED_PARK_HOLD_PHASES,
+) -> dict[str, Any]:
+    """Decide whether a completed, stationary designated park hold may align Goal_Position to encoders.
+
+    Runs only after normal trajectory completion on a designated final park
+    phase (never on arbitrary holds, fault shutdown, stale observations, or
+    while a grasp latch is active). Rejects any pose outside the bounded
+    planned-park tolerance (1 deg arm / 2% jaw), non-stationary holds, or
+    poses that fail calibrated limits or SyncRoute clearance.
+    """
+    decision: dict[str, Any] = {
+        "eligible": False,
+        "attempted": False,
+        "reason": "no_telemetry",
+        "target_deg": None,
+        "target_raw": None,
+        "before_command_raw": None,
+        "residual_counts_before": None,
+        "residual_counts_after": None,
+        "ramp_samples": 0,
+        "hold_samples": 0,
+        "verified": False,
+    }
+    if not telemetry_rows:
+        return decision
+    if in_latch or telemetry_rows[-1].get("latched_grip_pct") is not None:
+        decision["reason"] = "latched_grasp_active"
+        return decision
+    last_phase = str(telemetry_rows[-1].get("phase", ""))
+    if last_phase not in allowed_phases:
+        decision["reason"] = "not_designated_park_hold"
+        return decision
+    target = np.asarray(expected_target, dtype=np.float64).reshape(6)
+    cmd_arr = np.asarray(last_cmd, dtype=np.float64).reshape(6)
+    if not (np.isfinite(target).all() and np.isfinite(cmd_arr).all()):
+        decision["reason"] = "nonfinite_target"
+        return decision
+
+    times: list[float] = []
+    poses: list[np.ndarray] = []
+    for row in reversed(telemetry_rows):
+        if str(row.get("phase", "")) != last_phase:
+            break
+        stamp = row.get("host_monotonic_s")
+        if type(stamp) not in (int, float) or not math.isfinite(float(stamp)):
+            decision["reason"] = "invalid_hold_timestamp"
+            return decision
+        stamp_f = float(stamp)
+        if times:
+            gap = times[-1] - stamp_f
+            if not 0.0 < gap <= MAX_GAP_S:
+                decision["reason"] = "discontinuous_terminal_hold"
+                return decision
+        desired = np.asarray(row.get("desired_deg", []), dtype=np.float64)
+        measured = np.asarray(row.get("measured_deg", []), dtype=np.float64)
+        if (desired.shape != (6,) or measured.shape != (6,)
+                or not (np.isfinite(desired).all() and np.isfinite(measured).all())
+                or not np.allclose(desired, target, rtol=0.0, atol=1e-7)):
+            decision["reason"] = "terminal_hold_target_mismatch"
+            return decision
+        times.append(stamp_f)
+        poses.append(measured)
+        if len(times) >= PARK_ALIGN_MIN_HOLD_SAMPLES and times[0] - stamp_f >= PARK_ALIGN_MIN_HOLD_SPAN_S - 1e-6:
+            break
+    if len(times) < PARK_ALIGN_MIN_HOLD_SAMPLES or times[0] - times[-1] < PARK_ALIGN_MIN_HOLD_SPAN_S - 1e-6:
+        decision["reason"] = "incomplete_terminal_hold"
+        return decision
+    if now_monotonic_s is not None:
+        if type(now_monotonic_s) not in (int, float) or not math.isfinite(float(now_monotonic_s)):
+            decision["reason"] = "invalid_alignment_clock"
+            return decision
+        age_s = float(now_monotonic_s) - times[0]
+        if not 0.0 <= age_s <= MAX_GAP_S:
+            decision["reason"] = "stale_terminal_hold"
+            return decision
+
+    jaw = calibration["gripper"]
+    scale = np.array([4095.0 / 360.0] * 5 + [(float(jaw["range_max"]) - float(jaw["range_min"])) / 100.0])
+    spread = np.ptp(np.asarray(poses, dtype=np.float64), axis=0) * scale
+    if np.any(spread > RAW_TOLERANCE + 1e-6):
+        decision["reason"] = "terminal_hold_not_stationary"
+        return decision
+
+    settled_deg = poses[0]
+    plan_delta = settled_deg - target
+    plan_delta[4] = shortest_delta_degrees(float(settled_deg[4]), float(target[4]))
+    if (float(np.max(np.abs(plan_delta[:5]))) > PARK_ALIGN_ARM_TOL_DEG
+            or abs(float(plan_delta[5])) > PARK_ALIGN_JAW_TOL_PCT):
+        decision["reason"] = "outside_park_tolerance"
+        return decision
+
+    settled_raw = units_to_raw(calibration, settled_deg)
+    last_cmd_raw = units_to_raw(calibration, cmd_arr)
+    residual = [s - c for s, c in zip(settled_raw, last_cmd_raw, strict=True)]
+    decision["before_command_raw"] = last_cmd_raw
+    decision["residual_counts_before"] = residual
+    if settled_raw == last_cmd_raw:
+        decision["reason"] = "already_aligned"
+        decision["target_raw"] = settled_raw
+        decision["target_deg"] = raw_to_units(calibration, settled_raw).tolist()
+        decision["residual_counts_after"] = [0] * 6
+        decision["verified"] = True
+        return decision
+
+    q_align = raw_to_units(calibration, settled_raw)
+    if np.any(q_align < lower - 1e-9) or np.any(q_align > upper + 1e-9):
+        decision["reason"] = "outside_calibrated_limits"
+        return decision
+    try:
+        route.check(cmd_arr, q_align, lambda: None)
+        route.check_observation(q_align)
+    except ValueError as exc:
+        decision["reason"] = f"route_rejected: {exc}"
+        return decision
+
+    decision.update(
+        eligible=True,
+        reason="reconcile_terminal_hold",
+        target_deg=q_align.tolist(),
+        target_raw=settled_raw,
+    )
+    return decision
 
 
 def execute_plan(
@@ -1000,6 +1235,9 @@ def execute_plan(
     grip_contact_settle_ticks: int = 2,
     grip_progress_epsilon_pct: float = 0.38,
     grip_contact_current_threshold: float = 14.0,
+    sync_stale_goals: bool = False,
+    align_terminal_hold: bool = True,
+    park_align_hold_s: float = PARK_ALIGN_HOLD_S,
     gateway_factory: Callable[[], SO101PhysicalGateway] = make_digital_gateway,
     endpoint_fn: Callable[[], tuple[str, str]] = follower_endpoint,
     passive_fn: Callable[[str], dict[str, Any]] = read_follower_passive,
@@ -1012,21 +1250,12 @@ def execute_plan(
     Guarantees:
     1. Offline ``preview_plan`` passes 100% of samples before any motor write.
     2. All 3 assigned cameras are streaming frames BEFORE arming (when ``record_cameras``).
-    3. Cold-boot-safe arming via ``immediate_group_enable_after_goal=True``.
+    3. The gateway rechecks the passive pose and retained goals before arming.
     4. Every commanded tick passes ``SyncRoute`` and calibrated joint limits.
     5. ``release_with_trace()`` + independent zero-write torque-off readback in ``finally``.
     """
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    if record_cameras:
-        _ensure_camera_helper_env()
-
-    ff = (
-        SysIDv2Feedforward.from_json(sysid_model_path)
-        if (use_sysid_v2 and Path(sysid_model_path).exists())
-        else None
-    )
-
     telemetry_rows: list[dict[str, Any]] = []
     errors: list[str] = []
     capture = None
@@ -1035,15 +1264,50 @@ def execute_plan(
     capture_notes: list[str] = []
     camera_bundle_path: str | None = None
     registration: dict[str, Any] | None = None
+    refused_before_activation = False
     release: dict[str, Any] | None = None
     after_passive: dict[str, Any] | None = None
     grip_events: list[dict[str, Any]] = []
+    park_goal_alignment: dict[str, Any] | None = None
 
     with exclusive_ctx(ROOT):
         port, profile = endpoint_fn()
-        before_passive = passive_fn(port)
-        if not before_passive.get("all_six_torque_off", False):
-            raise PhysicalGatewayError("Follower torque must be off before execute_plan.")
+        before_passive = deepcopy(passive_fn(port))
+        startup_policy = evaluate_runner_startup(before_passive, sync_stale_goals=sync_stale_goals)
+        assessment = startup_policy["startup_assessment"]
+        will_sync_goals = startup_policy["will_sync_goals"]
+        if not startup_policy["admitted"]:
+            errors.append(startup_policy["refusal"])
+            try:
+                after_passive = passive_fn(port)
+                if not after_passive.get("all_six_torque_off", False):
+                    errors.append(f"Post-check torque not all off: {after_passive.get('torque')}")
+            except Exception as exc:
+                errors.append(f"Post-check read error: {type(exc).__name__}: {exc}")
+            receipt = {
+                "schema": "sim2claw.robot_bench_run.v1",
+                "proof_class": "physical_read_only",
+                "completed_utc": datetime.now(UTC).isoformat(),
+                "passed": False, "errors": errors, "startup_assessment": assessment,
+                "startup_policy": startup_policy, "park_goal_alignment": None,
+                "before_passive": before_passive, "after_passive": after_passive,
+                "registration": None, "release": None, "release_issue": None,
+                "use_sysid_v2": False, "preview": None, "tracking_summary": {},
+                "grip_events": [], "camera_bundle": None, "timeline_image": None, "telemetry_path": None,
+            }
+            (out_dir / "receipt.json").write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+            if not isinstance(before_passive, dict) or not before_passive.get("all_six_torque_off", False):
+                raise PhysicalGatewayError("Follower torque must be off before execute_plan.", details=receipt)
+            return receipt
+        expected_start = tuple(before_passive["raw"])
+        expected_goals = tuple(before_passive["retained_goal_raw"])
+        if record_cameras:
+            _ensure_camera_helper_env()
+        ff = (
+            SysIDv2Feedforward.from_json(sysid_model_path)
+            if (use_sysid_v2 and Path(sysid_model_path).exists())
+            else None
+        )
         cal = dict(calibration) if calibration is not None else load_calibration()
         start_deg = raw_to_units(cal, before_passive["raw"])
 
@@ -1068,10 +1332,12 @@ def execute_plan(
         phase_spans = compiled["phase_spans"]
 
         kin = RobotKinematics(profile, calibration=cal)
-        gateway = gateway_factory()
-        gateway.immediate_group_enable_after_goal = True
-        gateway.body_excursion_limit_degrees = float(body_excursion_limit_deg)
         route = SyncRoute(profile)
+        route.check_observation(start_deg)
+        hold_deg = start_deg if will_sync_goals else raw_to_units(cal, expected_goals)
+        route.check_power_transition(start_deg, hold_deg, lambda: None)
+        gateway = gateway_factory()
+        gateway.body_excursion_limit_degrees = float(body_excursion_limit_deg)
 
         # Step 2: Start all 3 cameras BEFORE arming!
         if record_cameras:
@@ -1117,7 +1383,11 @@ def execute_plan(
         dt = 1.0 / control_hz
         telem_path = out_dir / "telemetry.jsonl"
         try:
-            registration = gateway.arm_digital_leader(route=route, check_alive=_check_alive)
+            registration = gateway.arm_digital_leader(
+                route=route, check_alive=_check_alive,
+                expected_start_raw=expected_start, preview_retained_raw=expected_goals,
+                sync_stale_goals_to_measured=sync_stale_goals,
+            )
             if ff is not None:
                 ff.reset()
             measured = np.asarray(registration["loaded_settle"][-1]["position"], dtype=np.float64)
@@ -1243,6 +1513,7 @@ def execute_plan(
                         "jaw_xyz_m": fk_now["jaw_xyz_m"],
                         "jaw_above_board_mm": fk_now["jaw_above_board_mm"],
                         "current_raw": sample.get("available_motor_current_raw"),
+                        **_sample_evidence(sample),
                         "latched_grip_pct": latched_grip_pct,
                     }
                     telemetry_rows.append(row)
@@ -1251,7 +1522,124 @@ def execute_plan(
                         log_f.flush()
                     if capture is not None:
                         capture.sample(host_now, row)
+
+                if align_terminal_hold and telemetry_rows and len(q_des) > 1:
+                    expected_end = q_des[-1].copy()
+                    park_goal_alignment = plan_terminal_goal_alignment(
+                        telemetry_rows,
+                        expected_end,
+                        cal,
+                        lower=lower,
+                        upper=upper,
+                        route=route,
+                        last_cmd=sent,
+                        in_latch=bool(grip_latch_flags[-1]),
+                        now_monotonic_s=gateway.clock(),
+                        allowed_phases=DESIGNATED_PARK_HOLD_PHASES,
+                    )
+                    if park_goal_alignment["eligible"]:
+                        q_align = np.asarray(park_goal_alignment["target_deg"], dtype=np.float64)
+                        target_raw = list(park_goal_alignment["target_raw"])
+                        delta = q_align - sent
+                        delta[4] = shortest_delta_degrees(float(q_align[4]), float(sent[4]))
+                        max_delta = float(np.max(np.abs(delta)))
+                        ramp_ticks = (
+                            min(10, max(1, int(math.ceil(max_delta / PARK_ALIGN_RAMP_MAX_STEP))))
+                            if max_delta > PARK_ALIGN_RAMP_MAX_STEP
+                            else 0
+                        )
+                        hold_ticks = max(PARK_ALIGN_MIN_HOLD_SAMPLES, int(round(park_align_hold_s * control_hz)))
+                        park_goal_alignment["attempted"] = True
+                        park_goal_alignment["ramp_samples"] = ramp_ticks
+                        park_goal_alignment["hold_samples"] = hold_ticks
+                        start_cmd = sent.copy()
+                        step_idx = len(q_des) - 1
+                        hold_span_start: int | None = None
+                        prev_obs_s = float(telemetry_rows[-1]["host_monotonic_s"])
+                        for sub_idx in range(ramp_ticks + hold_ticks):
+                            step_idx += 1
+                            due = prev_obs_s + dt
+                            while (rem := due - gateway.clock()) > 0.0:
+                                gateway.sleep(min(rem, 0.004))
+                            _check_alive()
+                            dispatch_now = gateway.clock()
+                            if not 0.0 <= dispatch_now - prev_obs_s <= MAX_GAP_S:
+                                raise PhysicalGatewayError(
+                                    f"Stale observation before terminal park goal alignment ({dispatch_now - prev_obs_s:.3f}s)."
+                                )
+                            if sub_idx < ramp_ticks:
+                                alpha = (sub_idx + 1) / float(ramp_ticks)
+                                cmd = start_cmd + alpha * delta
+                                phase_name = "park_goal_align_ramp"
+                            else:
+                                if hold_span_start is None:
+                                    hold_span_start = len(telemetry_rows)
+                                cmd = q_align.copy()
+                                phase_name = "park_goal_align_hold"
+                            cmd = np.clip(cmd, lower, upper)
+                            route.check_observation(cmd)
+                            elapsed = step_idx * dt
+                            gateway.leader.set_target(cmd)
+                            sample = gateway.sample(elapsed, park_observed_at=prev_obs_s)
+                            measured = np.asarray(sample["follower_actual_position_degrees"], dtype=np.float64)
+                            sent = np.asarray(sample["follower_command_degrees"], dtype=np.float64)
+                            host_now = gateway.clock()
+                            if not 0.0 < host_now - prev_obs_s <= MAX_GAP_S:
+                                raise PhysicalGatewayError(
+                                    f"Stale or non-monotonic sample during terminal park goal alignment ({host_now - prev_obs_s:.3f}s)."
+                                )
+                            prev_obs_s = host_now
+                            fk_now = kin.fk(measured)
+                            row = {
+                                "step": step_idx,
+                                "t": elapsed,
+                                "host_monotonic_s": host_now,
+                                "phase": phase_name,
+                                "desired_deg": cmd.tolist(),
+                                "command_deg": sent.tolist(),
+                                "measured_deg": measured.tolist(),
+                                "desired_minus_measured_deg": (cmd - measured).tolist(),
+                                "jaw_xyz_m": fk_now["jaw_xyz_m"],
+                                "jaw_above_board_mm": fk_now["jaw_above_board_mm"],
+                                "current_raw": sample.get("available_motor_current_raw"),
+                                **_sample_evidence(sample),
+                                "latched_grip_pct": None,
+                            }
+                            telemetry_rows.append(row)
+                            print(json.dumps(row, allow_nan=False), file=log_f)
+                            if capture is not None:
+                                capture.sample(host_now, row)
+                            meas_raw = units_to_raw(cal, measured)
+                            drift = [abs(m - s) for m, s in zip(meas_raw, target_raw, strict=True)]
+                            err_plan = measured - expected_end
+                            err_plan[4] = shortest_delta_degrees(float(measured[4]), float(expected_end[4]))
+                            if (max(drift) > RAW_TOLERANCE
+                                    or float(np.max(np.abs(err_plan[:5]))) > PARK_ALIGN_ARM_TOL_DEG
+                                    or abs(float(err_plan[5])) > PARK_ALIGN_JAW_TOL_PCT):
+                                raise PhysicalGatewayError(
+                                    f"Joint drifted during terminal park goal alignment: drift_counts={drift}"
+                                )
+                        log_f.flush()
+                        if hold_span_start is not None:
+                            phase_spans.append(
+                                {
+                                    "label": "park_goal_align_hold",
+                                    "start_idx": hold_span_start,
+                                    "end_idx": len(telemetry_rows) - 1,
+                                    "target_deg": q_align.tolist(),
+                                    "grip_contact_latch": False,
+                                }
+                            )
+                        final_raw = units_to_raw(cal, measured)
+                        final_cmd_raw = units_to_raw(cal, sent)
+                        after_res = [m - c for m, c in zip(final_raw, final_cmd_raw, strict=True)]
+                        park_goal_alignment["residual_counts_after"] = after_res
+                        park_goal_alignment["verified"] = (
+                            final_cmd_raw == target_raw
+                            and max(abs(x) for x in after_res) <= RAW_TOLERANCE
+                        )
         except BaseException as exc:
+            refused_before_activation = registration is None and _activation_refused(exc)
             errors.append(f"{type(exc).__name__}: {exc}")
         finally:
             try:
@@ -1275,6 +1663,10 @@ def execute_plan(
                     )
             except BaseException as post_exc:
                 errors.append(f"Post-run read error: {type(post_exc).__name__}: {post_exc}")
+
+    issue = None if refused_before_activation and release is None else release_issue(release, after_passive or {})
+    if issue:
+        errors.append(issue)
 
     # Step 3: Render annotated 3-camera timeline contact sheet for easy visual verification
     timeline_path = None
@@ -1306,14 +1698,15 @@ def execute_plan(
         "schema": "sim2claw.robot_bench_run.v1",
         "proof_class": "physical_robot_bench",
         "completed_utc": datetime.now(UTC).isoformat(),
-        "passed": bool(
-            not errors
-            and after_passive is not None
-            and after_passive.get("all_six_torque_off", False)
-            and (release is None or release.get("all_off_sampled", False))
-        ),
+        "passed": not errors,
+        "release_issue": issue,
+        "release_offsets": release_offsets(release, after_passive),
+        "joint_units": dict(zip(ROBOT_JOINTS, ["deg"] * 5 + ["percent"], strict=True)),
         "errors": errors,
         "use_sysid_v2": bool(ff is not None),
+        "startup_assessment": assessment,
+        "startup_policy": startup_policy,
+        "park_goal_alignment": park_goal_alignment,
         "before_passive": before_passive,
         "after_passive": after_passive,
         "preview": {k: v for k, v in preview.items() if k != "compiled"},
@@ -1365,11 +1758,15 @@ def _cli() -> int:
     prev = sub.add_parser("preview", help="100% offline SyncRoute + FK trajectory check for a JSON plan")
     prev.add_argument("--plan", required=True, help="Path to waypoint plan JSON")
     prev.add_argument("--from-hardware", action="store_true", help="Read current passive start pose from follower")
+    prev.add_argument("--sync-stale-goals", action="store_true",
+                      help="Explicit supervised recovery: admit stale (>6 count) retained goals for measured-pose sync.")
 
     run_p = sub.add_parser("run-plan", help="Execute a JSON waypoint plan with continuous 3-camera recording")
     run_p.add_argument("--plan", required=True, help="Path to waypoint plan JSON")
     run_p.add_argument("--out", required=True, help="Output directory for receipt, telemetry & timeline")
     run_p.add_argument("--no-sysid-v2", action="store_true")
+    run_p.add_argument("--sync-stale-goals", action="store_true",
+                       help="Explicit supervised recovery: synchronize stale (>6 count) retained goals to measured encoders before enable.")
 
     args = parser.parse_args()
     if args.cmd == "observe":
@@ -1378,13 +1775,24 @@ def _cli() -> int:
     elif args.cmd == "preview":
         waypoints, opts = load_waypoint_plan(Path(args.plan))
         if args.from_hardware:
-            port, profile = follower_endpoint()
-            passive = read_follower_passive(port)
+            with exclusive_session(ROOT):
+                port, profile = follower_endpoint()
+                passive = read_follower_passive(port)
+            policy = evaluate_runner_startup(passive, sync_stale_goals=args.sync_stale_goals)
+            assessment = policy["startup_assessment"]
+            if assessment["state"] == "invalid_observation":
+                print(json.dumps({"ok": False, "trajectory_ok": None, "startup_assessment": assessment, "startup_policy": policy}, indent=2))
+                return 2
             start_deg = raw_to_units(load_calibration(), passive["raw"]).tolist()
         else:
             profile = RECALIBRATED_FOLLOWER_PROFILE
             start_deg = opts.get("start_deg", [0.0, -99.0, 92.5, -98.0, -73.0, 2.0])
         res = preview_plan(start_deg, waypoints, follower_profile=profile)
+        if args.from_hardware:
+            res["startup_assessment"] = assessment
+            res["startup_policy"] = policy
+            res["trajectory_ok"] = res["ok"]
+            res["ok"] = res["trajectory_ok"] and policy["admitted"]
         print(json.dumps({k: v for k, v in res.items() if k != "compiled"}, indent=2))
         return 0 if res["ok"] else 2
     elif args.cmd == "run-plan":
@@ -1394,6 +1802,7 @@ def _cli() -> int:
             out_dir=Path(args.out),
             use_sysid_v2=not args.no_sysid_v2,
             record_cameras=True,
+            sync_stale_goals=args.sync_stale_goals,
             body_excursion_limit_deg=float(opts.get("body_excursion_limit_deg", 180.0)),
             grip_contact_error_pct=float(opts.get("grip_contact_error_pct", 5.0)),
             grip_hold_squeeze_pct=float(opts.get("grip_hold_squeeze_pct", 3.5)),
@@ -1404,11 +1813,12 @@ def _cli() -> int:
                 {
                     "passed": receipt["passed"],
                     "errors": receipt["errors"],
+                    "startup_assessment": receipt["startup_assessment"],
                     "tracking_summary": receipt["tracking_summary"],
                     "grip_events": receipt["grip_events"],
                     "camera_bundle": receipt["camera_bundle"],
                     "timeline_image": receipt["timeline_image"],
-                    "after_passive_torque_off": receipt["after_passive"]["all_six_torque_off"],
+                    "after_passive_torque_off": (receipt["after_passive"] or {}).get("all_six_torque_off"),
                 },
                 indent=2,
             )

@@ -11,22 +11,67 @@ from typing import Any
 
 import cv2
 import numpy as np
+import pytest
 
 from sim2claw.bench_closed_loop import (
     BenchCameraCalibration,
     build_calibration_sweep_waypoints,
+    detect_dark_pawns_epipolar,
     fit_camera_projection,
     intersect_ray_with_z_plane,
     pick_and_place_closed_loop,
     project_points,
+    solve_pinch_ik,
     triangulate_two_views,
 )
 from sim2claw.digital_follower import DigitalLeader
-from sim2claw.physical_gateway import GatewayIdentity, SO101PhysicalGateway
+from sim2claw.physical_gateway import GatewayIdentity, PhysicalGatewayError, SO101PhysicalGateway
 from sim2claw.robot_bench import RobotKinematics, preview_plan, raw_to_units
 from sim2claw.sync_route import RECALIBRATED_FOLLOWER_PROFILE
 
 from test_robot_bench import SAMPLE_CAL, _FakeBus, _FakeFollower
+
+
+class _BoundaryView:
+    """Synthetic cameras with a workspace boundary through a pawn silhouette."""
+
+    board_top_z_m = 0.8
+    stereo_x = -0.05
+
+    def project(self, cam, points):
+        if cam == "logitech_overhead":
+            return points[:, :2] * 1000 + [155, -520]
+        return np.array([120., 160. - (points[2] - self.board_top_z_m) * 2000])
+
+    def intersect_board(self, cam, uv, *, height_above_board_m):
+        return np.array([*(uv - [155, -520]) / 1000, self.board_top_z_m + height_above_board_m])
+
+    def triangulate(self, uv, side):
+        return np.array([self.stereo_x, .64, .816]), 2.
+
+
+def test_pawn_center_uses_full_components_and_ignores_horizontal_board_edge():
+    overhead = np.full((240, 300, 3), 220, np.uint8)
+    side = overhead.copy()
+    overhead[80:161, 85:126] = 15
+    side[90:161, 138:179] = 15  # center in search band, right edge outside
+    side[165:174, :] = 15
+    view = _BoundaryView()
+    result, = detect_dark_pawns_epipolar(overhead, side, view)
+    assert result["uv_overhead"] == [105., 120.]
+    assert result["uv_833_meas"][0] == 158.
+    assert result["area_ov"] > result["area_ov_in_workspace"] >= 450
+    diag = []
+    view.stereo_x = -.057
+    assert not detect_dark_pawns_epipolar(overhead, side, view, diagnostics=diag)
+    assert diag[0]["status"] == "outside_workspace"
+    view.stereo_x = -.05
+    side[90:161, 90:115] = 15  # ambiguous second pawn
+    assert not detect_dark_pawns_epipolar(overhead, side, view)
+    side[90:161, 90:115] = 220
+    overhead[:, :] = 220
+    overhead[80:161, 75:116] = 15  # partial support, center outside the workspace
+    assert not detect_dark_pawns_epipolar(overhead, side, view)
 
 
 def _make_synthetic_camera_matrix(cam_pos: np.ndarray, look_at: np.ndarray, fx: float = 1100.0) -> np.ndarray:
@@ -94,6 +139,30 @@ def test_camera_projection_fit_triangulation_and_jacobian_round_trip(tmp_path: P
     assert np.linalg.norm(est_delta - true_delta) * 1000.0 < 0.25
 
 
+def test_pinch_ik_refuses_unconverged_or_nonfinite_midpoint():
+    class StalledSolver:
+        def solve_ik(self, target, **kwargs):
+            return {"ok": True, "q_deg": [0.] * 6}
+
+        def fk(self, q):
+            tip = [0., 0., self.height]
+            return {"fixed_tip_xyz_m": tip, "moving_tip_xyz_m": tip}
+
+    solver = StalledSolver()
+    seed = [0.] * 6
+    solver.height = 0.001
+    assert solve_pinch_ik(solver, [0., 0., 0.], seed_deg=seed)[5] == 26.
+    solver.height = 0.232806
+    with pytest.raises(PhysicalGatewayError, match="missed") as exc:
+        solve_pinch_ik(solver, [0., 0., 0.], seed_deg=seed)
+    assert exc.value.details["pinch_error_mm"] == pytest.approx(232.806)
+    solver.height = float("nan")
+    with pytest.raises(PhysicalGatewayError, match="Non-finite"):
+        solve_pinch_ik(solver, [0., 0., 0.], seed_deg=seed)
+    with pytest.raises(ValueError, match="finite"):
+        solve_pinch_ik(solver, [0., 0., float("inf")], seed_deg=seed)
+
+
 def test_calibration_sweep_waypoints_pass_offline_sync_route() -> None:
     kin = RobotKinematics(RECALIBRATED_FOLLOWER_PROFILE, calibration=SAMPLE_CAL)
     q_rest = raw_to_units(SAMPLE_CAL, [2085, 960, 3040, 920, 1200, 2052]).tolist()
@@ -128,7 +197,7 @@ def test_closed_loop_pick_and_place_visual_servo_and_miss_retry(
     # True pawn is at [0.008, 0.688, 0.824], while arm FK has an unmodeled +7 mm X / -5 mm Y shift!
     fk_bias_m = np.array([0.007, -0.005, 0.0])
     start_raw = [2085, 960, 3040, 920, 1200, 2052]
-    bus = _FakeBus(start_raw)
+    bus = _FakeBus(start_raw, initial_goals_raw=start_raw)
     # Simulate empty-air miss on the first close (grip closes to 0%), then rigid pawn catch (~6.5%) on retry!
     close_calls = {"count": 0, "was_open": False}
     orig_sync_write = bus.sync_write
@@ -141,15 +210,26 @@ def test_closed_loop_pick_and_place_visual_servo_and_miss_retry(
             elif g_val < 12.0 and close_calls["was_open"]:
                 close_calls["count"] += 1
                 close_calls["was_open"] = False
-            # Attempt 1 misses (no floor), attempt 2 catches at ~6.5% (raw ~2119)
-            bus.grip_floor_raw = 2119 if close_calls["count"] >= 2 else None
+            # Only the second closure catches a pawn. Once opened at placement
+            # the jaws are empty again, including the final closure at park.
+            holding = close_calls["count"] == 2 and not close_calls["was_open"]
+            bus.grip_floor_raw = 2119 if holding else None
         orig_sync_write(register, values, normalize=normalize, num_retry=num_retry)
 
     bus.sync_write = _dynamic_sync_write  # type: ignore[method-assign]
 
+    # Charge time to simulated reads and sleeps. Reading a timestamp must
+    # not inflate latency when the gateway records more diagnostics.
     now_s = [time.monotonic()]
+    orig_sync_read = bus.sync_read
+
+    def _timed_sync_read(*args, **kwargs):
+        now_s[0] += 0.001
+        return orig_sync_read(*args, **kwargs)
+
+    monkeypatch.setattr(bus, "sync_read", _timed_sync_read)
+
     def _clock() -> float:
-        now_s[0] += 0.005
         return now_s[0]
 
     def _sleep(dt: float) -> None:
@@ -220,6 +300,7 @@ def test_closed_loop_pick_and_place_visual_servo_and_miss_retry(
 
     def _passive(_port: str) -> dict[str, Any]:
         return {
+            "retained_goal_raw": list(bus.goals.values()),
             "raw": [bus.raw[j] for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")],
             "torque": [bus.torque[j] for j in ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll", "gripper")],
             "all_six_torque_off": all(v == 0 for v in bus.torque.values()),
@@ -249,6 +330,13 @@ def test_closed_loop_pick_and_place_visual_servo_and_miss_retry(
         },
     )
     assert receipt["passed"], receipt["errors"]
+    assert receipt["park_hold"]["verified"] and receipt["park_hold"]["samples"] >= 6
+    assert receipt["use_sysid_v2"] is False
+    assert receipt["release_offsets"]["independent_minus_retained_counts"] == [0] * 6
+    first = json.loads((out_dir / "telemetry.jsonl").read_text().splitlines()[0])
+    assert first["observability_timestamps"]["device_clock_synchronized"] is False
+    assert type(first["current_telemetry_refreshed_this_sample"]) is bool
+    assert bus.grip_floor_raw is None and bus.raw["gripper"] == bus.goals["gripper"]
     assert receipt["after_passive"]["all_six_torque_off"] is True
     # 1. Verify mid-action visual servo cancelled the injected +7mm X / -5mm Y bias!
     assert len(receipt["servo_events"]) >= 1

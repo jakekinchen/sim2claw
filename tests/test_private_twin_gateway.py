@@ -68,11 +68,14 @@ def _http_call(
     *,
     method: str = "GET",
     password: str | None = None,
+    viewer_cookie: str | None = None,
     operator_token: str | None = None,
     payload: dict[str, Any] | None = None,
 ) -> tuple[int, bytes]:
     headers: dict[str, str] = {}
-    if password is not None:
+    if viewer_cookie is not None:
+        headers["Cookie"] = viewer_cookie
+    elif password is not None:
         headers["Cookie"] = _viewer_cookie(url, password)
     if operator_token is not None:
         headers["X-Sim2Claw-Operator-Token"] = operator_token
@@ -131,7 +134,8 @@ class _FakeGateway:
     def release_with_trace(self) -> dict[str, Any]:
         self.release_calls += 1
         self.connected = False
-        return {"errors": [], "all_off_sampled": True}
+        from release_fixture import stationary_release
+        return stationary_release()
 
     def close(self) -> None:
         self.connected = False
@@ -383,13 +387,16 @@ def test_private_gateway_distinct_operator_mode_unlock_live_drag_and_lock_estop(
         assert st_open["enabled"] is True
         assert st_open["operator_unlocked"] is True
 
-        live.last_arm_sample_monotonic = live.clock()
+        # A browser signs in once. Reauthenticating on each heartbeat adds
+        # unrelated password verification latency to the 400 ms deadline.
+        viewer_cookie = _viewer_cookie(base, "viewer-only-pw")
+        live.encoder_activity["fixture"] = live.clock()
         live.stream_activity["fixture", "logitech-overhead"] = live.clock()
         # Start live drag through private gateway -> local Studio fake executor
         code, drag_raw = _http_call(
             f"{base}/api/pendant/execute/drag/start",
             method="POST",
-            password="viewer-only-pw",
+            viewer_cookie=viewer_cookie,
             operator_token=op_token,
             payload={
                 "workcell_clear_confirmed": True,
@@ -415,7 +422,7 @@ def test_private_gateway_distinct_operator_mode_unlock_live_drag_and_lock_estop(
             code, upd_raw = _http_call(
                 f"{base}/api/pendant/execute/drag/update",
                 method="POST",
-                password="viewer-only-pw",
+                viewer_cookie=viewer_cookie,
                 operator_token=op_token,
                 payload={
                     "session_id": sid,
@@ -434,14 +441,14 @@ def test_private_gateway_distinct_operator_mode_unlock_live_drag_and_lock_estop(
         assert upd["drag_updates_accepted"] >= 1
 
         # Plain viewer WITHOUT operator token cannot lock/revoke the active operator
-        code, _ = _http_call(f"{base}/api/operator/lock", method="POST", password="viewer-only-pw")
+        code, _ = _http_call(f"{base}/api/operator/lock", method="POST", viewer_cookie=viewer_cookie)
         assert code == 403
 
         # Operator lock revokes token AND immediately forwards E-STOP upstream (halting live drag!)
         code, lock_raw = _http_call(
             f"{base}/api/operator/lock",
             method="POST",
-            password="viewer-only-pw",
+            viewer_cookie=viewer_cookie,
             operator_token=op_token,
         )
         assert code == 200

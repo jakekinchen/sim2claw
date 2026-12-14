@@ -146,6 +146,47 @@ def test_designated_unique_ids():
         assigned_cameras(CAMS, [{"_name": "substituted", "spcamera_unique-id": "ONE"}])
 
 
+def test_bound_camera_capture_preserves_partial_streams(tmp_path, monkeypatch):
+    from sim2claw import sync_capture
+
+    config = tmp_path / sync_capture.CAMERA_CONFIG
+    config.parent.mkdir(parents=True)
+    config.write_text(json.dumps(CAMS))
+    calls = []
+
+    class FixtureCamera:
+        def __init__(self, helper, assignment, directory):
+            self.name = assignment["id"]
+            self.last_growth = time.monotonic()
+            calls.append(("start", self.name))
+
+        def check(self):
+            return True
+
+        def stop(self):
+            calls.append(("stop", self.name))
+
+        def finish(self):
+            calls.append(("finish", self.name))
+            if self.name == "right":
+                raise RuntimeError("incomplete index")
+            return {"frames": 5, "index": "left/frames.jsonl"}
+
+    monkeypatch.setattr(sync_capture, "Camera", FixtureCamera)
+    monkeypatch.setattr(sync_capture, "inventory", lambda: DEVICES)
+    receipt = {}
+    with pytest.raises(RuntimeError, match="activation fault"):
+        with sync_capture.record_bound_cameras(tmp_path, tmp_path, receipt) as check:
+            check()
+            raise RuntimeError("activation fault")
+    assert receipt["cameras"] == {"left": {"frames": 5, "index": "left/frames.jsonl"}}
+    assert receipt["camera_errors"] == ["right: incomplete index"]
+    assert calls == [
+        ("start", "left"), ("start", "right"), ("stop", "left"), ("stop", "right"),
+        ("finish", "left"), ("finish", "right"),
+    ]
+
+
 def test_record_finish_preserves_sync_and_fault_retains_partial(tmp_path):
     events = []
     samples = []
@@ -317,7 +358,7 @@ def test_housing_contact_blocks_first_goal_and_enable():
     )
     route = SyncRoute(MEASURED_FOLLOWER_PROFILE)
     try:
-        with pytest.raises(ValueError, match="housings touch"):
+        with pytest.raises(ValueError, match="Insufficient wrist-to-upper-arm clearance"):
             gateway.synchronize_and_arm(route=route, countdown_seconds=0)
         assert not follower.command_history and not follower.bus.enable_num_retries
     finally:

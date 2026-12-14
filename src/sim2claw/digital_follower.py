@@ -40,6 +40,7 @@ from .physical_gateway import (
     inspect_isolated_servo_read_only,
     shortest_delta_degrees,
 )
+from .release_evidence import release_issue, startup_assessment
 
 ROOT = Path(__file__).resolve().parents[2]
 SCOPE = "digital_leader_whole_arm_follow_v1"
@@ -50,6 +51,9 @@ CONFIRMATION_MAX_AGE_SECONDS = 60.0
 CAMERA_READY_TIMEOUT_SECONDS = 40.0
 CONTROL_HZ = 20.0
 MOVE_OBSERVED_FRACTION = 0.75
+# Diagnostic reference for this calibrated follower, never a park command.
+# Repeated passive readings after trial 9. See 2026-12-13-natural-rest.md.
+NATURAL_REST_RAW = (2079, 954, 3051, 980, 1193, 2056)
 
 
 def require(condition: bool, message: str) -> None:
@@ -190,7 +194,7 @@ def read_follower_passive(port: str, serial: str = FOLLOWER_ADAPTER_SERIAL,
             and not report["motion_commands_sent"]
             and [row["id"] for row in report["probes"]] == [1, 2, 3, 4, 5, 6],
             "Incomplete read-only follower inspection.")
-    raw, goals, torque = [], [], []
+    raw, goals, torque, feedback = [], [], [], []
     for row in report["probes"]:
         registers = row.get("registers") or {}
         require(row["model_number"] == 777 and not row["communication_result"] and not row["device_error"]
@@ -200,12 +204,79 @@ def read_follower_passive(port: str, serial: str = FOLLOWER_ADAPTER_SERIAL,
                 f"Incomplete read-only reply from follower ID {row['id']}.")
         telemetry = registers["present_telemetry"]["data"]
         runtime = registers["runtime_configuration"]["data"]
+        require(registers["torque_enable"]["data"] == [runtime[0]],
+                f"Torque changed during passive inspection of follower ID {row['id']}.")
         raw.append(telemetry[0] | telemetry[1] << 8)
         goals.append(runtime[2] | runtime[3] << 8)
+        # The same telemetry packet includes the read-only target word at
+        # 67. Preserve it separately from the stored command at 42. Neither
+        # word tells us the first control output after an enable.
+        if len(telemetry) >= 13:
+            feedback.append(telemetry[11] | telemetry[12] << 8)
         torque.append(registers["torque_enable"]["data"][0])
     return {"proof_class": "physical_read_only", "raw": raw, "retained_goal_raw": goals,
+            "goal_feedback_raw": feedback if len(feedback) == len(ROBOT_JOINTS) else None,
             "torque": torque, "all_six_torque_off": torque == [0] * 6,
             "register_writes_sent": 0, "motion_commands_sent": 0, "physical_leader_opened": False}
+
+
+def natural_rest_observation(report, profile):
+    """Compare one observation only. A match establishes neither seating nor a safe start."""
+    from .sync_route import RECALIBRATED_FOLLOWER_PROFILE
+
+    if (profile != RECALIBRATED_FOLLOWER_PROFILE
+            or startup_assessment(report)["state"] not in ("exact_match", "within_tolerance", "goal_mismatch")
+            or report.get("profile_sha256", profile) != profile
+            or report.get("proof_class") != "physical_read_only"
+            or report.get("physical_leader_opened") is not False
+            or any(report.get(k) != 0 for k in ("register_writes_sent", "motion_commands_sent"))):
+        return None
+    delta = [q - ref for q, ref in zip(report["raw"], NATURAL_REST_RAW, strict=True)]
+    return {
+        "reference": "dec13_folded_natural_rest",
+        "exact_pose_match": not any(delta),
+        "measured_minus_reference_counts": delta,
+        "support_verified": False,
+        "powered_start_qualified": False,
+        "hardware_authority": False,
+    }
+
+
+def preview_power_transition(report, profile, calibration_path):
+    """Separate clearance at rest from clearance toward the retained goal."""
+    from .sync_route import MEASURED_FOLLOWER_PROFILE, RECALIBRATED_FOLLOWER_PROFILE, SyncRoute
+
+    result = {"proof_class": "simulation", "hardware_authority": False,
+              "alignment": startup_assessment(report), "route": None, "route_issue": None,
+              "rest_geometry": None, "rest_geometry_issue": None, "housing": None,
+              "natural_rest": None}
+    try:
+        data = calibration_path.read_bytes()
+        if (profile not in (MEASURED_FOLLOWER_PROFILE, RECALIBRATED_FOLLOWER_PROFILE)
+                or sha256(data).hexdigest() != profile
+                or (isinstance(report, dict) and report.get("profile_sha256", profile) != profile)):
+            raise ValueError("Missing or changed measured follower profile.")
+        if result["alignment"]["state"] in ("invalid_observation", "off_unverified"):
+            raise ValueError("Need a complete torque-off observation for a startup preview.")
+        cal = json.loads(data)
+        for key in ("raw", "retained_goal_raw"):
+            for joint, count in zip(ROBOT_JOINTS, report[key], strict=True):
+                if not cal[joint]["range_min"] <= count <= cal[joint]["range_max"]:
+                    raise ValueError(f"{joint} {key} outside calibrated bounds.")
+        result["natural_rest"] = natural_rest_observation(report, profile)
+        measured = normalize_raw(cal, report["raw"])
+        hold = normalize_raw(cal, report["retained_goal_raw"])
+        route = SyncRoute(profile)
+        result["housing"] = route.housing_clearance_report(measured)
+        # No change to either raw bank. A failed starting pose also fails
+        # every powered segment that includes it, even a zero-length hold.
+        result["rest_geometry"] = route.check_power_transition(measured, measured, lambda: None)
+        result["route"] = route.check_power_transition(measured, hold, lambda: None)
+    except (ValueError, OSError) as error:
+        if result["rest_geometry"] is None:
+            result["rest_geometry_issue"] = str(error)
+        result["route_issue"] = str(error)
+    return result
 
 
 def follower_endpoint() -> tuple[str, str]:
@@ -256,6 +327,7 @@ def run_digital_follower(
     check_alive: Callable[[], None] = lambda: None,
     on_sample: Callable[[float, dict[str, Any]], None] = lambda _stamp, _row: None,
     expected_start_raw: list[int] | None = None,
+    preview_retained_raw: tuple[int, ...] | None = None,
 ) -> dict[str, Any]:
     """Arm at the measured pose, follow the program, and always release.
 
@@ -267,7 +339,8 @@ def run_digital_follower(
     try:
         # The gateway compares the reviewed start on the owned bus before any write.
         registration = result["registration"] = gateway.arm_digital_leader(
-            route=route, check_alive=check_alive, expected_start_raw=expected_start_raw)
+            route=route, check_alive=check_alive, expected_start_raw=expected_start_raw,
+            preview_retained_raw=preview_retained_raw)
         anchor = np.asarray(registration["digital_leader_seed_degrees"], dtype=np.float64)
         targets = compile_program(anchor, spec)
         # The route is enforced again by the gateway on every command and reading.
@@ -303,7 +376,10 @@ def run_digital_follower(
         if not isinstance(error, Exception):
             result["interrupted"] = True
     finally:
-        result["release"] = gateway.release_with_trace()
+        try:
+            result["release"] = gateway.release_with_trace()
+        except Exception as error:
+            result["release"] = {"errors": [f"{type(error).__name__}: {error}"], "all_off_sampled": False}
     result["powered_tracking_seconds"] = rows[-1]["t"] if rows else 0.0
     if rows:
         measured = np.asarray([row["measured"] for row in rows])
@@ -328,6 +404,9 @@ def run_digital_follower(
             and abs(travel[-1]) <= (1.0 - MOVE_OBSERVED_FRACTION) * abs(spec.delta)
         )
     result.setdefault("encoder_move_and_return_observed", False)
+    issue = result["release_issue"] = release_issue(result["release"])
+    if issue and result["status"] == "completed":
+        result.update(status="fault", fault=issue)
     return result
 
 
@@ -342,6 +421,7 @@ def bindings(anchor_raw: list[int], spec: ProgramSpec, profile_sha256: str) -> d
     source = ROOT / "src/sim2claw"
     paths = {
         "runner": Path(__file__), "gateway": source / "physical_gateway.py",
+        "release_evidence": source / "release_evidence.py",
         "route": source / "sync_route.py", "workcell": source / "current_workcell.py",
         "camera_runner": source / "sync_capture.py", "gravity_lag": source / "gravity_lag.py",
         "camera_config": ROOT / "configs/studio/sync_button_cameras.json", "requirements": ROOT / "uv.lock",
@@ -408,9 +488,6 @@ def execute(
     authority = read_authority(directory, bound, now=now())
     receipt: dict[str, Any] = {"scope": SCOPE, "proof_class": "physical_follower_tracking_attempt",
                                "bindings": bound, "authority": authority, "physical_leader_opened": False}
-    before = receipt["before"] = passive_read(port)
-    require(before["all_six_torque_off"] and before["raw"] == list(anchor_raw),
-            "The follower is not torque-off at the reviewed start. No power was applied.")
     if route_factory is None:
         from .sync_route import SyncRoute
         route_factory = lambda: SyncRoute(profile)  # noqa: E731
@@ -418,6 +495,13 @@ def execute(
         from .sync_capture import Capture
         capture_factory = Capture
     with exclusive_session(root):
+        before = receipt["before"] = passive_read(port)
+        assessment = receipt["startup_assessment"] = startup_assessment(before)
+        if assessment["issue"]:
+            raise PhysicalGatewayError(assessment["issue"] + " No power was applied.", details=assessment)
+        require(before["raw"] == list(anchor_raw),
+                "The follower is not at the reviewed start. No power was applied.")
+        preview_goals = tuple(before["retained_goal_raw"])
         route = route_factory()
         ready, ended = threading.Event(), threading.Event()
         notes: list[str] = []
@@ -449,17 +533,30 @@ def execute(
 
             run = receipt["run"] = run_digital_follower(
                 gateway_factory(), spec, route=route, expected_start_raw=anchor_raw,
+                preview_retained_raw=preview_goals,
                 on_sample=capture.sample, check_alive=cameras_recording)
         finally:
             capture.stop()
             capture.thread.join()
-    after = receipt["after"] = passive_read(port)
-    receipt["independent_all_six_torque_off"] = after["all_six_torque_off"]
-    receipt["final_minus_start_raw"] = (np.asarray(after["raw"]) - np.asarray(before["raw"])).tolist()
+        try:
+            receipt["after"] = passive_read(port)
+        except Exception as error:
+            receipt["after"] = None
+            receipt["post_read_error"] = f"{type(error).__name__}: {error}"
+    after = receipt["after"] or {}
+    release = run.get("release") or {}
+    receipt["independent_all_six_torque_off"] = after.get("all_six_torque_off") is True
+    raw = after.get("raw")
+    receipt["final_minus_start_raw"] = (
+        [a - b for a, b in zip(raw, before["raw"], strict=True)]
+        if isinstance(raw, list) and len(raw) == 6 and all(type(v) is int for v in raw) else None
+    )
     receipt["released_and_verified_off"] = bool(
-        after["all_six_torque_off"] and run["release"]["all_off_sampled"] and not run["release"]["errors"])
+        receipt["independent_all_six_torque_off"] and release.get("all_off_sampled") is True
+        and release.get("errors") == [])
+    receipt["release_issue"] = release_issue(release, after)
     receipt["passed"] = bool(run["status"] == "completed" and run["encoder_move_and_return_observed"]
-                             and receipt["released_and_verified_off"])
+                             and receipt["released_and_verified_off"] and receipt["release_issue"] is None)
     # Encoders alone decide `passed`. The movies are scored separately.
     receipt["camera_motion_confirmation"] = "not evaluated by this runner"
     return receipt
@@ -477,20 +574,24 @@ def plan(anchor_raw: list[int], spec: ProgramSpec, calibration_path: Path) -> di
     upper = normalize_raw(calibration, [calibration[j]["range_max"] for j in ROBOT_JOINTS])
     targets = compile_program(anchor, spec)
     return {"execution": "offline only, zero hardware access", "anchor_degrees": anchor.tolist(),
-            "program_check": validate_program(targets, lower, upper, SyncRoute(profile)),
+            "program_check": validate_program(
+                targets, lower, upper, SyncRoute(profile, allow_folded_rest_departure=False)),
             "bindings": bindings(anchor_raw, spec, profile)}
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True, help="Trial directory for review files and receipts.")
-    parser.add_argument("--anchor-raw", type=int, nargs=6, required=True, metavar="COUNT")
+    parser.add_argument("--anchor-raw", type=int, nargs=6, metavar="COUNT",
+                        help="Reviewed six-axis origin. Optional for passive inspection only.")
     parser.add_argument("--joint", default="wrist_roll", choices=ROBOT_JOINTS)
     parser.add_argument("--delta", type=float, default=8.0)
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--read-only", action="store_true", help="Zero-write follower read on the live bus.")
     mode.add_argument("--execute", action="store_true", help="One reviewed, operator-confirmed powered attempt.")
     args = parser.parse_args(argv)
+    if not args.read_only and args.anchor_raw is None:
+        parser.error("--anchor-raw is required for planning or execution")
     spec = ProgramSpec(joint=args.joint, delta=args.delta)
     args.directory.mkdir(parents=True, exist_ok=True)
     stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S%fZ")
@@ -501,10 +602,17 @@ def main(argv: list[str] | None = None) -> int:
         except PhysicalGatewayError as error:
             report = {"scope": SCOPE, "passed": False, "refused": str(error)}
     elif args.read_only:
+        from .sync_session import exclusive_session
+        from .teleop_recording import _calibration_paths
+
         name = f"read-only-{stamp}.json"
-        port, _profile = follower_endpoint()
-        report = read_follower_passive(port)
-        report["matches_anchor"] = report["raw"] == list(args.anchor_raw)
+        with exclusive_session(ROOT):
+            port, profile = follower_endpoint()
+            report = read_follower_passive(port)
+        report["profile_sha256"] = profile
+        report["power_transition"] = preview_power_transition(report, profile, _calibration_paths()["follower"])
+        report["startup_assessment"] = report["power_transition"]["alignment"]
+        report["matches_anchor"] = None if args.anchor_raw is None else report["raw"] == args.anchor_raw
     else:
         from .teleop_recording import _calibration_paths
 

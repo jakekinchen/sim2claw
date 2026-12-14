@@ -48,7 +48,7 @@ class _FakeBus:
             for j in ROBOT_JOINTS
         }
         self.raw = {j: int(start_raw[i]) for i, j in enumerate(ROBOT_JOINTS)}
-        goals = initial_goals_raw if initial_goals_raw is not None else [0] * 6
+        goals = initial_goals_raw if initial_goals_raw is not None else start_raw
         self.goals = {j: int(goals[i]) for i, j in enumerate(ROBOT_JOINTS)}
         self.torque = {j: 0 for j in ROBOT_JOINTS}
         self.lock = {j: 1 for j in ROBOT_JOINTS}
@@ -57,6 +57,7 @@ class _FakeBus:
         self.packet_handler = self
         self.port_handler = self
         self.ser = self
+        self.transaction = lambda: None
 
     def fileno(self) -> int:
         return 0
@@ -64,7 +65,9 @@ class _FakeBus:
     def connect(self) -> None:
         self.is_connected = True
 
-    def disconnect(self) -> None:
+    def disconnect(self, _disable_torque: bool = True) -> None:
+        if _disable_torque:
+            self.disable_torque()
         self.is_connected = False
 
     def disable_torque(self, motors: Any = None, num_retry: int = 0) -> None:
@@ -90,6 +93,7 @@ class _FakeBus:
         return {SAMPLE_CAL[j]["id"]: int(r[i]) for i, j in enumerate(ROBOT_JOINTS)}
 
     def sync_read(self, register: str, normalize: bool = True, num_retry: int = 0) -> dict[str, Any]:
+        self.transaction()
         if register == "Torque_Enable":
             return dict(self.torque)
         if register == "Lock":
@@ -111,6 +115,7 @@ class _FakeBus:
         raise KeyError(register)
 
     def sync_write(self, register: str, values: Any, normalize: bool = True, num_retry: int = 0) -> None:
+        self.transaction()
         if register == "Torque_Enable":
             for j in ROBOT_JOINTS:
                 self.torque[j] = int(values[j] if isinstance(values, dict) else values)
@@ -131,6 +136,7 @@ class _FakeBus:
                         self.raw[j] = raw_val
 
     def readTxRx(self, _port: Any, servo_id: int, address: int, length: int):
+        self.transaction()
         assert address == 56 and length == 15
         j = ROBOT_JOINTS[servo_id - 1]
         pos = self.raw[j]
@@ -179,6 +185,58 @@ class _FakeCapture:
 
     def stop(self, reason: str | None = None) -> None:
         self._stop.set()
+
+
+def test_housing_guard_and_same_profile_comparison_are_distinct(tmp_path, monkeypatch):
+    from hashlib import sha256
+    from sim2claw import robot_bench, sync_route
+    from sim2claw.digital_follower import preview_power_transition
+
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(SAMPLE_CAL))
+    profile = sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(sync_route, "RECALIBRATED_FOLLOWER_PROFILE", profile)
+    raw = [2079, 954, 3051, 980, 1193, 2056]
+    passive = dict(raw=raw, retained_goal_raw=raw.copy(), torque=[0]*6, all_six_torque_off=True)
+    preview = preview_power_transition(passive, profile, path)
+    assert preview["alignment"]["issue"] is None
+    assert preview["rest_geometry"] is not None and preview["rest_geometry_issue"] is None
+    strict_route = sync_route.SyncRoute(profile, allow_folded_rest_departure=False)
+    with pytest.raises(ValueError, match="clearance"):
+        strict_route.check_power_transition(
+            raw_to_units(SAMPLE_CAL, raw), raw_to_units(SAMPLE_CAL, raw), lambda: None,
+        )
+    model = preview["housing"]
+    assert model["hardware_authority"] is False and model["physical_gap_mm"] is None
+    assert model["collision_bodies"] == ["left_upper_arm", "left_wrist"]
+    assert model["reference_contact_pair_verified"] is False
+    assert model["collision_shape_gap_mm"] == pytest.approx(4.5025, abs=.002)
+    assert model["guard_margin_mm"] == pytest.approx(-.9131, abs=.002)
+    assert model["same_profile_change_mm"] == pytest.approx(.9083, abs=.002)
+    summary = robot_bench._housing_summary(preview)
+    assert "passed" in summary and "-0.91 mm" in summary and "unmeasured" in summary
+    assert "bracket" in summary
+    passive["raw"] = [1982, 926, 3060, 925, 3547, 2029]
+    same_pose = preview_power_transition(passive, profile, path)
+    assert same_pose["housing"]["same_profile_change_mm"] == pytest.approx(0, abs=.00001)
+    passive["torque"][2] = 1
+    refused = preview_power_transition(passive, profile, path)
+    assert refused["housing"] is None and "unknown" in robot_bench._housing_summary(refused)
+
+
+def test_housing_report_does_not_change_route_or_power_clearance():
+    from sim2claw.sync_route import FOLDED_HOUSING_CONTACT_POSE, MEASURED_FOLLOWER_PROFILE, SyncRoute
+
+    route = SyncRoute(MEASURED_FOLLOWER_PROFILE)
+    initial = route.data.qpos.copy()
+    bias = route.folded_gap_bias_m
+    report = route.housing_clearance_report(FOLDED_HOUSING_CONTACT_POSE)
+    assert report["guard_margin_mm"] == pytest.approx(-2.)
+    assert report["same_profile_change_mm"] == pytest.approx(0.)
+    assert route.folded_gap_bias_m == bias and route._rest_departure_min_gap_m is None
+    np.testing.assert_array_equal(initial, route.data.qpos)
+    with pytest.raises(ValueError):
+        route.housing_clearance_report([float("nan")] * 6)
 
 
 def test_fk_and_ik_delta_xyz_round_trip() -> None:
@@ -239,22 +297,26 @@ def test_preview_plan_rejects_table_collision_and_accepts_hover() -> None:
     assert bad_prev["violations"]
 
 
-def test_execute_plan_cold_boot_with_cameras_and_grip_latch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("fault", [None, "stale_goals_refused", "stale_goals_synced", "late_drift", "ended_in_contact"])
+def test_execute_plan_with_cameras_and_grip_latch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault) -> None:
     import fcntl
     monkeypatch.setattr(fcntl, "ioctl", lambda *args, **kwargs: 0)
     start_raw = [2084, 992, 3030, 984, 1224, 2051]
-    # Cold boot: retained goals start at [0]*6!
-    bus = _FakeBus(start_raw, initial_goals_raw=[0, 0, 0, 0, 0, 0])
+    stale = fault in ("stale_goals_refused", "stale_goals_synced")
+    bus = _FakeBus(start_raw, initial_goals_raw=[0] * 6 if stale else start_raw)
     # Simulate a chess pawn stopping jaws at raw 2350 (~22.2%)
     bus.grip_floor_raw = 2350
 
     now_s = [100.0]
     def _clock() -> float:
-        now_s[0] += 0.005
         return now_s[0]
 
     def _sleep(dt: float) -> None:
         now_s[0] += max(0.0, dt)
+
+    # Charge the five milliseconds per simulated bus operation. Merely
+    # observing the same clock twice must not age a motor sample.
+    bus.transaction = lambda: _sleep(.005)
 
     def _gw_factory() -> SO101PhysicalGateway:
         return SO101PhysicalGateway(
@@ -268,7 +330,13 @@ def test_execute_plan_cold_boot_with_cameras_and_grip_latch(tmp_path: Path, monk
             sleep=_sleep,
         )
 
+    reads = 0
+
     def _passive(_port: str) -> dict[str, Any]:
+        nonlocal reads
+        reads += 1
+        if reads == 2 and fault == "late_drift":
+            bus.raw["elbow_flex"] += 66
         return {
             "proof_class": "physical_read_only",
             "raw": [bus.raw[j] for j in ROBOT_JOINTS],
@@ -286,11 +354,15 @@ def test_execute_plan_cold_boot_with_cameras_and_grip_latch(tmp_path: Path, monk
         Waypoint("unfold", unfold, duration_s=2.2, max_speed_deg_s=50.0, max_gripper_speed_pct_s=40.0),
         Waypoint("close_on_pawn", {"gripper": 5.0}, duration_s=1.0, hold_s=0.5, max_gripper_speed_pct_s=50.0, grip_contact_latch=True),
     ]
+    if fault in (None, "stale_goals_synced"):
+        waypoints.append(Waypoint("open", {"gripper": 45.0}, duration_s=1.5,
+                                  hold_s=0.5, max_gripper_speed_pct_s=50.0))
     receipt = execute_plan(
         waypoints,
         out_dir=tmp_path / "run",
         use_sysid_v2=DEFAULT_SYSID_V2_MODEL.exists(),
         record_cameras=True,
+        sync_stale_goals=(fault != "stale_goals_refused"),
         gateway_factory=_gw_factory,
         endpoint_fn=lambda: ("/dev/fake", RECALIBRATED_FOLLOWER_PROFILE),
         passive_fn=_passive,
@@ -298,10 +370,51 @@ def test_execute_plan_cold_boot_with_cameras_and_grip_latch(tmp_path: Path, monk
         exclusive_ctx=_noop_ctx,
         calibration=SAMPLE_CAL,
     )
-    assert receipt["passed"], receipt["errors"]
     assert receipt["after_passive"]["all_six_torque_off"] is True
+    if fault == "stale_goals_refused":
+        assert not receipt["passed"] and receipt["errors"]
+        assert receipt["registration"] is None
+        assert list(bus.goals.values()) == [0] * 6
+        return
+    if fault == "stale_goals_synced":
+        assert receipt["passed"], receipt["errors"]
+        assert receipt["registration"]["retained_goal_reused"] is False
+        assert receipt["registration"]["goal_synchronized_to_measured"] is True
+        return
+    if fault == "late_drift":
+        assert not receipt["passed"] and receipt["release_issue"] in receipt["errors"]
+        assert receipt["release"]["all_off_sampled"] is True
+        return
+    if fault == "ended_in_contact":
+        assert not receipt["passed"] and receipt["release"]["all_off_sampled"]
+        assert "gripper differs" in receipt["release_issue"]
+    else:
+        assert receipt["passed"], receipt["errors"]
     assert len(receipt["grip_events"]) >= 1
     # Latched squeeze stays safely near the pawn width without tripping stall
     assert 15.0 <= receipt["grip_events"][0]["latched_target_pct"] <= 25.0
     assert (tmp_path / "run" / "telemetry.jsonl").exists()
     assert (tmp_path / "run" / "receipt.json").exists()
+    assert receipt["joint_units"]["gripper"] == "percent"
+    assert receipt["release_offsets"]["independent_minus_pre_disable_counts"] == [0] * 6
+    rows = [json.loads(line) for line in (tmp_path / "run" / "telemetry.jsonl").read_text().splitlines()]
+    for row in rows:
+        timing = row["observability_timestamps"]
+        assert (timing["follower_command_call_started_monotonic_seconds"]
+                <= timing["follower_position_read_completed_monotonic_seconds"]
+                <= row["host_monotonic_s"])
+        assert timing["actuator_application_or_ack_timestamp_available"] is False
+        assert type(row["current_telemetry_refreshed_this_sample"]) is bool
+        assert type(row["current_telemetry_stale"]) is bool
+
+
+def test_sample_evidence_never_invents_fresh_current():
+    from sim2claw.robot_bench import _sample_evidence
+
+    assert all(value is None for value in _sample_evidence({}).values())
+    row = _sample_evidence({"current_telemetry_stale": True,
+                            "current_telemetry_refreshed_this_sample": False,
+                            "current_telemetry_sample_age_seconds": .12})
+    assert row["current_telemetry_stale"] is True
+    assert row["current_telemetry_refreshed_this_sample"] is False
+    assert row["current_telemetry_sample_age_seconds"] == .12

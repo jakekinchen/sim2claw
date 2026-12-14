@@ -7,6 +7,7 @@ Report disadvantaged starts even when deliberately blocked.
 """
 import hashlib
 import inspect
+import sys
 import json
 from pathlib import Path
 import time
@@ -26,7 +27,8 @@ EDGE = [-0.223276, 0.565466, -0.5011, 0.716233, 1.964844, 0.45]
 def main():
     s = PendantKinematicsService()
     e = PendantPhysicalExecutor(Path.cwd())
-    home = np.array(s.bootstrap()["home"]["joints_rad"])
+    # Freeze the original six-decimal Home input even with full-precision FK.
+    home = np.round(s.bootstrap()["home"]["joints_rad"], 6)
     recorded = json.loads(EVIDENCE.read_text())["startup"]["follower_start_degrees"]
     grip = s.joint_ranges[-1]
     measured = physical_values_to_sim(np.array(recorded), grip)
@@ -72,6 +74,15 @@ def main():
             s.check_drag_transition(np.array(EDGE),c)
         report[str(d)] = (xyz-pos*1000).round(3).tolist()
     print(json.dumps(report, indent=2, allow_nan=False))
+    if "--check" in sys.argv:
+        assert report["historical_input_sha"] == "02073503ac97d67ff87f39045b489562496ed11a8b49fac24ee76723d975e984"
+        assert report["home"]["hits"] == 24
+        for name, _ in seeds:
+            row = report[name]
+            assert not row["unsafe"] and row["max_deg"] <= 6 and row["p95_ms"] < 50, (name, row)
+        assert report["[8, 0, -4]"][0] >= 7 and report["[0, 0, 8]"][2] > 0
+        assert not report["up"][2] and abs(report["up"][1]-report["up"][0]) <= .01
+        assert not report["wrist"][0] and report["wrist"][2] <= .701 and report["peaks"][0] <= 14
 
 
 if __name__ == "__main__":

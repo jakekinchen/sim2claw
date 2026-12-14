@@ -313,6 +313,8 @@ export class PendantStage3D {
     this.pointerDownClient = null;
 
     this.trajectoryLine = null;
+    this.visionPieceGroup = new THREE.Group();
+    this.worldRoot.add(this.visionPieceGroup);
     this.trajectoryDots = null;
     this.targetBeacon = null;
 
@@ -1354,6 +1356,29 @@ export class PendantStage3D {
       dotColors.setXYZ(i, r, g, b);
     }
     dotColors.needsUpdate = true;
+  }
+
+  setDetectedPieces(pieces) {
+    while (this.visionPieceGroup.children.length > 0) {
+      const child = this.visionPieceGroup.children.pop();
+      child.geometry?.dispose?.();
+      child.material?.dispose?.();
+    }
+    if (!Array.isArray(pieces) || pieces.length === 0) return;
+    for (const p of pieces) {
+      const xyz = p?.xyz_grasp_m;
+      if (!Array.isArray(xyz) || xyz.length !== 3) continue;
+      const ringGeo = new THREE.RingGeometry(0.011, 0.016, 28);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: 0x10b981,
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.85,
+      });
+      const ring = new THREE.Mesh(ringGeo, ringMat);
+      ring.position.set(Number(xyz[0]), Number(xyz[1]), Number(xyz[2]) - 0.006);
+      this.visionPieceGroup.add(ring);
+    }
   }
 
   _computeCameraPresets(bootstrap) {

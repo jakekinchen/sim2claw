@@ -356,16 +356,45 @@ project's Python environment. `read_joints()` reads six raw encoder positions,
 retained goals, and torque bits on the physical follower. For powered control,
 call `run_controller(callback, duration_s=...)`. Startup checks that every
 stored servo target is within six encoder counts of the measured pose and
-inside the calibrated range, then verifies the hold as all six joints engage. The callback receives elapsed seconds and measured joint
+inside the calibrated range. Digital startup checks strict clearance from the
+measured pose to the retained hold and rechecks the passive banks after
+diagnostics. It requests group enable without sending a new goal and checks
+the first loaded reading and settle against the measured start. The callback
+receives elapsed seconds and measured joint
 positions at 20 Hz. Return a dictionary of absolute targets, using degrees for
 the five arm joints and 0–100 for the gripper. Omitted joints retain their last
 targets. Return `None` to end the session and release torque. The gateway limits
 the commanded rate and checks tracking and the modeled workcell along the way.
 
+The initial callback targets default to the retained servo goals. With
+`origin="measured"`, the Python controller uses the bench program's
+pre-enable encoder positions instead. This choice only affects the program
+after the verified hold. Even an empty first update can then request a
+change on every joint. A first return of `None` skips that command.
+Both modes check the torque and goal banks through the first departure.
+See the [comparison on the simulated bus](./docs/research/2026-12-13-measured-controller.md)
+for the current limits on starting from the fold.
+
 This local API takes agent-written targets directly through the gateway and
 requires no per-program review files or physical leader. A powered session
 requires a clear, supported arm and an operator at the cutoff. Keep the
 callback short. A missed callback deadline ends the hardware session.
+
+For a frozen system identification program, call
+`run_bound_session(prediction_path, new_run_directory, prediction_sha256=reviewed_digest)`
+from the same module. The plan must bind its source digests and exact torque-off
+start and return to the retained target at the controller's 20 Hz cadence.
+The runner checks the route, records the assigned cameras, and writes
+`receipt.json` under the new directory in `runs/` even if startup fails. A
+completed receipt qualifies the recorded control interval for separate scoring.
+
+**Dec 13 physical hold.** The elbow moved after torque-off and remains outside
+the startup envelope. Keep powered tests paused pending
+[physical inspection and recovery](./docs/research/2026-12-13-power-transition.md).
+Digital starts refuse a stored target more than six counts from any measured
+joint before a goal write or torque enable. Release verification now checks
+all six torque bits and peak encoder drift over at least three seconds.
+This check detects movement after release and cannot support the arm.
 
 ## Known limitations and next gates
 

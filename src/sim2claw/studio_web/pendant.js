@@ -90,6 +90,8 @@ const state = {
   liveDragArmed: false,
   holdingPhysicalDrag: false,
   liveDragTcpM: null,
+  liveDragVersion: 0,
+  liveDragRenewTarget: false,
   liveDragDirty: false,
   liveDragWristDelta: { pitch: 0, roll: 0 },
   liveDragInFlight: false,
@@ -119,6 +121,8 @@ const el = {
   topCamerasLabel: document.querySelector("#top-cameras-label"),
   topViewBtn: document.querySelector("#top-view-btn"),
   topViewLabel: document.querySelector("#top-view-label"),
+  visionAdaptChip: document.querySelector("#vision-adapt-chip"),
+  visionAdaptLabel: document.querySelector("#vision-adapt-label"),
   estopBtn: document.querySelector("#estop-btn"),
   safetyWarningChip: document.querySelector("#safety-warning-chip"),
   pipCard: document.querySelector("#pip-card"),
@@ -272,6 +276,11 @@ function maxJointDelta(a, b) {
 }
 
 function isAtTarget() {
+  // Joint proximity during a live observation is too coarse for preview
+  // completion. A 0.012 rad difference can hide several mm of tool travel.
+  if (!state.liveMirrorActive && state.executionMode === "sim") {
+    return !state.holdingMove && maxJointDelta(state.currentJoints, state.targetJoints) <= 1e-6;
+  }
   const tol = state.liveMirrorActive && state.tab === "settings"
     ? HAND_GUIDE_TOLERANCE_RAD
     : POSE_TOLERANCE_RAD;
@@ -394,7 +403,7 @@ function renderSyncRouteBanners() {
     : /reposition|session|duration/i.test(reasonText || "") ? "Reposition arm for more movement" : "At reach limit";
   status.textContent = limited ? message : active ? (state.execStatus?.state === "dragging" ? "Robot following" : "Waiting for robot")
     : state.holdingMove ? "Previewing" : plan.pending ? "Checking path…"
-    : posture?.limited ? "Limited movement" : isAtTarget() ? "Grab the orange handle"
+    : plan.ready_pose && ok ? "Ready posture checked" : posture?.limited ? "Limited movement" : isAtTarget() ? "Grab the orange handle"
     : ok ? "Path checked" : "Preview only";
   status.parentElement.classList.toggle("limited", Boolean(limited));
   const xyz = stage.getGhostTcpWorldPosition();
@@ -571,10 +580,24 @@ function isLiveExecutionActive() {
   );
 }
 
+function cameraVisible() {
+  if (!state.pipOpen) return false;
+  const images = state.pipLayout === "grid" ? document.querySelectorAll("[data-grid-img]") : [el.pipStream];
+  return Array.from(images).some(img => img?.getAttribute("src") && img.naturalWidth && img.getClientRects().length);
+}
+
+function cameraFailed() {
+  if (!cameraVisible()) {
+    state.stage?.cancelActiveDrag("camera_lost");
+    stopHoldMove();
+  }
+  renderExecutionGateUI();
+}
+
 function canEnableLiveDragArm() {
   if (state.executionMode !== "live" || !state.physicalExecuteEnabled || state.braked) return false;
   if (state.operatorAuthRequired && !state.operatorUnlocked) return false;
-  if (!state.liveMirrorActive || !state.liveSampleFresh || !state.pipOpen || state.liveProjectionClamped) return false;
+  if (!state.liveMirrorActive || !state.liveSampleFresh || !cameraVisible() || state.liveProjectionClamped) return false;
   return Boolean(el.chkWorkcellClear?.checked && el.chkCutoffReady?.checked);
 }
 
@@ -587,7 +610,7 @@ function canArmLiveExecute() {
   if (state.operatorAuthRequired && !state.operatorUnlocked) return false;
   if (state.lastPlan?.ok === false || !state.lastPlan?.plan_sha256) return false;
   if (isAtTarget()) return false;
-  if (!state.liveMirrorActive || !state.liveSampleFresh || !state.pipOpen || state.liveProjectionClamped) return false;
+  if (!state.liveMirrorActive || !state.liveSampleFresh || !cameraVisible() || state.liveProjectionClamped) return false;
   return Boolean(el.chkWorkcellClear?.checked && el.chkCutoffReady?.checked);
 }
 
@@ -603,7 +626,7 @@ function renderExecutionGateUI() {
   const active = isLiveExecutionActive();
   const needsOperatorUnlock = state.operatorAuthRequired && state.operatorModeConfigured && !state.operatorUnlocked;
   const dragAllowed = canEnableLiveDragArm();
-  if (!dragAllowed && state.liveDragArmed) {
+  if (!dragAllowed && state.liveDragArmed && !state.holdingPhysicalDrag) {
     state.liveDragArmed = false;
     if (el.chkLiveDragArm) el.chkLiveDragArm.checked = false;
   }
@@ -638,11 +661,11 @@ function renderExecutionGateUI() {
     el.liveExecMirrorWarn.hidden = !state.physicalExecuteEnabled || (state.liveMirrorActive && state.liveSampleFresh);
   }
   if (el.liveExecCameraWarn) {
-    el.liveExecCameraWarn.hidden = !state.physicalExecuteEnabled || state.pipOpen;
+    el.liveExecCameraWarn.hidden = !state.physicalExecuteEnabled || cameraVisible();
   }
   if (el.chkLiveDragArm) {
     el.chkLiveDragArm.disabled = !dragAllowed && !state.holdingPhysicalDrag;
-    if (!dragAllowed) el.chkLiveDragArm.checked = false;
+    if (!dragAllowed && !state.holdingPhysicalDrag) el.chkLiveDragArm.checked = false;
   }
   if (el.liveDragArmedBanner) {
     el.liveDragArmedBanner.hidden = !dragArmed;
@@ -833,7 +856,7 @@ function renderStatusPill() {
       } else if (planBlocked) {
         el.moveHoldLabel.textContent = checking ? "Checking…" : "Blocked";
       } else if (atPose) {
-        el.moveHoldLabel.textContent = state.execStatus?.target_reached ? "Verified at target" : "Aligned";
+        el.moveHoldLabel.textContent = state.execStatus?.target_reached && state.execStatus?.motion_sha256 === state.lastPlan?.motion_sha256 ? "Verified at target" : "Aligned";
       } else if (!state.liveMirrorActive || !state.liveSampleFresh) {
         el.moveHoldLabel.textContent = "Connect Live first";
       } else if (!el.chkWorkcellClear?.checked || !el.chkCutoffReady?.checked) {
@@ -851,7 +874,9 @@ function renderStatusPill() {
       } else if (planBlocked) {
         el.moveHoldLabel.textContent = checking ? "Checking…" : "Blocked";
       } else {
-        el.moveHoldLabel.textContent = atPose ? "✓ At target" : "Hold to preview";
+        const miss = state.lastPlan?.ik_residual_mm;
+        el.moveHoldLabel.textContent = !atPose ? "Hold to preview"
+          : miss > 3 ? `Preview · ${miss.toFixed(1)} mm off` : "✓ At target";
       }
     }
   }
@@ -1016,7 +1041,7 @@ function buildJointSliders() {
           return;
         }
         const rad = (Number(input.value) * Math.PI) / 180;
-        state.targetJoints[j.index] = rad;
+        state.targetJoints[j.index] = Math.max(j.min_rad, Math.min(j.max_rad, rad));
         syncVisualStage();
         schedulePlanValidation();
       });
@@ -1078,7 +1103,7 @@ function renderWaypoints() {
 }
 
 function applyPlanResponse(plan) {
-  if (state.holdingPhysicalDrag) return;
+  if (isLiveExecutionActive()) return;
   state.lastPlan = plan;
   if (state.dragConstraint && plan.requested_tcp_xyz_m) Object.assign(plan, state.dragConstraint);
   if (plan.target && Array.isArray(plan.target.joints_rad)) {
@@ -1095,7 +1120,8 @@ async function runPlanRequest(body) {
   const seq = ++state.planRequestSeq;
   state.inputEpoch++;
   state.queuedDeltaM = [0,0,0];
-  state.lastPlan = {pending:true, ok:false};
+  state.lastPlan = {pending:true, ok:false, requested_tcp_xyz_m:body.requested_tcp_xyz_m,
+                    ik_residual_mm:state.lastPlan.ik_residual_mm};
   syncVisualStage();
   body.speed_percent = state.speedPercent;
   body.use_feedforward = Boolean(el.chkUseFf?.checked);
@@ -1125,7 +1151,8 @@ function schedulePlanValidation(requested = null) {
     state.inputEpoch++;
     state.queuedDeltaM = [0,0,0];
   }
-  state.lastPlan = {ok:false, pending:true, requested_tcp_xyz_m:requested};
+  state.lastPlan = {ok:false, pending:true, requested_tcp_xyz_m:requested,
+                    ik_residual_mm:requested ? state.lastPlan.ik_residual_mm : undefined};
   syncVisualStage();
   if (state.planDebounceTimer) window.clearTimeout(state.planDebounceTimer);
   state.planDebounceTimer = window.setTimeout(() => {
@@ -1138,7 +1165,7 @@ function schedulePlanValidation(requested = null) {
 }
 
 async function planToWorldXyz(targetXyzM, { announce = null } = {}) {
-  if (!state.bootstrap) return;
+  if (!state.bootstrap || state.holdingMove || isLiveExecutionActive()) return;
   state.dragConstraint = null;
   await runPlanRequest({
     start_joints_rad: state.currentJoints,
@@ -1163,6 +1190,7 @@ async function requestIkDelta(deltaM, { frame = "world", drag = false } = {}) {
   state.planRequestSeq++;
   state.lastPlan = {pending:true, ok:false};
   const epoch = state.inputEpoch;
+  state.inputTime = performance.now();
   // Break long, coalesced preview input into local projections. Discard the
   // remainder on contact or a new pointer event, including a reversal.
   const origin = state.stage.getGhostTcpWorldPosition();
@@ -1182,6 +1210,7 @@ async function requestIkDelta(deltaM, { frame = "world", drag = false } = {}) {
       const step = [...state.queuedDeltaM];
       state.queuedDeltaM = [0, 0, 0];
       const seed = state.targetJoints;
+      const inputTime = state.inputTime;
       const sent = performance.now();
       const res = await fetch("/api/pendant/ik", {
         method: "POST",
@@ -1210,6 +1239,12 @@ async function requestIkDelta(deltaM, { frame = "world", drag = false } = {}) {
                         min_table_clearance_mm:payload.table_clearance_mm};
       syncVisualStage();
       performance.measure("pendant-ik-preview", {start:sent});
+      requestAnimationFrame(() => {
+        performance.measure("pendant-input-frame", {start:inputTime});
+        for (const name of ["pendant-ik-preview", "pendant-input-frame"]) {
+          if (performance.getEntriesByName(name).length > 512) performance.clearMeasures(name);
+        }
+      });
     }
     if (state.lastPlan.requested_tcp_xyz_m) schedulePlanValidation(state.lastPlan.requested_tcp_xyz_m);
   } catch {
@@ -1503,6 +1538,10 @@ async function setLiveMirror(enabled) {
 }
 
 async function setPipCameraOpen(open) {
+  if (!open && (state.holdingPhysicalExecute || state.holdingPhysicalDrag)) {
+    state.stage?.cancelActiveDrag("camera_closed");
+    stopHoldMove();
+  }
   state.pipOpen = Boolean(open);
   el.pipCard.hidden = !state.pipOpen;
   el.pipCard.classList.toggle("is-split", state.pipSplit);
@@ -1582,8 +1621,12 @@ function applyExecuteStatus(execStatus) {
       state.holdingPhysicalDrag = false;
       state.stage?.cancelActiveDrag("server_terminated");
     }
-    if (execStatus.mode === "drag" && ["stopped", "aborted"].includes(execStatus.state)) {
+    if (execStatus.mode === "drag" && ["stopped", "aborted", "error"].includes(execStatus.state)) {
+      state.liveDragArmed = false;
+      if (el.chkLiveDragArm) el.chkLiveDragArm.checked = false;
       state.targetJoints = [...state.currentJoints];
+      state.lastPlan = {ok:false, pending:true};
+      schedulePlanValidation();
     }
     if (execStatus.state !== "idle" && execStatus.state !== "disabled") {
       state.execSessionId = null;
@@ -1627,6 +1670,7 @@ async function startPhysicalExecuteHold() {
     showToast("Complete SyncRoute, Live Mirror, and safety gates first");
     return;
   }
+  if (state.execSessionId || isLiveExecutionActive()) return;
   const gesture = state.gesture = crypto.randomUUID();
   state.sequence = 0;
   state.holdingPhysicalExecute = true;
@@ -1637,7 +1681,7 @@ async function startPhysicalExecuteHold() {
       headers: executeHeaders(true),
       body: JSON.stringify({
         gesture_id: gesture, live_session_id: state.liveSessionId,
-        preview_start_joints_rad: state.currentJoints,
+        preview_start_joints_rad: state.lastPlan.start_joints_rad,
         target_joints_rad: state.targetJoints,
         plan_sha256: state.lastPlan.plan_sha256,
         motion_sha256: state.lastPlan.motion_sha256,
@@ -1677,6 +1721,7 @@ async function startPhysicalExecuteHold() {
     let sending = false;
     state.execHeartbeatTimer = window.setInterval(async () => {
       if (sending || gesture !== state.gesture || !state.holdingPhysicalExecute || !state.execSessionId) return;
+      if (!cameraVisible()) return stopPhysicalExecuteHold();
       sending = true;
       try {
         const hb = await fetch("/api/pendant/execute/heartbeat", {
@@ -1698,6 +1743,7 @@ async function startPhysicalExecuteHold() {
       }
     }, 100);
   } catch (error) {
+    if (gesture !== state.gesture) return;
     state.holdingPhysicalExecute = false;
     showToast(String(error.message || error));
     renderStatusPill();
@@ -1706,6 +1752,7 @@ async function startPhysicalExecuteHold() {
 
 async function sendLiveDragTick() {
   if (!state.holdingPhysicalDrag || !state.execSessionId || state.liveDragInFlight) return;
+  if (!cameraVisible()) return stopPhysicalExecuteHold();
   const feedbackAgeMs = performance.now() - state.liveDragLastFeedbackMs;
   if (state.liveDragLastFeedbackMs > 0 && feedbackAgeMs > 550) {
     addLog("LIVE drag halted: stale feedback (>550 ms)");
@@ -1714,21 +1761,26 @@ async function sendLiveDragTick() {
     void stopPhysicalExecuteHold();
     return;
   }
-  state.liveDragInFlight = true;
+  state.liveDragInFlight = state.gesture;
   state.liveDragLastSendMs = performance.now();
   const body = {session_id:state.execSessionId, gesture_id:state.gesture, ready_token:state.execStatus?.ready_token, seq:++state.sequence};
   const serverDragging = state.execStatus?.state === "dragging";
-  if (state.liveDragDirty && serverDragging) {
+  const version = state.liveDragVersion;
+  if ((state.liveDragDirty || state.liveDragRenewTarget) && serverDragging) {
     state.liveDragDirty = false;
     if (Array.isArray(state.liveDragTcpM) && !state.liveDragWristDelta.pitch && !state.liveDragWristDelta.roll) {
+      // Renew only the most recently admitted local step while the same
+      // pointer remains captured. Never replay a rejected displacement.
       body.target_tcp_xyz_m = [...state.liveDragTcpM];
       body.approach_mode = state.approachMode;
     }
     if (Math.abs(state.liveDragWristDelta.pitch) > 1e-4) {
+      state.liveDragRenewTarget = false;
       body.delta_wrist_pitch_rad = state.liveDragWristDelta.pitch;
       state.liveDragWristDelta.pitch = 0;
     }
     if (Math.abs(state.liveDragWristDelta.roll) > 1e-4) {
+      state.liveDragRenewTarget = false;
       body.delta_wrist_roll_rad = state.liveDragWristDelta.roll;
       state.liveDragWristDelta.roll = 0;
     }
@@ -1751,9 +1803,10 @@ async function sendLiveDragTick() {
     if (payload.execute) {
       if (state.execSessionId !== body.session_id || !state.holdingPhysicalDrag) return;
       const admitted = payload.execute.drag_target_tcp_mm;
-      if (body.constrain_cartesian && Array.isArray(admitted) && admitted.length === 3 && admitted.every(Number.isFinite)) {
+      if (version === state.liveDragVersion && body.constrain_cartesian && Array.isArray(admitted) && admitted.length === 3 && admitted.every(Number.isFinite)) {
         // Drop movement the server could not admit. Keep pointer input that
         // arrived during the request so reversing works at a boundary.
+        state.liveDragRenewTarget = !payload.execute.drag_target_blocked;
         state.liveDragTcpM = admitted.map((mm, i) =>
           mm / 1000 + (state.liveDragTcpM[i] - body.target_tcp_xyz_m[i]));
       }
@@ -1767,7 +1820,7 @@ async function sendLiveDragTick() {
     state.stage?.cancelActiveDrag("network_loss");
     void stopPhysicalExecuteHold();
   } finally {
-    state.liveDragInFlight = false;
+    if (state.liveDragInFlight === body.gesture_id) state.liveDragInFlight = false;
   }
 }
 
@@ -1775,10 +1828,13 @@ async function startPhysicalDragHold() {
   if (!isLiveDragArmed() || state.holdingPhysicalDrag || state.holdingPhysicalExecute) {
     return;
   }
+  if (state.execSessionId || isLiveExecutionActive()) return;
   const gesture = state.gesture = crypto.randomUUID();
   state.sequence = 0;
   state.holdingPhysicalDrag = true;
-  state.liveDragTcpM = state.stage ? state.stage.getActiveTcpWorldPosition() : null;
+  state.liveDragRenewTarget = false;
+  state.liveDragVersion++;
+  state.liveDragTcpM = null;
   state.liveDragDirty = false;
   state.liveDragWristDelta = { pitch: 0, roll: 0 };
   state.liveDragLastFeedbackMs = performance.now();
@@ -1837,6 +1893,7 @@ async function startPhysicalDragHold() {
       void sendLiveDragTick();
     }
   } catch (error) {
+    if (gesture !== state.gesture) return;
     state.holdingPhysicalDrag = false;
     state.stage?.cancelActiveDrag("start_error");
     showToast(String(error.message || error));
@@ -1846,6 +1903,7 @@ async function startPhysicalDragHold() {
 
 async function stopPhysicalExecuteHold({ keepalive = false } = {}) {
   state.gesture = null;
+  state.liveDragInFlight = false;
   state.holdingPhysicalExecute = false;
   state.holdingPhysicalDrag = false;
   state.liveDragDirty = false;
@@ -1878,7 +1936,7 @@ async function stopPhysicalExecuteHold({ keepalive = false } = {}) {
       }
     }
   } catch {
-    // Server 400ms deadman watchdog guarantees torque release even if network drops
+    showToast("Connection lost · Check torque release at the bench");
   }
   syncVisualStage();
 }
@@ -2043,6 +2101,7 @@ function bindDeadmanButton(button, { allowLive = false } = {}) {
   };
   button.addEventListener("pointerup", release);
   button.addEventListener("pointercancel", release);
+  button.addEventListener("lostpointercapture", release);
   button.addEventListener("lostpointercapture", () => stopHoldMove());
 }
 
@@ -2143,8 +2202,8 @@ async function probeLoopbackGateway() {
     renderStatusPill();
     el.gatewayStatusCopy.textContent = ready
       ? state.physicalExecuteEnabled
-        ? "SO-101 follower detected · Physical execute enabled on loopback (deadman hold + SyncRoute + SysID v2 required)."
-        : "SO-101 follower detected · Read-only Live Mirror available (start Studio with --enable-physical-pendant to opt in to moves)."
+        ? "SO-101 follower detected · Physical execute enabled on loopback (deadman hold + checked path required)."
+        : "SO-101 detected · Read-only mirror available. Physical control requires supervised review."
       : "No physical SO-101 detected — running in full MuJoCo workcell simulation & SyncRoute planner.";
   } catch {
     el.gatewayStatusCopy.textContent = "Running in browser MuJoCo simulation & SyncRoute planner.";
@@ -2163,8 +2222,9 @@ async function init() {
   if (!res.ok) throw new Error("Could not load /api/pendant/bootstrap.");
   const bootstrap = await res.json();
   state.bootstrap = bootstrap;
-  state.currentJoints = [...bootstrap.home.joints_rad];
-  state.targetJoints = [...bootstrap.home.joints_rad];
+  const folded = bootstrap.read_only && new URLSearchParams(location.search).get("start") === "folded";
+  state.currentJoints = [...(folded ? bootstrap.folded_fixture_rad : bootstrap.home.joints_rad)];
+  state.targetJoints = [...state.currentJoints];
   state.captured = bootstrap.calibration_poses.map(() => false);
   state.waypoints = loadSavedWaypoints();
   state.lastPlan = {
@@ -2192,8 +2252,14 @@ async function init() {
       if (state.braked) return;
       if (state.holdingPhysicalDrag) {
         if (!state.execSessionId || state.execStatus?.state !== "dragging") return;
-        if (!Array.isArray(state.liveDragTcpM)) {
-          state.liveDragTcpM = state.stage.getActiveTcpWorldPosition();
+        const measured = state.stage.getActiveTcpWorldPosition();
+        if (!state.liveDragTcpM) state.liveDragTcpM = [...measured];
+        // Take up lag on the reversed axis immediately. Preserve tangential input.
+        for (let i = 0; i < 3; i++) {
+          if ((state.liveDragTcpM[i] - measured[i]) * deltaWorldM[i] < -1e-7) {
+            state.liveDragTcpM[i] = measured[i];
+            state.liveDragVersion++;
+          }
         }
         state.liveDragTcpM[0] += deltaWorldM[0];
         state.liveDragTcpM[1] += deltaWorldM[1];
@@ -2260,6 +2326,7 @@ async function init() {
   buildJointSliders();
   renderWaypoints();
   setActiveTab("move");
+  if (folded) schedulePlanValidation();
   addLog(`Loaded ${bootstrap.robot_name} (${bootstrap.workcell_id})`);
   void probeLoopbackGateway();
   requestAnimationFrame(stepMotionLoop);
@@ -2304,14 +2371,14 @@ document.querySelectorAll("[data-exec-mode]").forEach((btn) => {
 });
 
 el.chkWorkcellClear?.addEventListener("change", () => {
-  if (!el.chkWorkcellClear.checked && state.holdingPhysicalDrag) {
+  if (!el.chkWorkcellClear.checked && (state.holdingPhysicalDrag || state.holdingPhysicalExecute)) {
     state.stage?.cancelActiveDrag("gate_unchecked");
     void stopPhysicalExecuteHold();
   }
   syncVisualStage();
 });
 el.chkCutoffReady?.addEventListener("change", () => {
-  if (!el.chkCutoffReady.checked && state.holdingPhysicalDrag) {
+  if (!el.chkCutoffReady.checked && (state.holdingPhysicalDrag || state.holdingPhysicalExecute)) {
     state.stage?.cancelActiveDrag("gate_unchecked");
     void stopPhysicalExecuteHold();
   }
@@ -2327,7 +2394,7 @@ el.chkLiveDragArm?.addEventListener("change", () => {
     // Snap ghost to measured pose so live drag begins smoothly with zero jump
     state.targetJoints = [...state.currentJoints];
     addLog("LIVE DRAG ARMED · Grab & hold 3D gizmo to move physical SO-101");
-    showToast("Live Drag armed — hold 3D X/Y/Z handle to move");
+    showToast("Live drag armed · Hold the orange handle");
   } else {
     addLog("Live Drag disarmed");
   }
@@ -2567,10 +2634,12 @@ document.querySelectorAll("[data-pip-cam]").forEach((btn) => {
 
 el.pipStream?.addEventListener("load", () => {
   if (state.pipOpen) el.pipEmpty.hidden = true;
+  renderExecutionGateUI();
 });
 
 el.pipStream?.addEventListener("error", () => {
   if (!state.pipOpen || state.pipLayout !== "single") return;
+  cameraFailed();
   el.pipEmptyText.textContent = "Camera preview unavailable on loopback.";
   el.pipEmpty.hidden = false;
 });
@@ -2580,9 +2649,11 @@ for (const camId of GRID_CAMERA_IDS) {
   const empty = document.querySelector(`[data-grid-empty="${camId}"]`);
   img?.addEventListener("load", () => {
     if (empty) empty.hidden = true;
+    renderExecutionGateUI();
   });
   img?.addEventListener("error", () => {
     if (state.pipOpen && state.pipLayout === "grid" && empty) {
+      cameraFailed();
       empty.textContent = `${camId} unavailable`;
       empty.hidden = false;
     }
@@ -2764,7 +2835,46 @@ document.addEventListener("keyup", (event) => {
   if (event.code === "Space") stopHoldMove();
 });
 
-init().catch((error) => {
+async function refreshVisionStatus({ probe = false } = {}) {
+  if (!el.visionAdaptLabel) return;
+  try {
+    const url = probe ? "/api/pendant/vision?probe=1" : "/api/pendant/vision";
+    const res = await fetch(url, { cache: "no-store" });
+    if (!res.ok) return;
+    const data = await res.json();
+    if (!data.calibration_loaded) {
+      el.visionAdaptLabel.textContent = "Vision · Uncal";
+      return;
+    }
+    const rmse = typeof data.loo_3d_rmse_mm === "number" ? `${data.loo_3d_rmse_mm.toFixed(1)}mm` : "ok";
+    const st = data.status || "CALIBRATED_IDLE";
+    if (st === "CAMERA_SHIFTED" || st === "BOARD_SHIFTED") {
+      el.visionAdaptLabel.textContent = `Vision · ${st === "CAMERA_SHIFTED" ? "Cam Drift!" : "Board Drift!"}`;
+      if (probe) showToast(data.vision_health?.recommended_action || "Camera or board shifted — recalibrate");
+    } else if (st === "LIGHTING_SHIFTED") {
+      el.visionAdaptLabel.textContent = `Vision · Light Adapted (${rmse})`;
+      if (probe) showToast("Lighting shift detected — adaptive photometry active");
+    } else if (st === "GREEN") {
+      const n = Array.isArray(data.detected_pieces) ? data.detected_pieces.length : 0;
+      el.visionAdaptLabel.textContent = `Vision · OK (${rmse}${n ? ` · ${n} pcs` : ""})`;
+      if (probe) showToast(`Vision nominal (${rmse}), synced ${n} pieces`);
+    } else {
+      el.visionAdaptLabel.textContent = `Vision · ${rmse}`;
+      if (probe && data.note) showToast(data.note);
+    }
+    if (Array.isArray(data.detected_pieces)) {
+      state.stage?.setDetectedPieces(data.detected_pieces);
+    }
+  } catch {
+    // Non-fatal display badge
+  }
+}
+
+el.visionAdaptChip?.addEventListener("click", () => {
+  void refreshVisionStatus({ probe: true });
+});
+
+init().then(() => refreshVisionStatus({ probe: false })).catch((error) => {
   addLog(`Init failed: ${error.message || error}`);
   showToast(`Pendant error: ${error.message || error}`);
 });

@@ -30,6 +30,7 @@ async page => {
   const reverse = await path(() => m.move(624,349));
   await m.up();
   check(reverse.ok && reverse.target.tcp_xyz_m[1]>edge.target.tcp_xyz_m[1], "failed immediate reversal");
+  const frames = await page.evaluate(()=>performance.getEntriesByName("pendant-input-frame").map(e=>e.duration));
   const latency = await page.evaluate(()=>performance.getEntriesByName("pendant-ik-preview").map(e=>e.duration));
   await reset();
   await m.move(566,338);
@@ -56,7 +57,12 @@ async page => {
   await m.up();
   check(phone.ok && phone.target.tcp_xyz_m[2]>b.home.tcp_xyz_m[2]+.007,"mobile height");
   await page.setViewportSize(desktop);
-  await reset();
-  return {limited, reverse_mm:reverse.ik_residual_mm, preview_ms:latency, wheel_mm:raised.ik_residual_mm,
+  const entry = page.url();
+  await page.goto(new URL("?start=folded",entry).href);
+  await page.locator("#ready-preview").waitFor({state:"visible", timeout:5000});
+  const ready = await path(()=>page.locator("#ready-preview").click({timeout:5000}));
+  check(ready.ready_pose && ready.ok && ready.trajectory_validated && !ready.execution_authorized, "ready preview");
+  await page.goto(entry);
+  return {ready:ready.ready_pose,limited, reverse_mm:reverse.ik_residual_mm, input_frame_ms:frames, preview_ms:latency, wheel_mm:raised.ik_residual_mm,
           impossible_mm:up.ik_residual_mm, mobile_mm:phone.ik_residual_mm};
 }

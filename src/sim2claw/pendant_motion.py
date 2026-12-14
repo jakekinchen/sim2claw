@@ -914,15 +914,22 @@ class STS3215ActuatorPlant:
 
     Used strictly for offline simulation and fake-hardware evaluation
     (``physical_authority = False``).
+    ``initial_command_phys`` fills the delay buffer before time zero. It never
+    changes the measured starting pose or simulates unpowered motion.
     """
 
     def __init__(
         self,
         initial_phys: Sequence[float],
         *,
+        initial_command_phys: Sequence[float] | None = None,
         model_payload: Mapping[str, Any] | None = None,
         substep_s: float = 0.005,
     ) -> None:
+        initial = self._initial_vector(initial_phys)
+        history = initial if initial_command_phys is None else self._initial_vector(initial_command_phys)
+        if initial_command_phys is not None and not 0 <= history[5] <= 100:
+            raise ValueError("Initial command jaw must be in percent from 0 to 100")
         if model_payload is None:
             if DEFAULT_SYSID_V2_MODEL.is_file():
                 raw = json.loads(DEFAULT_SYSID_V2_MODEL.read_text(encoding="utf-8"))
@@ -948,9 +955,22 @@ class STS3215ActuatorPlant:
         self.gw = np.array(cg.get("wrist_pitch_coefs_sin_cos_th123", [0.0] * 2), dtype=np.float64)
 
         self.substep_s = float(substep_s)
-        self.q_mod = self._to_mod(np.asarray(initial_phys, dtype=np.float64))
+        self.q_mod = self._to_mod(initial)
         self.t_s = 0.0
-        self._cmd_history: list[tuple[float, np.ndarray]] = [(0.0, self.q_mod.copy())]
+        self._cmd_history: list[tuple[float, np.ndarray]] = [(0.0, self._to_mod(history))]
+
+    @staticmethod
+    def _initial_vector(values: Sequence[float]) -> np.ndarray:
+        raw = np.asarray(values, dtype=object)
+        if raw.shape != (6,) or any(
+            isinstance(v, (bool, np.bool_)) or not isinstance(v, (int, float, np.integer, np.floating))
+            for v in raw
+        ):
+            raise ValueError("Expected six numeric actuator values")
+        vector = raw.astype(np.float64)
+        if not np.isfinite(vector).all():
+            raise ValueError("Expected finite actuator values")
+        return vector
 
     @staticmethod
     def _to_mod(q_phys: np.ndarray) -> np.ndarray:

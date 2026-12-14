@@ -94,10 +94,8 @@ class _FakeGateway:
     def release_with_trace(self) -> dict[str, Any]:
         self.release_calls += 1
         self.connected = False
-        return {
-            "errors": [] if self.release_all_off else ["servo_3_torque_bit_stuck"],
-            "all_off_sampled": self.release_all_off,
-        }
+        from release_fixture import stationary_release
+        return stationary_release(self.release_all_off)
 
     def close(self) -> None:
         self.close_calls += 1

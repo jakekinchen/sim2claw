@@ -21,7 +21,7 @@ from typing import Any, Sequence
 
 import mujoco
 import numpy as np
-from .pendant_motion import project_drag as _project_drag
+from .pendant_motion import project_drag as _project_drag, sim_rad_to_physical_units as _sim_rad_to_physical_units
 
 from .current_workcell import (
     BOARD_FILES,
@@ -158,19 +158,6 @@ CALIBRATION_WAYPOINT_SPECS: tuple[CalibrationWaypointSpec, ...] = (
 
 class PendantStudioError(ValueError):
     """Raised when a pendant FK/IK/plan request violates joint or workspace bounds."""
-
-
-def _sim_rad_to_physical_units(
-    q_rad: np.ndarray,
-    gripper_bounds: np.ndarray,
-) -> np.ndarray:
-    """Convert sim radians (6,) into physical follower units (5 deg, 1 gripper %)."""
-    out = np.empty(6, dtype=np.float64)
-    out[:5] = np.rad2deg(q_rad[:5])
-    low, high = float(gripper_bounds[0]), float(gripper_bounds[1])
-    span = max(high - low, 1e-9)
-    out[5] = float(np.clip((float(q_rad[5]) - low) / span * 100.0, 0.0, 100.0))
-    return out
 
 
 class PendantKinematicsService:
@@ -420,7 +407,7 @@ class PendantKinematicsService:
             self._check_sync_route_pose(q_rad) if run_sync_route else (True, None)
         )
         return {
-            "joints_rad": [round(float(v), 6) for v in q_rad],
+            "joints_rad": [float(v) for v in q_rad],
             "joints_deg": [round(float(math.degrees(v)), 2) for v in q_rad],
             "physical_units": [round(float(v), 2) for v in phys_units],
             "tcp_xyz_m": [round(float(v), 6) for v in tcp_xyz],
@@ -622,6 +609,8 @@ class PendantKinematicsService:
         with self._lock:
             if self._bootstrap_cache is not None:
                 return self._bootstrap_cache
+            # Build the collision probe once while loading the stage.
+            self.project_drag(current_joints_rad=self.home_joints_rad, delta_xyz_m=[0, 0, 0])
             home_fk = self._eval_fk_unlocked(self.home_joints_rad)
             revision = self.manifest["revision_sha256"]
             joints_meta = [
@@ -834,9 +823,12 @@ class PendantKinematicsService:
             # Travel needed for one 8 mm jog in each principal direction.
             travel = np.max(abs(inverse), axis=0) * .008
             speeds = np.deg2rad(14) * .008 / np.maximum(travel, 1e-9)
+            # The pseudoinverse alone can report zero travel for an unreachable direction.
+            missing = np.linalg.norm(j @ inverse - np.eye(3), axis=0) > 1e-5
+            speeds[missing] = 0
             return {"sigma_min_m_rad": round(float(sigma), 5),
                     "joint_margin_deg": round(float(np.rad2deg(margin)), 2),
-                    "travel_deg_xyz": np.rad2deg(travel).round(2).tolist(),
+                    "travel_deg_xyz": [None if missing[i] else round(float(np.rad2deg(v)), 2) for i, v in enumerate(travel)],
                     "local_mm_s_xyz": (1000*speeds).round(1).tolist(),
                     "limited": bool(sigma < .035 or margin < .105 or max(travel) > .13)}
 

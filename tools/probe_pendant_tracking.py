@@ -78,7 +78,7 @@ class FakeServos(_FakeGateway):
         }
 
 
-def probe(folder, angle, ff, mode, name, home):
+def probe(folder, angle, ff, mode, name, home, *, capture=False, speed_percent=75):
     xyz = np.array(svc.forward_kinematics(home)["tcp_xyz_m"])
     start = _sim_rad_to_physical_units(home, grip)
     target = (
@@ -90,29 +90,61 @@ def probe(folder, angle, ff, mode, name, home):
     last = 0
     seq = 2
     gw = FakeServos(start)
+    if mode == "stress":
+        # Sensitivity experiment, not an estimated probability distribution.
+        gw.plant.delay_s += 0.010
+        gw.plant.deadband *= 1.2
+    renew = target.copy()
+    intents = []
 
     def sleep(dt):
-        nonlocal clock, last, seq
-        clock += dt
+        nonlocal clock, last, seq, renew
+        # Align the scripted input to synthetic read completion, 3 ms after dispatch.
+        # The interruptible executor recalculates remaining sleep on each callback.
+        clock += (
+            min(dt, 0.003)
+            if capture and gw.sample_calls > last and gw.sample_calls % 2
+            else dt
+        )
         if gw.sample_calls >= 41:
             ex.release(ex.session_id)
         elif gw.sample_calls > last and gw.sample_calls % 2:
             last = gw.sample_calls
             seq += 1
-            if mode == "single" and last > 1:
+            if mode == "disconnect" and last > 1:
+                return
+            if mode == "reverse" and last == 21:
+                renew = xyz.copy()
+            if renew is None or (mode == "single" and last > 1):
                 ex.heartbeat(ex.session_id, owner, seq, ex.snapshot()["ready_token"])
                 return
-            ex.update_drag(
+            reply = ex.update_drag(
                 {
                     "session_id": ex.session_id,
                     "gesture_id": owner,
                     "seq": seq,
                     "ready_token": ex.snapshot()["ready_token"],
                     "constrain_cartesian": True,
-                    "target_tcp_xyz_m": target.tolist(),
+                    "target_tcp_xyz_m": renew.tolist(),
                     "approach_mode": "preserve",
                 }
             )
+
+            if capture:
+                admitted = reply["drag_target_tcp_mm"]
+                intents.append(
+                    {
+                        "t": clock,
+                        "request_m": renew.tolist(),
+                        "admitted_mm": admitted,
+                        "blocked": reply["drag_target_blocked"],
+                    }
+                )
+                if reply["drag_target_blocked"] or admitted is None:
+                    renew = None
+                else:
+                    # While the pointer remains held the UI renews only admitted displacement.
+                    renew = np.asarray(admitted) / 1000
 
     ex = PendantPhysicalExecutor(
         folder,
@@ -129,7 +161,7 @@ def probe(folder, angle, ff, mode, name, home):
             "live_drag_armed": True,
             "preview_start_joints_rad": home.tolist(),
             "measured_sample_age_s": 0.01,
-            "speed_percent": 75,
+            "speed_percent": speed_percent,
             "use_feedforward": ff,
             "gesture_id": owner,
         }
@@ -161,14 +193,30 @@ def probe(folder, angle, ff, mode, name, home):
         "error": state.get("error"),
         "active": state["feedforward_active"],
     }
-    if len(ex._trace) == 41:
+    if capture:
+        result.update(
+            speed_percent=speed_percent,
+            intents=intents,
+            trace=ex._trace,
+            start_m=xyz.tolist(),
+            original_m=target.tolist(),
+            release_verified=state["release_verified"],
+            terminal_s=clock,
+        )
+    if len(ex._trace) == 41 or capture and ex._trace:
         positions = [
             svc._eval_fk_unlocked(
                 physical_values_to_sim(row["actual"], grip), run_sync_route=False
             )["tcp_xyz_m"]
             for row in ex._trace
         ]
+        if capture:
+            result["predicted_m"] = positions
+        if len(positions) != 41:
+            return result
         errors = np.linalg.norm(np.array(positions) - target, axis=1) * 1000
+        if mode == "reverse":
+            errors[21:] = np.linalg.norm(np.array(positions[21:]) - xyz, axis=1) * 1000
         result.update(
             error_1s_mm=errors[20],
             error_2s_mm=errors[40],
@@ -280,10 +328,10 @@ if __name__ == "__main__":
                         "n": len(cases),
                         "completed": len(complete),
                         "within_3mm_at_2s": sum(
-                            r["error_2s_mm"] <= 3 for r in complete
+                            1 for r in complete if r["error_2s_mm"] <= 3
                         ),
                         "within_3mm_final_250ms": sum(
-                            r["last_250ms_max_mm"] <= 3 for r in complete
+                            1 for r in complete if r["last_250ms_max_mm"] <= 3
                         ),
                         "completed_median_2s_mm": float(
                             np.median([r["error_2s_mm"] for r in complete])

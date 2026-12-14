@@ -319,9 +319,6 @@ class StudioServer(ThreadingHTTPServer):
         super().server_close()
 
 
-# Keep actuation closed pending separate physical review and supervised acceptance.
-
-
 class StudioRequestHandler(BaseHTTPRequestHandler):
     server: StudioServer
     protocol_version = "HTTP/1.1"
@@ -378,10 +375,100 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/pendant/bootstrap":
             try:
-                self._send_json({**self.server.get_pendant_service().bootstrap(), "read_only": self.server.read_only})
+                service = self.server.get_pendant_service()
+                data = {**service.bootstrap(), "read_only": self.server.read_only}
+                if self.server.read_only:
+                    from .physical_sim_replay import physical_values_to_sim
+                    from .sync_route import FOLDED_HOUSING_CONTACT_POSE
+
+                    data["folded_fixture_rad"] = physical_values_to_sim(
+                        FOLDED_HOUSING_CONTACT_POSE, service.joint_ranges[-1]
+                    ).tolist()
+                self._send_json(data)
             except (PendantStudioError, OSError, ValueError) as error:
                 self._send_json(
                     {"ok": False, "error": str(error)},
+                    HTTPStatus.SERVICE_UNAVAILABLE,
+                )
+            return
+        if path == "/api/pendant/vision":
+            query = parse_qs(request.query)
+            probe_live = str((query.get("probe") or ["0"])[0]).strip().lower() in {"1", "true", "yes"}
+            cal_path = self.server.repo_root / "runs/sync-button/calibration/bench_cameras_v1.json"
+            payload: dict[str, Any] = {
+                "ok": True,
+                "schema_version": "sim2claw.pendant_vision_status.v1",
+                "physical_authority": False,
+                "robot_motion": False,
+                "calibration_path": cal_path.relative_to(self.server.repo_root).as_posix(),
+                "calibration_loaded": False,
+                "has_scene_fingerprint": False,
+                "status": "NO_CALIBRATION",
+                "ok_to_proceed": False,
+                "recalibration_recommended": True,
+                "detected_pieces": [],
+                "vision_health": None,
+            }
+            if not cal_path.is_file():
+                self._send_json(payload)
+                return
+            try:
+                import cv2
+                import numpy as np
+                from .bench_closed_loop import BenchCameraCalibration, _orient_camera_frame
+                from .bench_vision_adapt import check_scene_drift, detect_chess_pieces_adaptive
+
+                cal = BenchCameraCalibration.load(cal_path)
+                payload.update(
+                    {
+                        "calibration_loaded": True,
+                        "calibrated_utc": cal.calibrated_utc,
+                        "num_points": cal.num_points,
+                        "loo_3d_rmse_mm": round(float(cal.loo_3d_rmse_mm), 3),
+                        "reproj_rmse_px": {k: round(float(v), 2) for k, v in cal.reproj_rmse_px.items()},
+                        "board_top_z_m": round(float(cal.board_top_z_m), 5),
+                        "has_scene_fingerprint": bool(cal.scene_fingerprint),
+                        "status": "CALIBRATED_IDLE",
+                        "ok_to_proceed": True,
+                        "recalibration_recommended": False,
+                    }
+                )
+                if probe_live and self.server.live_workspace is not None:
+                    ov_img = None
+                    s8_img = None
+                    for live_id, bench_cam in (
+                        ("logitech-overhead", "logitech_overhead"),
+                        ("logitech-workspace", "innomaker_833"),
+                    ):
+                        try:
+                            jpeg_bytes = self.server.live_workspace.capture_camera_snapshot(live_id)
+                            arr = np.frombuffer(jpeg_bytes, dtype=np.uint8)
+                            raw = cv2.imdecode(arr, cv2.IMREAD_COLOR)
+                            if raw is not None:
+                                oriented = _orient_camera_frame(bench_cam, raw)
+                                if bench_cam == "logitech_overhead":
+                                    ov_img = oriented
+                                else:
+                                    s8_img = oriented
+                        except Exception:
+                            continue
+                    if ov_img is not None or s8_img is not None:
+                        health = check_scene_drift(ov_img, s8_img, cal)
+                        payload["vision_health"] = health
+                        payload["status"] = health["status"]
+                        payload["ok_to_proceed"] = bool(health["ok_to_proceed"])
+                        payload["recalibration_recommended"] = bool(health["recalibration_recommended"])
+                        if ov_img is not None and s8_img is not None:
+                            payload["detected_pieces"] = detect_chess_pieces_adaptive(
+                                ov_img, s8_img, cal
+                            )
+                    else:
+                        payload["status"] = "NO_LIVE_CAMERAS"
+                        payload["note"] = "Open live cameras before probing vision drift."
+                self._send_json(payload)
+            except Exception as error:
+                self._send_json(
+                    {"ok": False, "physical_authority": False, "error": str(error)},
                     HTTPStatus.SERVICE_UNAVAILABLE,
                 )
             return
@@ -393,9 +480,11 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         "enabled": False,
                         "physical_authority": False,
                         "state": "disabled",
+                        "hardware_reviewed": PENDANT_HARDWARE_REVIEWED,
                         "note": (
-                            "Physical Pendant execution is closed by default. "
-                            "Start Studio on loopback with --enable-physical-pendant to opt in."
+                            "Physical Pendant execution is disabled."
+                            if PENDANT_HARDWARE_REVIEWED else
+                            "Physical control is locked pending supervised hardware review."
                         ),
                     }
                 )
@@ -845,9 +934,9 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                         raise PendantExecutorError("Hardware review pending. Simulation only.")
                     live = self.server.live_workspace
                     token = payload.get("live_session_id")
-                    if not payload.get("gesture_id") or not token or not live.pendant_ready(token):
+                    if not payload.get("gesture_id") or not isinstance(token, str) or not live.pendant_ready(token):
                         raise PendantExecutorError("A held gesture and fresh camera stream are required.")
-                    observed = live.last_arm_sample_monotonic
+                    observed = live.encoder_activity.get(token)
                     if observed is None or not 0 <= live.clock()-observed < 1:
                         raise PendantExecutorError("Wait for fresh encoder feedback.")
                     payload["measured_sample_age_s"] = live.clock()-observed
@@ -1057,6 +1146,7 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
         try:
             if process.stdout is None:
                 raise LiveWorkspaceError("Live camera process did not expose a stream.")
+            previous = b""
             while True:
                 block = process.stdout.read1(64 * 1024)
                 if not block:
@@ -1064,7 +1154,10 @@ class StudioRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(block)
                 self.wfile.flush()
                 live = self.server.live_workspace
-                live.stream_activity[token, camera_id] = live.clock()
+                # Only a flushed JPEG end marker extends the stream lease.
+                if b"\xff\xd9" in previous + block:
+                    live.stream_activity[token, camera_id] = live.clock()
+                previous = block[-1:]
         except (BrokenPipeError, ConnectionResetError, LiveWorkspaceError):
             pass
         finally:

@@ -744,7 +744,6 @@ class AgentSandbox:
 
             gateway = self._gateway_factory()
             gateway.body_excursion_limit_degrees = self.policy.body_excursion_limit_deg
-            gateway.immediate_group_enable_after_goal = self.policy.immediate_group_enable_after_goal
             _require(
                 gateway.identity.follower_port == port
                 and gateway.identity.follower_calibration_sha256 == profile,

@@ -21,6 +21,7 @@ from sim2claw.physical_gateway import (
 
 PARK = (2043, 1085, 2874, 1205, 3560, 2045)
 STALE = (1983, 928, 3060, 933, 3566, 2051)
+NEARBY = (2044, 1086, 2873, 1204, 3562, 2046)
 LOWER = (721, 922, 875, 933, 0, 2023)
 UPPER = (3448, 3325, 3070, 3266, 4095, 3497)
 PROFILE = "5f8357c4370b2dca98c48b063b6f702144cb3f2a56176c44c4e366e49c85bb88"
@@ -86,6 +87,8 @@ class ServoBus:
         self.state[register] = bank((value,) * 6)
         if register == "Torque_Enable" and value == 1 and was_off:
             self.shift(self.sag_on_enable)
+        if register == "Torque_Enable" and value == 0 and not was_off:
+            self.shift(self.release_travel)
 
     def disable_torque(self, motors=None, *, num_retry=0):
         self.log.append("release")
@@ -138,10 +141,10 @@ class Clock:
         self.now += seconds
 
 
-ROUTE = SimpleNamespace(check=lambda *_: {}, check_observation=lambda _pose: {})
+ROUTE = SimpleNamespace(check_power_transition=lambda *_: {}, check=lambda *_: {}, check_observation=lambda _pose: {})
 
 
-def build(monkeypatch, *, pose=PARK, goal=STALE, **options):
+def build(monkeypatch, *, pose=PARK, goal=NEARBY, **options):
     import fcntl
 
     monkeypatch.setattr(fcntl, "ioctl", lambda *_: None)
@@ -206,19 +209,19 @@ def test_follows_the_digital_program_from_the_measured_park_and_releases(monkeyp
     assert result["status"] == "completed" and result["fault"] is None
     assert result["powered_tracking_seconds"] == 20.0 and len(result["samples"]) == 400
     assert registration["follower_start_raw"] == registration["digital_leader_seed_raw"] == list(PARK)
-    assert registration["retained_goal_raw_before"] == list(STALE) and not registration["retained_goal_reused"]
+    assert registration["retained_goal_raw_before"] == list(NEARBY) and registration["retained_goal_reused"]
     assert registration["physical_leader_opened"] is False
     assert len(registration["loaded_settle"]) == 40
-    # The stale retained goal is replaced by the measured pose before any enable.
-    assert bus.log.index("goal") < bus.log.index("write Torque_Enable=1")
-    assert follower.commands[0] == pytest.approx(df.normalize_raw(CALIBRATION, PARK))
-    assert len(follower.commands) == 401
+    # The physical hold uses the old bank, while the program retains its reviewed origin.
+    assert registration["arm_goal_readback"]["requested_raw"] == list(NEARBY)
+    assert bus.log.index("goal") > bus.log.index("write Torque_Enable=1")
+    assert len(follower.commands) == 400
     tracking = result["tracking"]
     assert tracking["peak_measured_move_toward_request"] == pytest.approx(8.0, abs=0.1)
     assert max(tracking["peak_abs_command_minus_measured"]) < 0.1
     assert np.allclose(tracking["final_measured_minus_start"], 0, atol=1e-9)
     release = result["release"]
-    assert release["all_off_sampled"] and not release["errors"] and len(release["after"]) == 40
+    assert release["all_off_sampled"] and not release["errors"] and len(release["after"]) == 121
     assert release["before"]["raw"] == list(PARK) and release["peak_release_travel_counts"] == [0] * 6
     assert release["release_call_started"] >= release["before"]["read_completed"]
     assert all_off(bus) and leader.anchor is not None
@@ -239,7 +242,7 @@ def test_startup_sag_is_caught_inside_the_settle_and_torque_is_released(monkeypa
     result = run(gateway, clock)
     assert result["status"] == "refused_before_follow" and not result["samples"]
     assert "position outside hold bounds" in result["fault"] or "loaded startup settle" in result["fault"]
-    assert result["powered_tracking_seconds"] == 0.0 and len(follower.commands) == 1
+    assert result["powered_tracking_seconds"] == 0.0 and not follower.commands
     assert all_off(bus) and bus.log[-1] == "release"
 
 
@@ -267,12 +270,98 @@ def test_travel_limit_cannot_be_widened(monkeypatch):
     assert not bus.is_connected and not bus.log
 
 
-def test_goal_write_that_energizes_two_drives_aborts_before_group_enable(monkeypatch):
-    gateway, bus, _, _, clock = build(monkeypatch)
+def test_hold_outside_tighter_travel_limit_never_activates(monkeypatch):
+    gateway, bus, follower, _, _ = build(monkeypatch)
+    with pytest.raises(PhysicalGatewayError, match="retained hold preview"):
+        gateway.arm_digital_leader(route=ROUTE, body_travel_limit_degrees=0.1)
+    assert not follower.commands and "write Torque_Enable=1" not in bus.log and all_off(bus)
+
+
+def test_one_bad_activation_sample_is_enough_to_release(monkeypatch):
+    gateway, bus, follower, _, _ = build(monkeypatch, goal=PARK)
+    original = bus.sync_read
+
+    def spike(register, **options):
+        values = original(register, **options)
+        if register == "Present_Position" and all(bus.state["Torque_Enable"].values()):
+            assert options["normalize"] is False
+            values["elbow_flex"] += 9  # 0.79 degrees in the first raw reply only.
+            monkeypatch.setattr(bus, "sync_read", original)
+        return values
+
+    monkeypatch.setattr(bus, "sync_read", spike)
+    with pytest.raises(PhysicalGatewayError, match="activation_readback.*elbow_flex") as fault:
+        gateway.arm_digital_leader(route=ROUTE, body_travel_limit_degrees=0.65)
+    assert not fault.value.details["settle"]
+    assert fault.value.details["activation_attempted"] and not follower.commands and all_off(bus)
+
+
+def test_first_route_segment_uses_loaded_pose(monkeypatch):
+    gateway, bus, _, _, _ = build(monkeypatch)
+    bus.sag_on_enable[2] = 3
+    try:
+        result = gateway.arm_digital_leader(route=ROUTE)
+        assert np.array_equal(gateway.sync_route_anchor, result["loaded_settle"][-1]["position"])
+        assert not np.array_equal(gateway.sync_route_anchor, result["follower_start_degrees"])
+    finally:
+        gateway.close()
+
+
+def test_rest_clearance_is_independent_of_the_retained_goal():
+    from sim2claw.sync_route import RECALIBRATED_FOLLOWER_PROFILE, SyncRoute
+
+    cal = {**CALIBRATION, "shoulder_lift": {"range_min": 890, "range_max": 3325},
+           "elbow_flex": {"range_min": 875, "range_max": 3090},
+           "wrist_flex": {"range_min": 880, "range_max": 3266}}
+    rest = df.normalize_raw(cal, [2079, 954, 3051, 980, 1193, 2056])
+    deeper = df.normalize_raw(cal, [2079, 954, 3065, 980, 1193, 2056])
+    older = df.normalize_raw(cal, [2079, 954, 2984, 980, 1191, 2056])
+    goal = df.normalize_raw(cal, [2082, 960, 2979, 985, 1188, 2053])
+    strict = SyncRoute(RECALIBRATED_FOLLOWER_PROFILE, allow_folded_rest_departure=False)
+    for hold in (rest, goal):
+        with pytest.raises(ValueError, match="clearance"):
+            strict.check_power_transition(rest, hold, lambda: None)
+    assert strict.check_power_transition(older, goal, lambda: None)["samples"] >= 2
+    # Recalibrated folded-rest route permits stationary hold and monotonic outward opening,
+    # while still blocking any transition that closes deeper into the fold.
+    route = SyncRoute(RECALIBRATED_FOLLOWER_PROFILE)
+    route.check_observation(rest)
+    assert route.check_power_transition(rest, rest, lambda: None)["samples"] >= 2
+    assert route.check_power_transition(rest, goal, lambda: None)["samples"] >= 2
+    with pytest.raises(ValueError, match="closes toward folded housing contact"):
+        route.check_power_transition(rest, deeper, lambda: None)
+
+
+@pytest.mark.parametrize("retained_origin", [False, True])
+def test_no_pre_enable_goal_can_energize_a_subset(monkeypatch, retained_origin):
+    gateway, bus, follower, _, _ = build(monkeypatch)
     bus.goal_write_energizes = ("shoulder_pan", "shoulder_lift")
-    result = run(gateway, clock)
-    assert result["status"] == "refused_before_follow" and "Partial torque engagement" in result["fault"]
-    assert "write Torque_Enable=1" not in bus.log and all_off(bus)
+    try:
+        report = gateway.arm_digital_leader(route=ROUTE, reuse_nearby_retained_goal=retained_origin)
+        assert report["digital_leader_seed_raw"] == list(NEARBY if retained_origin else PARK)
+        assert np.allclose(gateway.previous_command, df.normalize_raw(CALIBRATION, NEARBY))
+        assert not follower.commands and "goal" not in bus.log
+        assert bus.log.count("write Torque_Enable=1") == 1
+    finally:
+        gateway.close()
+
+
+@pytest.mark.parametrize("register", ["Goal_Position", "Present_Position", "Torque_Enable"])
+def test_change_during_last_passive_diagnostic_aborts_enable(monkeypatch, register):
+    gateway, bus, follower, _, _ = build(monkeypatch)
+    original = gateway.read_motor_diagnostic_block
+
+    def change(joint):
+        result = original(joint)
+        if joint == "wrist_flex":
+            bus.state[register]["elbow_flex"] += 1
+        return result
+
+    monkeypatch.setattr(gateway, "read_motor_diagnostic_block", change)
+    with pytest.raises(PhysicalGatewayError, match="changed|exact reviewed start") as fault:
+        gateway.arm_digital_leader(route=ROUTE)
+    assert fault.value.details["activation_attempted"] is False
+    assert not follower.commands and "write Torque_Enable=1" not in bus.log and all_off(bus)
 
 
 @pytest.mark.parametrize("fault", ["torque_on", "route", "out_of_range", "physical_leader", "options"])
@@ -303,6 +392,24 @@ def test_reviewed_start_is_compared_on_the_owned_bus_before_any_write(monkeypatc
     assert all_off(bus)
 
 
+def test_goal_change_before_first_write_is_refused(monkeypatch):
+    gateway, bus, follower, _, _ = build(monkeypatch)
+    original = bus.sync_read
+    reads = []
+
+    def changing_goal(register, **kwargs):
+        if register == "Goal_Position":
+            if reads:
+                bus.state[register]["elbow_flex"] += 1
+            reads.append(register)
+        return original(register, **kwargs)
+
+    monkeypatch.setattr(bus, "sync_read", changing_goal)
+    with pytest.raises(PhysicalGatewayError, match="retained goals changed"):
+        gateway.arm_digital_leader(route=ROUTE)
+    assert not follower.commands and not any(entry.startswith("write") for entry in bus.log)
+
+
 def test_motion_between_the_start_read_and_the_first_goal_is_refused(monkeypatch):
     gateway, bus, follower, _, _ = build(monkeypatch)
     calls = []
@@ -325,9 +432,11 @@ def test_motion_between_the_start_read_and_the_first_goal_is_refused(monkeypatch
         if len(calls) == 2:
             bus.state["Torque_Enable"]["wrist_flex"] = 1
 
-    with pytest.raises(PhysicalGatewayError, match="torque changed before the first goal"):
+    with pytest.raises(PhysicalGatewayError, match="torque changed before the first goal") as fault:
         gateway.arm_digital_leader(route=ROUTE, check_alive=energize_before_first_goal)
-    assert not follower.commands and not any(entry.startswith("write") for entry in bus.log)
+    assert not follower.commands and bus.log == ["write Torque_Enable=0", "release"]
+    assert fault.value.details["activation_attempted"] is False
+    assert fault.value.details["startup_abort_release"]["all_off_verified"]
 
 
 def test_flat_measured_response_is_not_a_tracking_result(monkeypatch):
@@ -387,6 +496,7 @@ def test_release_reports_travel_and_never_claims_an_unverified_release(monkeypat
     bus.release_travel = np.array([0, -152, 135, -161, 0, 0])  # archived collapse to the folded rest
     gateway.arm_digital_leader(route=ROUTE)
     trace = gateway.release_with_trace()
+    assert trace["retained_goal_raw"] == [bus.state["Goal_Position"][j] for j in ROBOT_JOINTS]
     assert trace["all_off_sampled"] and trace["peak_release_travel_counts"] == [0, 152, 135, 161, 0, 0]
 
     gateway, bus, _, _, _ = build(monkeypatch)
@@ -395,6 +505,50 @@ def test_release_reports_travel_and_never_claims_an_unverified_release(monkeypat
     trace = gateway.release_with_trace()
     assert not trace["all_off_sampled"] and len(trace["errors"]) == 2
     assert bus.log.count("release") >= 7  # bulk attempt, close, then every motor separately
+
+
+@pytest.mark.parametrize("slip", [0, 66])
+def test_reopen_from_passive_state_never_rewrites_stale_goals(monkeypatch, slip):
+    from sim2claw.release_evidence import release_issue
+
+    pose = list(PARK)
+    pose[2] += 6
+    gateway, bus, _, _, _ = build(monkeypatch, pose=pose, goal=PARK)
+    gateway.arm_digital_leader(route=ROUTE, reuse_nearby_retained_goal=True)
+    bus.release_travel[2] = slip
+    release = gateway.release_with_trace()
+    assert all_off(bus) and release["all_off_sampled"]
+    assert bool(release_issue(release)) == bool(slip)
+    fresh, next_bus, follower, _, _ = build(monkeypatch, pose=release["after"][-1]["raw"],
+                                           goal=release["retained_goal_raw"])
+    if slip:
+        with pytest.raises(PhysicalGatewayError, match="exceeds six counts"):
+            fresh.arm_digital_leader(route=ROUTE, reuse_nearby_retained_goal=True)
+        assert not any(entry.startswith("write") for entry in next_bus.log)
+    else:
+        report = fresh.arm_digital_leader(route=ROUTE, reuse_nearby_retained_goal=True)
+        assert report["retained_goal_reused"]
+        assert release_issue(fresh.release_with_trace()) is None
+    assert not follower.commands and all_off(next_bus)
+
+
+def test_release_goal_timeout_keeps_arm_off_and_blocks_restart(monkeypatch):
+    from sim2claw.release_evidence import release_issue
+
+    gateway, bus, _, _, _ = build(monkeypatch)
+    gateway.arm_digital_leader(route=ROUTE)
+    original = bus.sync_read
+
+    def timeout(register, **kwargs):
+        if register == "Goal_Position":
+            assert not any(bus.state["Torque_Enable"].values())
+            raise ConnectionError("lost goal reply")
+        return original(register, **kwargs)
+
+    monkeypatch.setattr(bus, "sync_read", timeout)
+    trace = gateway.release_with_trace()
+    assert all_off(bus) and not bus.is_connected
+    assert "lost goal reply" in trace["errors"][0] and release_issue(trace)
 
 
 def test_real_route_admits_the_park_hold_and_wrist_roll_program():
@@ -417,6 +571,7 @@ def probes(raw, goal, torque):
     rows = []
     for servo_id, (position, target, bit) in enumerate(zip(raw, goal, torque, strict=True), 1):
         telemetry, runtime = [0] * 15, [0] * 10
+        runtime[0] = bit
         telemetry[:2] = position & 255, position >> 8
         runtime[2:4] = target & 255, target >> 8
         ok = {"complete": True, "communication_result": 0, "device_error": 0}
@@ -433,10 +588,39 @@ def test_passive_read_decodes_position_goal_and_torque():
     assert report["all_six_torque_off"]
     powered = df.read_follower_passive("port", inspect=lambda *_, **__: probes(PARK, STALE, (0, 0, 1, 0, 0, 0)))
     assert not powered["all_six_torque_off"]
+    changed = probes(PARK, STALE, (0,) * 6)
+    changed["probes"][2]["registers"]["runtime_configuration"]["data"][0] = 1
+    with pytest.raises(PhysicalGatewayError, match="Torque changed.*ID 3"):
+        df.read_follower_passive("port", inspect=lambda *_, **__: changed)
     broken = probes(PARK, STALE, (0,) * 6)
     broken["probes"][3]["registers"]["torque_enable"]["complete"] = False
     with pytest.raises(PhysicalGatewayError, match="ID 4"):
         df.read_follower_passive("port", inspect=lambda *_, **__: broken)
+
+
+def test_preview_reports_alignment_and_clearance_separately(tmp_path, monkeypatch):
+    from sim2claw import sync_route
+
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(CALIBRATION))
+    profile = sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(sync_route, "MEASURED_FOLLOWER_PROFILE", profile)
+    report = df.read_follower_passive("fixture", inspect=lambda *_, **__: probes(PARK, NEARBY, (0,) * 6))
+    preview = df.preview_power_transition(report, profile, path)
+    assert preview["alignment"]["issue"] is None and preview["route"]["samples"] >= 2
+    assert preview["rest_geometry"]["samples"] >= 2 and preview["rest_geometry_issue"] is None
+    assert preview["hardware_authority"] is False
+    conflict = df.preview_power_transition(dict(report, profile_sha256="different"), profile, path)
+    assert conflict["route"] is None and "profile" in conflict["rest_geometry_issue"]
+    folded = [2043, 933, 3060, 940, 3560, 2045]
+    toward_fold = df.preview_power_transition(dict(report, retained_goal_raw=folded), profile, path)
+    assert toward_fold["rest_geometry"] and toward_fold["route_issue"]
+    report["raw"] = folded
+    preview = df.preview_power_transition(report, profile, path)
+    assert preview["alignment"]["state"] == "goal_mismatch" and preview["route_issue"]
+    assert preview["rest_geometry"] is None and preview["rest_geometry_issue"] == preview["route_issue"]
+    path.write_text("{}")
+    assert "profile" in df.preview_power_transition(report, profile, path)["route_issue"]
 
 
 def authorize(directory, bound, *, confirmed, reviewed=None, **overrides):
@@ -498,6 +682,10 @@ def attempt(tmp_path, monkeypatch, *, now, before=PARK, torque=(0,) * 6, capture
             tracks=True):
     gateway, bus, _, _, clock = build(monkeypatch)
     bus.tracks = tracks
+    # Production defaults captured the real clock when the module was imported.
+    runner = df.run_digital_follower
+    monkeypatch.setattr(df, "run_digital_follower",
+                        lambda *a, **kw: runner(*a, clock=clock, sleep=clock.sleep, **kw))
     monkeypatch.setattr(df.time, "monotonic", clock)
     monkeypatch.setattr(df.time, "sleep", clock.sleep)
     made = []
@@ -652,3 +840,156 @@ def test_direct_trace_includes_rejected_observation_and_release(monkeypatch, tmp
     assert trace["release"]["all_off_sampled"] and all_off(bus)
     assert trace["release"]["before"] and trace["release"]["after"]
     json.dumps(trace, allow_nan=False)
+
+@pytest.mark.parametrize("goals", [STALE, (2043, 1085, 2802, 1205, 3560, 2045)])
+def test_digital_start_never_replaces_large_retained_offset(monkeypatch, goals):
+    gateway, bus, follower, _, _ = build(monkeypatch, goal=goals)
+    with pytest.raises(PhysicalGatewayError, match="six counts"):
+        gateway.arm_digital_leader(route=ROUTE)
+    assert not follower.commands and "write Torque_Enable=1" not in bus.log and all_off(bus)
+
+
+def test_passive_goal_mismatch_does_not_consume_powered_attempt(tmp_path, monkeypatch):
+    now = datetime(2026, 12, 5, 12, tzinfo=UTC)
+    authorize(tmp_path, df.bindings(list(PARK), df.ProgramSpec(), PROFILE), confirmed=now)
+    call, bus, made = attempt(tmp_path, monkeypatch, now=lambda: now)
+    bus.state["Goal_Position"]["elbow_flex"] = PARK[2] - 72
+    with pytest.raises(PhysicalGatewayError, match="72 counts") as fault:
+        call()
+    assert fault.value.details["state"] == "goal_mismatch"
+    assert not made and not bus.log and not (tmp_path / "one-shot").exists()
+
+
+@pytest.mark.parametrize("goal", [PARK, NEARBY])
+def test_startup_timing_bounds_observation_gap_without_extra_writes(monkeypatch, goal):
+    gateway, bus, follower, _, _ = build(monkeypatch, goal=goal)
+    gateway.immediate_group_enable_after_goal = True
+    try:
+        report = gateway.arm_digital_leader(route=ROUTE)
+        pre, trace = report["pre_enable"], report["arm_goal_readback"]
+        times = [pre["last_passive_position_completed"]]
+        assert "goal_call_started" not in pre and not follower.commands
+        assert [p["phase"] for p in trace["phases"]] == ["retained_goal", "activation_readback"]
+        readback = trace["phases"][-1]
+        assert readback["phase"] == "activation_readback"
+        times.extend([trace["enable_call_started"], trace["enable_call_completed"],
+                      readback["position_read_started"], readback["position_read_completed"],
+                      report["loaded_settle"][0]["read_started"]])
+        assert times == sorted(times)
+        assert bus.log == ["write Torque_Enable=1", "write Lock=1"]
+    finally:
+        gateway.close()
+
+
+@pytest.mark.parametrize("fault", ["late_reply", "lost_reply", "pending_write", "moving"])
+def test_passive_digital_start_refuses_uncertain_state_without_any_write(monkeypatch, fault):
+    gateway, bus, follower, _, clock = build(monkeypatch, goal=PARK)
+    diagnostic = gateway.read_motor_diagnostic_block
+    read = bus.sync_read
+    diagnostics_finished = False
+
+    def inspect(joint):
+        nonlocal diagnostics_finished
+        row = diagnostic(joint)
+        if joint == "gripper":
+            diagnostics_finished = True
+            if fault == "pending_write":
+                row["async_write_flag"] = 1
+            if fault == "moving":
+                row["velocity_raw"] = 1
+        return row
+
+    def read_bank(register, **kwargs):
+        if diagnostics_finished and register == "Present_Position":
+            assert kwargs["num_retry"] == 0
+            if fault == "lost_reply":
+                raise ConnectionError("missing final reply")
+            if fault == "late_reply":
+                clock.sleep(0.11)
+        return read(register, **kwargs)
+
+    monkeypatch.setattr(gateway, "read_motor_diagnostic_block", inspect)
+    monkeypatch.setattr(bus, "sync_read", read_bank)
+    message = {
+        "late_reply": "Stale or invalid startup observation",
+        "lost_reply": "missing final reply",
+        "pending_write": "gripper has a pending registered write",
+        "moving": "gripper is moving before enable",
+    }[fault]
+    with pytest.raises(PhysicalGatewayError, match=message) as fault_info:
+        gateway.arm_digital_leader(route=ROUTE)
+    assert fault_info.value.details["activation_attempted"] is False
+    assert not bus.log and not follower.commands and all_off(bus)
+
+
+@pytest.mark.parametrize("fault", ["partial", "send_uncertain", "off_reply_lost", "group_off_lost"])
+def test_digital_activation_fault_sends_off_next_and_reports_verification(monkeypatch, fault):
+    gateway, bus, follower, _, _ = build(monkeypatch, goal=PARK)
+    write, read = bus.sync_write, bus.sync_read
+    operations = []
+
+    def write_bank(register, value, **kwargs):
+        operations.append((register, value))
+        assert kwargs["num_retry"] == 0
+        if (register, value) == ("Torque_Enable", 1):
+            bus.state[register] = bank((1, 1, 0, 0, 0, 0))
+            if fault == "send_uncertain":
+                raise ConnectionError("enable send outcome unknown")
+        elif (register, value) == ("Torque_Enable", 0) and fault == "group_off_lost":
+            raise ConnectionError("group off send failed")
+        else:
+            return write(register, value, **kwargs)
+
+    def read_bank(register, **kwargs):
+        operations.append((register, "read"))
+        if fault == "off_reply_lost" and ("Torque_Enable", 0) in operations:
+            raise ConnectionError("off readback missing")
+        return read(register, **kwargs)
+
+    monkeypatch.setattr(bus, "sync_write", write_bank)
+    monkeypatch.setattr(bus, "sync_read", read_bank)
+    with pytest.raises(PhysicalGatewayError) as failed:
+        gateway.arm_digital_leader(route=ROUTE)
+    enable = ("Torque_Enable", 1)
+    assert operations.count(enable) == 1
+    abort = operations[operations.index(enable) + 1:]
+    expected_reads = [] if fault == "send_uncertain" else [("Torque_Enable", "read")]
+    assert abort == [*expected_reads, ("Torque_Enable", 0), ("Torque_Enable", "read")]
+    release = failed.value.details["startup_abort_release"]
+    assert release["all_off_verified"] is (fault != "off_reply_lost")
+    assert ("verification_error" in release) is (fault == "off_reply_lost")
+    assert ("group_off_error" in release) is (fault == "group_off_lost")
+    assert all_off(bus) and not follower.commands
+
+
+@pytest.mark.parametrize("fault", ["stale_activation", "stale_settle", "lost_settle", "changed_goal"])
+def test_digital_start_rejects_stale_or_changed_loaded_evidence(monkeypatch, fault):
+    gateway, bus, follower, _, clock = build(monkeypatch, goal=PARK)
+    read = bus.sync_read
+
+    def read_bank(register, **kwargs):
+        powered = all(bus.state["Torque_Enable"].values())
+        locked = all(bus.state["Lock"].values())
+        if powered and not locked and fault == "stale_activation" and register == "Present_Position":
+            clock.sleep(0.11)
+        if powered and locked:
+            if register == "Present_Position" and fault == "stale_settle":
+                clock.sleep(0.11)
+            if register == "Present_Position" and fault == "lost_settle":
+                raise ConnectionError("settle reply lost")
+            if register == "Goal_Position" and fault == "changed_goal":
+                bus.state[register]["elbow_flex"] += 1
+        return read(register, **kwargs)
+
+    monkeypatch.setattr(bus, "sync_read", read_bank)
+    message = {
+        "stale_activation": "Stale or invalid startup observation during activation_readback",
+        "stale_settle": "Stale or invalid startup observation during loaded settle",
+        "lost_settle": "settle reply lost",
+        "changed_goal": "retained goals changed during the loaded settle",
+    }[fault]
+    with pytest.raises(PhysicalGatewayError, match=message) as failed:
+        gateway.arm_digital_leader(route=ROUTE)
+    assert failed.value.details["startup_abort_release"]["all_off_verified"]
+    assert bus.log.count("write Torque_Enable=1") == 1
+    assert not follower.commands and all_off(bus)

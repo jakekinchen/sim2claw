@@ -18,6 +18,7 @@ import numpy as np
 
 from .gravity_lag import GravityLagCompensator, GravityLagModel
 from .scene import ROBOT_JOINTS
+from .release_evidence import INTERVAL_S, RELEASE_SAMPLES, startup_assessment
 
 
 GATEWAY_SCHEMA = "sim2claw.so101_physical_gateway.v2"
@@ -74,8 +75,8 @@ POST_HOLD_GRIPPER_TOLERANCE = 5.0
 # it. The travel bound may be tightened by a caller, never widened.
 DIGITAL_STARTUP_SETTLE_SAMPLES = 40
 DIGITAL_STARTUP_SAMPLE_INTERVAL_SECONDS = 0.01
-DIGITAL_RELEASE_OBSERVATION_SAMPLES = 40
-DIGITAL_RELEASE_SAMPLE_INTERVAL_SECONDS = 0.025
+DIGITAL_RELEASE_OBSERVATION_SAMPLES = RELEASE_SAMPLES
+DIGITAL_RELEASE_SAMPLE_INTERVAL_SECONDS = INTERVAL_S
 # Only axes that carry no arm weight may be driven while their peers stay off.
 SINGLE_AXIS_JOINTS = ("wrist_roll",)
 SINGLE_AXIS_MAX_STEP_COUNTS = 2
@@ -393,6 +394,18 @@ def _lerobot_devices(identity: GatewayIdentity) -> tuple[Any, Any]:
     return leader, follower
 
 
+@dataclass
+class _RetainedStart:
+    """Verified hold through the first departure from the program origin."""
+
+    goals: dict[str, int]
+    origin_goals: dict[str, int]
+    check_loaded: Callable[[np.ndarray, dict], None]
+    observed_at: float
+    pending: bool = False
+    read_started: float | None = None
+
+
 class SO101PhysicalGateway:
     """Torque-owning gateway for one identified leader/follower pair."""
 
@@ -503,6 +516,8 @@ class SO101PhysicalGateway:
         self.sync_route = None
         self.sync_route_anchor = None
         self.goal_write_may_have_armed = False
+        self._digital_startup_passive = False
+        self._retained_start: _RetainedStart | None = None
         self.connected = False
         self.zero_displacement_arm_target: np.ndarray | None = None
         self.live_anchored_setup_only = False
@@ -592,12 +607,31 @@ class SO101PhysicalGateway:
                 pass  # caller still performs and records its final shutdown attempt
             raise
 
-    def _send_follower_action(self, action: dict[str, float]) -> dict[str, float]:
+    def _send_follower_action(
+        self, action: dict[str, float], *, observed_at: float | None = None,
+    ) -> dict[str, float]:
+        target = None
         if self.sync_route is not None:
             target = action_vector(action)
             self.sync_route.check(self.sync_route_anchor, target, self.command_guard)
-            self.sync_route_anchor = target.copy()
         self.command_guard()
+        # Route evaluation and the guard can both block. Check the original
+        # observation at dispatch, before changing the anchor or sending a goal.
+        if observed_at is not None and not (
+            0.0 <= self.clock() - observed_at <= MAX_CONTROL_INTERVAL_SECONDS
+        ):
+            raise PhysicalGatewayError("Stale or invalid observation at follower goal dispatch.")
+        hold = self._retained_start
+        if hold is not None:
+            if not hold.pending or hold.read_started is None:
+                raise PhysicalGatewayError("Missing retained hold verification before dispatch.")
+            dispatch = self.clock()
+            self._check_startup_timing(hold.read_started, dispatch, "retained hold dispatch")
+            self._check_startup_timing(hold.observed_at, dispatch, "retained hold interval")
+            hold.read_started = None
+            self.arm_goal_readback["handoff"]["dispatch"] = dispatch
+        if target is not None:
+            self.sync_route_anchor = target.copy()
         self.goal_write_may_have_armed = True
         if self.position_write_mode == "sync":
             return self.follower.send_action(action)
@@ -610,7 +644,8 @@ class SO101PhysicalGateway:
             )
         return dict(action)
 
-    def _connect_torque_off(self) -> None:
+    def _connect_torque_off(self, *, passive: bool = False) -> None:
+        self._digital_startup_passive = passive
         try:
             if self.exclusive_bus:
                 import fcntl
@@ -625,7 +660,11 @@ class SO101PhysicalGateway:
                         raise PhysicalGatewayError(f"{label.capitalize()} bus does not match its saved calibration.")
                     if getattr(device.bus, "in_process_command_source", False):
                         continue
-                    torque = device.bus.sync_read("Torque_Enable", normalize=False, num_retry=BUS_READ_RETRIES)
+                    torque = (
+                        self._checked_torque_bank({})
+                        if passive
+                        else device.bus.sync_read("Torque_Enable", normalize=False, num_retry=BUS_READ_RETRIES)
+                    )
                     if set(torque) != set(ROBOT_JOINTS) or any(torque.values()):
                         raise PhysicalGatewayError(f"{label.capitalize()} is already powered under torque or its readback is incomplete.")
                 self.bus_pair_owned = True
@@ -633,7 +672,7 @@ class SO101PhysicalGateway:
                 self.leader.bus.connect()
                 self.leader.bus.disable_torque(num_retry=BUS_READ_RETRIES)
                 self.follower.bus.connect()
-            if self.require_initial_follower_torque_off:
+            if self.require_initial_follower_torque_off and not passive:
                 torque = self.follower.bus.sync_read(
                     "Torque_Enable",
                     normalize=False,
@@ -643,7 +682,8 @@ class SO101PhysicalGateway:
                     raise PhysicalGatewayError(
                         "Follower torque must already be off before excitation preflight."
                     )
-            self.follower.bus.disable_torque(num_retry=BUS_READ_RETRIES)
+            if not passive:
+                self.follower.bus.disable_torque(num_retry=BUS_READ_RETRIES)
             self.goal_write_may_have_armed = False
             self.connected = True
             if not self.leader.is_calibrated:
@@ -660,10 +700,12 @@ class SO101PhysicalGateway:
                 self.follower.configure()
                 self.follower.bus.disable_torque(num_retry=BUS_READ_RETRIES)
             else:
-                operating_modes = self.follower.bus.sync_read(
-                    "Operating_Mode",
-                    normalize=False,
-                    num_retry=BUS_READ_RETRIES,
+                operating_modes = (
+                    self._checked_startup_raw_bank({}, "Operating_Mode")
+                    if passive
+                    else self.follower.bus.sync_read(
+                        "Operating_Mode", normalize=False, num_retry=BUS_READ_RETRIES
+                    )
                 )
                 if any(int(value) != 0 for value in operating_modes.values()):
                     raise PhysicalGatewayError(
@@ -1074,7 +1116,8 @@ class SO101PhysicalGateway:
         row.update(position_raw=signed_word(0, 15), velocity_raw=signed_word(2, 15),
                    load_raw=signed_word(4, 10), voltage_raw=data[6],
                    voltage_volts=data[6] / 10.0, temperature_c=data[7],
-                   status=data[9], moving=data[10], current_raw=signed_word(13, 15))
+                   async_write_flag=data[8], status=data[9], moving=data[10],
+                   goal_feedback_raw=signed_word(11, 15), current_raw=signed_word(13, 15))
         return row
 
     def set_stopped_acceleration(self, joint: str, value: int) -> dict[str, Any]:
@@ -1739,6 +1782,7 @@ class SO101PhysicalGateway:
         self,
         elapsed_seconds: float,
         *,
+        park_observed_at: float | None = None,
         zero_displacement_hold: bool = False,
         exact_requested_degrees: np.ndarray | None = None,
         setup_elbow_tracking_error_limit_degrees: float | None = None,
@@ -1907,8 +1951,13 @@ class SO101PhysicalGateway:
                 + " would require rate limiting, clamping, or correction; "
                 "the current sample was not sent."
             )
+        hold = self._retained_start
+        if hold is not None:
+            handoff_started = self._verify_retained_start(hold, command)
         command_call_started_monotonic = self.clock()
-        sent = action_vector(self._send_follower_action(_position_dict(command)))
+        sent = action_vector(
+            self._send_follower_action(_position_dict(command), observed_at=park_observed_at)
+        )
         command_call_completed_monotonic = self.clock()
         if (zero_displacement_hold or exact_precompiled) and not _same_float64_bytes(
             sent, goal
@@ -1921,10 +1970,28 @@ class SO101PhysicalGateway:
         if advanced_compensator is not None:
             self.gravity_lag_compensator = advanced_compensator
         actual = self._motion_read("follower position", self.follower.get_observation)
+        if hold is not None:
+            handoff = self.arm_goal_readback["handoff"]
+            feedback_at = self.clock()
+            handoff["feedback_at"] = feedback_at
+            handoff["feedback"] = actual.tolist()
+            self._check_startup_timing(handoff_started, feedback_at, "retained hold feedback")
+            sent_counts = self._sync_hold_goal_counts(sent)
+            if sent_counts != self._sync_hold_goal_counts(command):
+                raise PhysicalGatewayError("Sent goal differed from the checked handoff target.")
+            # The first stationary callback can move the target from the
+            # retained bank to the encoder seed. Keep watching that hold.
+            continuing_hold = sent_counts == hold.goals or sent_counts == hold.origin_goals
+            if continuing_hold:
+                after_hold = handoff["after_hold"] = {"phase": "retained hold feedback"}
+                hold.check_loaded(actual, after_hold)
+                hold.observed_at = feedback_at
         if self.sync_route is not None:
             self.sync_route.check_observation(actual)
             self.sync_route_anchor = actual.copy()
         position_read_completed_monotonic = self.clock()
+        if hold is not None:
+            self._verify_handoff_result(handoff, handoff_started)
         _finite(sent, "follower command")
 
         requested_sent_delta = goal - sent
@@ -2043,8 +2110,16 @@ class SO101PhysicalGateway:
         self.previous_command = sent.copy()
         self.previous_elapsed_seconds = elapsed_seconds
         self.previous_time = now
+        if hold is not None:
+            if not continuing_hold:
+                self._retained_start = None
+            else:
+                # Only adopt the new bank after verifying the dispatch.
+                hold.goals = sent_counts
+                hold.pending = False
         return {
             "elapsed_seconds": elapsed_seconds,
+            **({"retained_handoff": handoff} if hold is not None else {}),
             "leader_target_degrees": leader.tolist(),
             "leader_relative_delta": relative_delta.tolist(),
             "follower_requested_degrees": requested.tolist(),
@@ -2165,6 +2240,57 @@ class SO101PhysicalGateway:
             anchor[3] = self.lower_limits[3]
         return anchor
 
+    def _verify_retained_start(self, hold: _RetainedStart, command: np.ndarray) -> float:
+        """A repeated hold write can mask a dropped drive or a changed command.
+
+        Check the bus after the controller callback and before sending even
+        an unchanged target. Leave a failed attempt latched until close.
+        """
+        if hold.pending:
+            raise PhysicalGatewayError("Prior retained hold verification did not complete.")
+        hold.pending = True
+        started = self.clock()
+        phase = self.arm_goal_readback["handoff"] = {
+            "read_started": started, "phase": "retained hold handoff",
+            "candidate_raw": list(self._sync_hold_goal_counts(command).values()),
+        }
+        self._check_startup_timing(hold.observed_at, started, "retained hold handoff")
+        goals = self._checked_startup_raw_bank(phase, "Goal_Position")
+        phase["goals_raw"] = [goals[j] for j in ROBOT_JOINTS]
+        if goals != hold.goals:
+            raise PhysicalGatewayError("Goal changed during retained hold.", details=phase)
+        raw = self._checked_startup_raw_bank(phase, "Present_Position")
+        phase["position_raw"] = [raw[j] for j in ROBOT_JOINTS]
+        position = self._normalize_startup_position(raw)
+        hold.check_loaded(position, phase)
+        mask = self._checked_torque_bank(phase)
+        phase["torque"] = [mask[j] for j in ROBOT_JOINTS]
+        if phase["torque"] != [1] * len(ROBOT_JOINTS):
+            raise PhysicalGatewayError("Torque changed during retained hold.", details=phase)
+        self.sync_route_anchor = position.copy()
+        hold.read_started = started
+        return started
+
+    def _verify_handoff_result(self, handoff: dict[str, Any], started: float) -> None:
+        """Check the effect of the hold or first departure before another write can mask it."""
+        phase = handoff["after_dispatch"] = {"read_started": self.clock()}
+        self._check_startup_timing(handoff["feedback_at"], phase["read_started"], "handoff feedback")
+        self._check_startup_timing(started, phase["read_started"], "handoff readback")
+        mask = self._checked_torque_bank(phase)
+        phase["torque_at"] = self.clock()
+        phase["torque"] = [mask[j] for j in ROBOT_JOINTS]
+        if phase["torque"] != [1] * len(ROBOT_JOINTS):
+            raise PhysicalGatewayError("Torque changed after handoff command.", details=phase)
+        self._check_startup_timing(phase["read_started"], phase["torque_at"], "handoff torque")
+        self._check_startup_timing(started, phase["torque_at"], "handoff readback")
+        goals = self._checked_startup_raw_bank(phase, "Goal_Position")
+        phase["goals_raw"] = [goals[j] for j in ROBOT_JOINTS]
+        phase["read_completed"] = self.clock()
+        self._check_startup_timing(phase["torque_at"], phase["read_completed"], "handoff goal")
+        self._check_startup_timing(started, phase["read_completed"], "handoff readback")
+        if phase["goals_raw"] != handoff["candidate_raw"]:
+            raise PhysicalGatewayError("Goal echo differs after handoff command.", details=phase)
+
     def _sync_hold_goal_counts(self, target: np.ndarray) -> dict[str, int]:
         bus = self.follower.bus
         motor_ids = {joint: bus.motors[joint].id for joint in ROBOT_JOINTS}
@@ -2182,6 +2308,125 @@ class SO101PhysicalGateway:
             raise PhysicalGatewayError(f"Incomplete or invalid raw startup {register} readback.")
         return values
 
+    def _capture_startup_read(self, phase, register, read, *, ids=None):
+        from .torque_readback import STARTUP_REGISTER_BYTES, capture_reply, inspect_reply
+
+        bus = self.follower.bus
+        port = getattr(bus, "port_handler", None)
+        if not hasattr(port, "readPort"):
+            # Injected fixtures do not use the serial SDK.
+            return read()
+        if ids is None:
+            ids = [bus.motors[joint].id for joint in ROBOT_JOINTS]
+        report = {"register": register, "ids": ids}
+        phase.setdefault("register_replies", []).append(report)
+        if register == "Torque_Enable" and len(ids) == len(ROBOT_JOINTS):
+            phase["torque_reply"] = report
+        try:
+            with capture_reply(port, self.clock, report):
+                return read()
+        finally:
+            if "rx_hex" in report:
+                report.update(inspect_reply(
+                    bytes.fromhex(report["rx_hex"]), ids, STARTUP_REGISTER_BYTES[register],
+                ))
+
+    def _checked_torque_bank(self, phase):
+        """Validate the SDK's reply on the physical transport, even if it discards status."""
+        from .torque_readback import decode_torque_bank
+
+        bank = self._capture_startup_read(
+            phase, "Torque_Enable", lambda: self._sync_hold_raw_bank("Torque_Enable"),
+        )
+        reply = phase.get("torque_reply")
+        if reply is None:
+            return bank
+        try:
+            bits = decode_torque_bank(bytes.fromhex(reply["rx_hex"]), reply["ids"])
+        except ValueError as error:
+            raise PhysicalGatewayError(str(error)) from error
+        if bits != [bank[j] for j in ROBOT_JOINTS]:
+            raise PhysicalGatewayError("Decoded torque status differs from sync read.")
+        return bank
+
+    def _checked_startup_raw_bank(self, phase, register):
+        """Reject malformed group replies even if the SDK decoded six values."""
+        bank = self._capture_startup_read(
+            phase, register, lambda: self._sync_hold_raw_bank(register),
+        )
+        if "register_replies" in phase:
+            self._verify_startup_payload(phase["register_replies"][-1], [bank[j] for j in ROBOT_JOINTS])
+        return bank
+
+    @staticmethod
+    def _verify_startup_payload(reply, expected):
+        if reply["issue"] or reply["truncated"]:
+            raise PhysicalGatewayError(f"Invalid {reply['register']} wire reply: {reply['issue']}.")
+        values = [int.from_bytes(bytes.fromhex(frame["payload_hex"]), "little") for frame in reply["frames"]]
+        if values != expected:
+            raise PhysicalGatewayError(f"Decoded {reply['register']} differs from wire reply.")
+
+    def _normalize_startup_position(self, raw):
+        bus = self.follower.bus
+        ids = [bus.motors[joint].id for joint in ROBOT_JOINTS]
+        if any(not 0 <= count <= 4095 for count in raw.values()):
+            raise PhysicalGatewayError("Startup position is outside the single-turn encoder range.")
+        units = bus._normalize(dict(zip(ids, (raw[j] for j in ROBOT_JOINTS), strict=True)))
+        position = np.asarray([units[motor_id] for motor_id in ids], dtype=np.float64)
+        if not np.isfinite(position).all() or self._sync_hold_goal_counts(position) != raw:
+            raise PhysicalGatewayError("Raw follower position is outside calibration or not exactly representable.")
+        return position
+
+    @staticmethod
+    def _check_startup_timing(started, completed, stage):
+        if (not np.isfinite([started, completed]).all()
+                or not 0 <= completed - started <= MAX_CONTROL_INTERVAL_SECONDS):
+            raise PhysicalGatewayError(f"Stale or invalid startup observation during {stage}.")
+
+    def _verify_individual_torque(self, phase, expected):
+        # A group reply can stop after the first ID at engagement. Read each
+        # motor directly first. Never recover or retry an incomplete response.
+        bus = self.follower.bus
+        entries = phase["individual_torque"] = []
+        for joint in ROBOT_JOINTS:
+            entry = {"joint": joint, "start": self.clock()}
+            entries.append(entry)
+            value = self._capture_startup_read(
+                entry, "Torque_Enable",
+                lambda: bus.read("Torque_Enable", joint, normalize=False, num_retry=0),
+                ids=[bus.motors[joint].id],
+            )
+            entry.update(value=value, end=self.clock())
+            if type(value) is not int or value != expected:
+                raise PhysicalGatewayError(f"Unexpected torque state for {joint}.")
+            if "register_replies" in entry:
+                self._verify_startup_payload(entry["register_replies"][-1], [value])
+            if entry["end"] - entries[0]["start"] > 0.015:
+                raise PhysicalGatewayError("Individual torque verification exceeded 15 ms.")
+
+    def check_disarmed_bus(self, samples, count=32):
+        """Bounded diagnostic. Only repeat torque OFF and read status. No goals or enables."""
+        if (type(count) is not int or not 1 <= count <= 64 or self.connected
+                or not self.exclusive_bus or not self.require_initial_follower_torque_off
+                or self.configure_devices or not self.verify_arm_goal_readback
+                or not getattr(self.leader.bus, "in_process_command_source", False)):
+            raise PhysicalGatewayError("Require a fresh, exclusive digital follower.")
+        self._connect_torque_off()
+        try:
+            for i in range(count):
+                entry = {"index": i, "before": {}, "after": {}}
+                samples.append(entry)
+                if any(self._checked_torque_bank(entry["before"]).values()):
+                    raise PhysicalGatewayError("Unexpected active drive before OFF test.")
+                self.follower.bus.sync_write("Torque_Enable", 0, normalize=False, num_retry=0)
+                entry["off_completed"] = self.clock()
+                self._verify_individual_torque(entry, 0)
+                if any(self._checked_torque_bank(entry["after"]).values()):
+                    raise PhysicalGatewayError("Unexpected active drive after OFF test.")
+                self.sleep(0.02)
+        finally:
+            self.close()
+
     def _activate_verified_sync_hold(
         self,
         target: np.ndarray,
@@ -2189,18 +2434,45 @@ class SO101PhysicalGateway:
         expected_raw_goals: dict[str, int],
         goal_reused: bool = False,
         immediate_group_enable: bool = False,
+        verify_goal_sync_before_enable: bool = False,
+        pre_sync_raw_goals: dict[str, int] | None = None,
+        before_enable=None,
+        check_activation=None,
+        check_loaded_diagnostic=None,
+        check_alive=lambda: None,
     ) -> None:
         """Latch verified hold goals and engage the six axes as one group."""
         bus = self.follower.bus
+        in_process_digital = (
+            getattr(getattr(self.leader, "bus", None), "in_process_command_source", False) is True
+        )
+        digital_retained = goal_reused and before_enable is not None and in_process_digital
+        digital_goal_sync = (
+            not goal_reused and verify_goal_sync_before_enable
+            and before_enable is not None and in_process_digital
+        )
+        digital_checked = digital_retained or digital_goal_sync
+        if digital_checked and not (callable(check_activation) and callable(check_loaded_diagnostic)):
+            raise PhysicalGatewayError("Digital startup requires bank and diagnostic travel checks.")
         trace = self.arm_goal_readback = {
             "requested": target.tolist(),
             "requested_raw": [expected_raw_goals[joint] for joint in ROBOT_JOINTS],
             "goal_reused": goal_reused,
+            "goal_synchronized": digital_goal_sync,
             "phases": [],
         }
 
-        def bank(register, normalize=False):
-            values = bus.sync_read(register, normalize=normalize, num_retry=0)
+        def bank(phase, register, normalize=False):
+            if digital_checked:
+                values = self._checked_startup_raw_bank(phase, register)
+                if normalize:
+                    phase["position_raw"] = [values[j] for j in ROBOT_JOINTS]
+                    return self._normalize_startup_position(values)
+                return np.asarray([values[j] for j in ROBOT_JOINTS])
+            values = self._capture_startup_read(
+                phase, register,
+                lambda: bus.sync_read(register, normalize=normalize, num_retry=0),
+            )
             if set(values) != set(ROBOT_JOINTS) or not np.isfinite(list(values.values())).all():
                 raise PhysicalGatewayError(f"Incomplete startup {register} readback.")
             return np.array([values[j] for j in ROBOT_JOINTS])
@@ -2208,41 +2480,89 @@ class SO101PhysicalGateway:
         def verify_phase(name):
             phase = {"phase": name, "time": self.clock()}
             trace["phases"].append(phase)
-            mask = self._sync_hold_raw_bank("Torque_Enable")
+            digital = in_process_digital
+            if digital and (goal_reused or verify_goal_sync_before_enable):
+                if name == "activation_readback" and hasattr(getattr(bus, "port_handler", None), "readPort"):
+                    self._verify_individual_torque(phase, 1)
+                mask = self._checked_torque_bank(phase)
+            else:
+                mask = self._capture_startup_read(
+                    phase, "Torque_Enable", lambda: self._sync_hold_raw_bank("Torque_Enable"),
+                )
             torque = [mask[joint] for joint in ROBOT_JOINTS]
             phase["torque"] = torque
             # A goal packet can engage a subset of drives. Release on that
             # observation, before any position, goal, or diagnostic transaction.
             all_off, all_on = torque == [0] * 6, torque == [1] * 6
-            if name == "retained_goal" and not all_off:
+            if name in ("retained_goal", "pre_goal_sync") and not all_off:
+                if digital_checked:
+                    self._digital_startup_passive = False
                 raise PhysicalGatewayError("Torque changed before staged group enable.", details=trace)
             if name == "activation_readback" and not all_on:
                 raise PhysicalGatewayError("Group torque engagement failed.", details=trace)
             if not (all_off or all_on):
                 raise PhysicalGatewayError("Partial torque engagement after hold goal.", details=trace)
-            actual = bank("Present_Position", True)
+            phase["position_read_started"] = self.clock()
+            actual = bank(phase, "Present_Position", True)
+            phase["position_read_completed"] = self.clock()
             phase["position"] = actual.tolist()
+            if digital_checked and name == "activation_readback":
+                self._check_startup_timing(
+                    trace["enable_call_started"], phase["position_read_completed"], name,
+                )
             residual = actual - target
             residual[4] = shortest_delta_degrees(actual[4], target[4])
             if (np.any(self.sync_hold_anchor(actual) < self.lower_limits) or np.any(actual > self.upper_limits)
                 or np.max(np.abs(residual[:5])) > POST_HOLD_BODY_TOLERANCE_DEG
                 or abs(residual[5]) > POST_HOLD_GRIPPER_TOLERANCE):
                 raise PhysicalGatewayError(f"Startup hold failed during {name}: position outside hold bounds.", details=trace)
-            goals_raw = self._sync_hold_raw_bank("Goal_Position")
+            if name == "activation_readback" and check_activation is not None:
+                check_activation(actual, phase)
+            goals_raw = (
+                self._checked_startup_raw_bank(phase, "Goal_Position")
+                if digital_checked
+                else self._capture_startup_read(
+                    phase, "Goal_Position", lambda: self._sync_hold_raw_bank("Goal_Position"),
+                )
+            )
             phase["goals_raw"] = [goals_raw[joint] for joint in ROBOT_JOINTS]
             phase["loaded_axes"] = []
-            if goals_raw != expected_raw_goals:
+            expected_phase_goals = (
+                pre_sync_raw_goals
+                if name == "pre_goal_sync" and pre_sync_raw_goals is not None
+                else expected_raw_goals
+            )
+            if goals_raw != expected_phase_goals:
                 raise PhysicalGatewayError(
                     f"Startup hold failed during {name}: raw goal echo differs.", details=trace
                 )
+            if digital_checked:
+                self._check_startup_timing(phase["time"], self.clock(), name)
             ids = [bus.motors[joint].id for joint in ROBOT_JOINTS]
             goals = bus._normalize(dict(zip(ids, phase["goals_raw"], strict=True)))
             phase["goals"] = [goals[motor_id] for motor_id in ids]
-            for joint in ("shoulder_lift", "elbow_flex", "wrist_flex"):
+            passive_diagnostics = digital_checked and all_off
+            diagnostic_joints = ROBOT_JOINTS if passive_diagnostics else ("shoulder_lift", "elbow_flex", "wrist_flex")
+            for joint in diagnostic_joints:
                 diagnostic = self.read_motor_diagnostic_block(joint)
                 phase["loaded_axes"].append(diagnostic)
+                if passive_diagnostics:
+                    if diagnostic["load_raw"] or diagnostic["current_raw"]:
+                        self._digital_startup_passive = False
+                        raise PhysicalGatewayError(f"{joint} reported drive output while disarmed.", details=trace)
+                    if diagnostic["moving"] or diagnostic["velocity_raw"]:
+                        raise PhysicalGatewayError(f"{joint} is moving before enable.", details=trace)
                 if diagnostic["status"]:
                     raise PhysicalGatewayError(f"Startup hold failed during {name}: {joint} status fault.", details=trace)
+                if digital_checked:
+                    if diagnostic["async_write_flag"]:
+                        raise PhysicalGatewayError(f"{joint} has a pending registered write.", details=trace)
+                    self._check_startup_timing(
+                        diagnostic["started_monotonic"], diagnostic["completed_monotonic"], name,
+                    )
+                    self._check_startup_timing(phase["time"], self.clock(), name)
+                    if all_on:
+                        check_loaded_diagnostic(diagnostic)
                 if all_off and diagnostic["load_raw"] != 0:
                     # Torque bits and drive duty are separate bus transactions.
                     # A goal write can start a drive between those observations.
@@ -2252,28 +2572,160 @@ class SO101PhysicalGateway:
                     )
             return all_off
 
+        def enable_group():
+            self.command_guard()
+            if before_enable is not None:
+                before_enable(trace["phases"][-1])
+            trace["enable_call_started"] = self.clock()
+            bus.sync_write("Torque_Enable", 1, normalize=False, num_retry=0)
+            trace["enable_call_completed"] = self.clock()
+
         try:
-            if not goal_reused and immediate_group_enable:
+            if digital_goal_sync:
+                # Verified measured-pose goal synchronization: confirm the
+                # disarmed state and passive diagnostics, write Goal_Position
+                # equal to the exact measured Present_Position (treated as
+                # potentially energizing via before_enable + goal_write_may_have_armed),
+                # wait 20 ms for STS3215 firmware latch, abort immediately on
+                # any mixed/partial torque mask, stale timing, or mismatched
+                # Goal_Position echo before any explicit Torque_Enable=1, then
+                # run full activation_readback.
+                verify_phase("pre_goal_sync")
+                self.command_guard()
+                before_enable(trace["phases"][-1])
+                trace["goal_write_started"] = self.clock()
+                self._send_follower_action(_position_dict(target), observed_at=trace["phases"][-1]["time"])
+                trace["goal_write_completed"] = self.clock()
+                self.sleep(0.02)
+                sync_phase = {"phase": "after_goal_sync", "time": self.clock()}
+                trace["phases"].append(sync_phase)
+                self._check_startup_timing(
+                    trace["goal_write_started"], sync_phase["time"], "after_goal_sync",
+                )
+                sync_mask = self._checked_torque_bank(sync_phase)
+                sync_phase["torque"] = [sync_mask[joint] for joint in ROBOT_JOINTS]
+                all_off_sync = sync_phase["torque"] == [0] * len(ROBOT_JOINTS)
+                all_on_sync = sync_phase["torque"] == [1] * len(ROBOT_JOINTS)
+                if not (all_off_sync or all_on_sync):
+                    raise PhysicalGatewayError(
+                        "Partial torque engagement after hold goal.",
+                        details=trace,
+                    )
+                synced_goals = self._checked_startup_raw_bank(sync_phase, "Goal_Position")
+                sync_phase["goals_raw"] = [synced_goals[joint] for joint in ROBOT_JOINTS]
+                if synced_goals != expected_raw_goals:
+                    raise PhysicalGatewayError(
+                        "Startup goal sync failed: raw goal echo differs before enable.",
+                        details=trace,
+                    )
+                self._check_startup_timing(
+                    trace["goal_write_started"], self.clock(), "after_goal_sync",
+                )
+                if all_on_sync:
+                    trace["enable_call_started"] = trace["goal_write_started"]
+                    trace["enable_call_completed"] = trace["goal_write_completed"]
+                else:
+                    pos_after_sync = self._checked_startup_raw_bank(sync_phase, "Present_Position")
+                    sync_phase["position_raw"] = [pos_after_sync[joint] for joint in ROBOT_JOINTS]
+                    if pos_after_sync != expected_raw_goals:
+                        raise PhysicalGatewayError(
+                            "Follower position changed during goal synchronization.",
+                            details=trace,
+                        )
+                    sync_phase["loaded_axes"] = []
+                    for joint in ROBOT_JOINTS:
+                        diagnostic = self.read_motor_diagnostic_block(joint)
+                        sync_phase["loaded_axes"].append(diagnostic)
+                        if diagnostic["load_raw"] or diagnostic["current_raw"]:
+                            raise PhysicalGatewayError(
+                                f"{joint} reported drive output after goal sync while disarmed.",
+                                details=trace,
+                            )
+                        if diagnostic["moving"] or diagnostic["velocity_raw"]:
+                            raise PhysicalGatewayError(
+                                f"{joint} is moving after goal sync before enable.",
+                                details=trace,
+                            )
+                        if diagnostic["status"]:
+                            raise PhysicalGatewayError(
+                                f"Startup hold failed during after_goal_sync: {joint} status fault.",
+                                details=trace,
+                            )
+                        if diagnostic["async_write_flag"]:
+                            raise PhysicalGatewayError(
+                                f"{joint} has a pending registered write.",
+                                details=trace,
+                            )
+                        if diagnostic["position_raw"] != expected_raw_goals[joint]:
+                            raise PhysicalGatewayError(
+                                "Follower position changed during goal synchronization.",
+                                details=trace,
+                            )
+                        self._check_startup_timing(
+                            diagnostic["started_monotonic"], diagnostic["completed_monotonic"], "after_goal_sync",
+                        )
+                    # Final pre-enable barrier immediately after diagnostics:
+                    # recheck all-off torque mask, exact synced goals, exact
+                    # stationary pose, liveness, and timing right before
+                    # issuing explicit Torque_Enable=1.
+                    pre_enable_sync_started = self.clock()
+                    recheck_mask = self._checked_torque_bank(sync_phase)
+                    sync_phase["pre_enable_torque"] = [recheck_mask[joint] for joint in ROBOT_JOINTS]
+                    if sync_phase["pre_enable_torque"] != [0] * len(ROBOT_JOINTS):
+                        raise PhysicalGatewayError(
+                            "Partial torque engagement after hold goal."
+                            if any(v == 0 for v in sync_phase["pre_enable_torque"])
+                            else "Torque changed before staged group enable.",
+                            details=trace,
+                        )
+                    recheck_goals = self._checked_startup_raw_bank(sync_phase, "Goal_Position")
+                    sync_phase["pre_enable_goals_raw"] = [recheck_goals[joint] for joint in ROBOT_JOINTS]
+                    if recheck_goals != expected_raw_goals:
+                        raise PhysicalGatewayError(
+                            "Startup goal sync failed: raw goal echo differs before enable.",
+                            details=trace,
+                        )
+                    recheck_pos = self._checked_startup_raw_bank(sync_phase, "Present_Position")
+                    sync_phase["pre_enable_position_raw"] = [recheck_pos[joint] for joint in ROBOT_JOINTS]
+                    if recheck_pos != expected_raw_goals:
+                        raise PhysicalGatewayError(
+                            "Follower position changed during goal synchronization.",
+                            details=trace,
+                        )
+                    check_alive()
+                    self.command_guard()
+                    dispatch_now = self.clock()
+                    self._check_startup_timing(
+                        pre_enable_sync_started, dispatch_now, "after_goal_sync",
+                    )
+                    self._check_startup_timing(
+                        trace["goal_write_started"], dispatch_now, "after_goal_sync",
+                    )
+                    trace["enable_call_started"] = dispatch_now
+                    bus.sync_write("Torque_Enable", 1, normalize=False, num_retry=0)
+                    trace["enable_call_completed"] = self.clock()
+                    self.sleep(0.02)
+            elif not goal_reused and immediate_group_enable:
                 # Feetech STS3215 servos asynchronously auto-enable PWM drive over a few
                 # milliseconds after a Goal_Position write. Engage all six axes together
                 # right after the goal write and allow firmware latch settle before
                 # running full activation_readback (all_on, status==0, exact goal echo,
                 # and <3 deg hold match).
-                self.command_guard()
-                bus.sync_write("Torque_Enable", 1, normalize=False, num_retry=0)
+                enable_group()
                 self.sleep(0.02)
             elif verify_phase("retained_goal" if goal_reused else "after_goal"):
-                self.command_guard()
-                bus.sync_write("Torque_Enable", 1, normalize=False, num_retry=0)
+                enable_group()
             verify_phase("activation_readback")
             bus.sync_write("Lock", 1, normalize=False, num_retry=0)
-            if not np.all(bank("Lock") == 1):
+            lock = trace["lock_readback"] = {}
+            if not np.all(bank(lock, "Lock") == 1):
                 raise PhysicalGatewayError("Servo lock readback failed.", details=trace)
         except Exception as startup_error:
-            try:
-                self.close()
-            except Exception as shutdown_error:
-                trace["shutdown_error"] = str(shutdown_error)
+            if not digital_checked:
+                try:
+                    self.close()
+                except Exception as shutdown_error:
+                    trace["shutdown_error"] = str(shutdown_error)
             fault_details = getattr(startup_error, "details", None)
             if fault_details is not None and fault_details is not trace:
                 trace["fault_details"] = fault_details
@@ -3033,22 +3485,30 @@ class SO101PhysicalGateway:
         *,
         route,
         check_alive=lambda: None,
-        expected_start_raw: list[int] | None = None,
+        expected_start_raw: list[int] | tuple[int, ...] | None = None,
+        expected_retained_raw: list[int] | None = None,
+        preview_retained_raw: tuple[int, ...] | None = None,
         reuse_nearby_retained_goal: bool = False,
+        sync_stale_goals_to_measured: bool = False,
         body_travel_limit_degrees: float = POST_HOLD_BODY_TOLERANCE_DEG,
         gripper_travel_limit: float = POST_HOLD_GRIPPER_TOLERANCE,
     ) -> dict[str, Any]:
         """Hold the measured follower pose for an in-process digital leader.
 
-        The leader is seeded once from the fresh torque-off follower read and
-        never follows observations afterwards. Startup reuses the verified
-        group hold (raw goal echo, partial-engagement abort), then samples the
-        loaded settle against the measured start. Any fault releases torque
-        before it propagates. Passing proves this session's hold only.
+        By default, engages against the verified retained bank without writing a
+        goal (requiring retained goals within six counts of measured encoders).
+        When ``sync_stale_goals_to_measured=True`` and retained goals exceed the
+        six-count tolerance, synchronizes all six Goal_Position registers to the
+        exact measured pose and verifies every echo BEFORE any explicit
+        Torque_Enable=1. Verify the group hold (raw goal echo, partial-engagement
+        abort), then sample the loaded settle against the measured start. Any
+        fault releases torque before it propagates.
         """
         seed = getattr(self.leader, "seed", None)
         if not getattr(getattr(self.leader, "bus", None), "in_process_command_source", False) or seed is None:
             raise PhysicalGatewayError("Digital-leader arming requires the in-process digital leader.")
+        if sync_stale_goals_to_measured and reuse_nearby_retained_goal:
+            raise PhysicalGatewayError("Cannot combine retained-goal reuse with stale-goal synchronization.")
         if (not self.exclusive_bus or not self.verify_arm_goal_readback
                 or not self.require_initial_follower_torque_off or self.configure_devices
                 or self.compensate_gravity_lag):
@@ -3058,101 +3518,193 @@ class SO101PhysicalGateway:
             )
         if route is None:
             raise PhysicalGatewayError("Digital-leader arming requires the workcell route guard.")
+        if self.connected:
+            raise PhysicalGatewayError("Digital-leader arming requires a fresh gateway session.")
         if (not np.isfinite(body_travel_limit_degrees) or not np.isfinite(gripper_travel_limit)
                 or not 0.0 < body_travel_limit_degrees <= POST_HOLD_BODY_TOLERANCE_DEG
                 or not 0.0 < gripper_travel_limit <= POST_HOLD_GRIPPER_TOLERANCE):
             raise PhysicalGatewayError("Startup travel limits may only tighten the reviewed hold tolerance.")
-        self._connect_torque_off()
+        self._connect_torque_off(passive=True)
         settle: list[dict[str, Any]] = []
+        pre_enable = {}
+        activation_attempted = False
+
+        def read_startup(register, phase=pre_enable):
+            return self._checked_startup_raw_bank(phase, register)
+
+        def verify_off(message):
+            mask = self._checked_torque_bank(pre_enable)
+            if any(mask.values()):
+                self._digital_startup_passive = False
+                raise PhysicalGatewayError(message)
+            return mask
+
         try:
             check_alive()
-            if any(self._sync_hold_raw_bank("Torque_Enable").values()):
-                raise PhysicalGatewayError("Follower torque was not off before digital-leader arming.")
-            measured = self._motion_read("digital-leader follower start", self.follower.get_observation)
+            initial_torque = verify_off("Follower torque was not off before digital-leader arming.")
+            measured_raw = read_startup("Present_Position")
+            measured = self._normalize_startup_position(measured_raw)
             route.check_observation(measured)
             anchor = self.sync_hold_anchor(measured)
             if np.any(anchor < self.lower_limits) or np.any(anchor > self.upper_limits):
                 raise PhysicalGatewayError("Measured follower pose is outside the calibrated powered range.")
-            measured_raw = self._sync_hold_raw_bank("Present_Position")
-            if measured_raw != self._sync_hold_goal_counts(measured):
-                raise PhysicalGatewayError("Raw follower start changed or is not exactly representable.")
-            expected_raw_goals = self._sync_hold_goal_counts(anchor)
-            retained_raw = self._sync_hold_raw_bank("Goal_Position")
-            # The direct channel can start at an already-latched hold. Rewriting
-            # a goal on these drives can energize a subset before group enable.
-            # Six raw counts are at most 0.53 body degrees on this encoder.
-            if reuse_nearby_retained_goal and retained_raw != expected_raw_goals:
-                if any(abs(retained_raw[j] - measured_raw[j]) > 6 for j in ROBOT_JOINTS):
-                    raise PhysicalGatewayError(
-                        "Retained hold exceeds six counts from the measured pose. "
-                        "Direct startup requires a supported re-anchor."
-                    )
+            seed_raw = self._sync_hold_goal_counts(anchor)
+            retained_raw = read_startup("Goal_Position")
+            retained_bank = tuple(retained_raw[j] for j in ROBOT_JOINTS)
+            assessment = pre_enable["startup_assessment"] = startup_assessment({
+                "raw": [measured_raw[j] for j in ROBOT_JOINTS],
+                "retained_goal_raw": list(retained_bank),
+                "torque": [initial_torque[j] for j in ROBOT_JOINTS],
+                "all_six_torque_off": not any(initial_torque.values()),
+            })
+            if preview_retained_raw is not None and (
+                expected_start_raw is None or retained_bank != tuple(preview_retained_raw)
+            ):
+                raise PhysicalGatewayError("Follower retained goals differ from the passive preview.")
+            if expected_retained_raw is not None and (
+                not reuse_nearby_retained_goal
+                or [retained_raw[j] for j in ROBOT_JOINTS] != list(expected_retained_raw)
+            ):
+                raise PhysicalGatewayError("The follower retained goals differ from the reviewed start.")
+            sync_goals = bool(sync_stale_goals_to_measured and assessment["state"] == "goal_mismatch")
+            # Retained-only startup requires stored goals within six raw counts
+            # (~0.53 deg) because bare Torque_Enable=1 without a goal write would
+            # otherwise jump toward the stale goal. When sync_stale_goals_to_measured
+            # is enabled, Goal_Position is synchronized to the exact measured pose
+            # and all six echoes are verified before any explicit enable.
+            if assessment["state"] == "goal_mismatch" and not sync_goals:
+                raise PhysicalGatewayError(
+                    "Retained hold exceeds six counts from the measured pose. "
+                    + assessment["issue"]
+                )
+            if assessment["issue"] and not sync_goals:
+                raise PhysicalGatewayError(assessment["issue"])
+            hold = anchor
+            target_raw_goals = seed_raw if sync_goals else retained_raw
+            goal_reused = not sync_goals
+            if goal_reused and retained_raw != seed_raw:
                 bus = self.follower.bus
                 ids = [bus.motors[j].id for j in ROBOT_JOINTS]
                 units = bus._normalize({i: retained_raw[j] for i, j in zip(ids, ROBOT_JOINTS, strict=True)})
-                anchor = np.asarray([units[i] for i in ids], dtype=np.float64)
-                if (not np.all(np.isfinite(anchor)) or np.any(anchor < self.lower_limits)
-                        or np.any(anchor > self.upper_limits)
-                        or self._sync_hold_goal_counts(anchor) != retained_raw):
+                hold = np.asarray([units[i] for i in ids], dtype=np.float64)
+                if (not np.all(np.isfinite(hold)) or np.any(hold < self.lower_limits)
+                        or np.any(hold > self.upper_limits)
+                        or self._sync_hold_goal_counts(hold) != retained_raw):
                     raise PhysicalGatewayError("Retained hold is outside the calibrated command range.")
-                route.check(measured, anchor, check_alive)
-                expected_raw_goals = retained_raw
-            reuse = retained_raw == expected_raw_goals
+                if reuse_nearby_retained_goal:
+                    anchor, seed_raw = hold, retained_raw
+            limits = np.asarray([body_travel_limit_degrees] * 5 + [gripper_travel_limit])
+
+            def check_travel(position, row, stage):
+                travel = position - measured
+                travel[4] = shortest_delta_degrees(float(position[4]), float(measured[4]))
+                row["travel"] = travel.tolist()
+                if np.any(np.abs(travel) > limits):
+                    index = int(np.argmax(np.abs(travel) / limits))
+                    raise PhysicalGatewayError(
+                        f"Outside startup travel limits during {stage}: {ROBOT_JOINTS[index]} "
+                        f"travelled {travel[index]:+.2f} from the measured start."
+                    )
+
+            def check_loaded(position, row):
+                check_travel(position, row, row.get("phase", "loaded startup settle"))
+                route.check_power_transition(position, position, check_alive)
+
+            def check_loaded_diagnostic(row):
+                # Apply the same travel limit to the extra encoder sample.
+                # Its peers were not sampled simultaneously, so do not use
+                # this single-axis observation as a pose for a route check.
+                raw = dict(measured_raw)
+                raw[row["joint"]] = row["position_raw"]
+                check_travel(self._normalize_startup_position(raw), row, "activation diagnostic")
+
+            check_travel(hold, pre_enable, "measured hold preview" if sync_goals else "retained hold preview")
+            pre_enable["power_transition"] = route.check_power_transition(measured, hold, check_alive)
             seed(anchor)
             self.sync_route = route
             self.sync_route_anchor = measured.copy()
             check_alive()
-            # Last reads on the owned bus before the first write that can energize.
-            if any(self._sync_hold_raw_bank("Torque_Enable").values()):
-                raise PhysicalGatewayError("Follower torque changed before the first goal.")
-            final_raw = self._sync_hold_raw_bank("Present_Position")
-            if final_raw != measured_raw or (
-                expected_start_raw is not None
-                and [final_raw[joint] for joint in ROBOT_JOINTS] != list(expected_start_raw)
-            ):
-                raise PhysicalGatewayError(
-                    "The follower is not at the exact reviewed start. No goal or enable was sent."
-                )
-            if not reuse:
-                # Stale retained goals are replaced; this write may itself energize.
-                self._send_follower_action(_position_dict(anchor))
+
+            def verify_passive():
+                started = self.clock()
+                if read_startup("Goal_Position") != retained_raw:
+                    raise PhysicalGatewayError("Follower retained goals changed before the first goal.")
+                verify_off("Follower torque changed before the first goal.")
+                final_raw = read_startup("Present_Position")
+                pre_enable["last_passive_position_completed"] = self.clock()
+                if final_raw != measured_raw or (
+                    expected_start_raw is not None
+                    and [final_raw[joint] for joint in ROBOT_JOINTS] != list(expected_start_raw)
+                ):
+                    raise PhysicalGatewayError(
+                        "The follower is not at the exact reviewed start. No goal or enable was sent."
+                    )
+                self._check_startup_timing(started, pre_enable["last_passive_position_completed"], "passive readback")
+                return started
+
+            def before_enable(phase):
+                nonlocal activation_attempted
+                # A later matching bank cannot erase an intermediate excursion.
+                if phase["position_raw"] != [measured_raw[j] for j in ROBOT_JOINTS]:
+                    raise PhysicalGatewayError("Follower position changed during passive startup.")
+                for row in phase["loaded_axes"]:
+                    if row["position_raw"] != measured_raw[row["joint"]]:
+                        raise PhysicalGatewayError(f"{row['joint']} position changed during passive diagnostics.")
+                check_alive()
+                started = verify_passive()
+                check_alive()
+                dispatch = self.clock()
+                self._check_startup_timing(started, dispatch, "enable dispatch")
+                self._check_startup_timing(phase["time"], dispatch, "passive diagnostics to enable dispatch")
+                activation_attempted = True
+                self._digital_startup_passive = False
+
+            verify_passive()
             self._activate_verified_sync_hold(
-                anchor,
-                expected_raw_goals=expected_raw_goals,
-                goal_reused=reuse,
-                immediate_group_enable=self.immediate_group_enable_after_goal,
+                hold,
+                expected_raw_goals=target_raw_goals,
+                goal_reused=goal_reused,
+                verify_goal_sync_before_enable=sync_goals,
+                pre_sync_raw_goals=retained_raw if sync_goals else None,
+                before_enable=before_enable,
+                check_activation=check_loaded,
+                check_loaded_diagnostic=check_loaded_diagnostic,
+                check_alive=check_alive,
             )
             self.torque_enabled = True
-            limits = np.asarray([body_travel_limit_degrees] * 5 + [gripper_travel_limit])
-            held = measured
-            for _ in range(DIGITAL_STARTUP_SETTLE_SAMPLES):
+            last_observed = self.arm_goal_readback["phases"][-1]["position_read_completed"]
+            for index in range(DIGITAL_STARTUP_SETTLE_SAMPLES):
                 row: dict[str, Any] = {"read_started": self.clock()}
                 settle.append(row)
-                mask = self._sync_hold_raw_bank("Torque_Enable")
+                self._check_startup_timing(last_observed, row["read_started"], "loaded settle")
+                if index == DIGITAL_STARTUP_SETTLE_SAMPLES - 1:
+                    if read_startup("Goal_Position", row) != target_raw_goals:
+                        raise PhysicalGatewayError("Follower retained goals changed during the loaded settle.")
+                mask = self._checked_torque_bank(row)
                 row["torque"] = [mask[joint] for joint in ROBOT_JOINTS]
                 if row["torque"] != [1] * 6:
                     raise PhysicalGatewayError("A follower drive dropped out during the loaded settle.")
-                held = action_vector(self.follower.get_observation())
+                held_raw = read_startup("Present_Position", row)
                 row["read_completed"] = self.clock()
-                _finite(held, "follower position during loaded settle")
-                travel = held - measured
-                travel[4] = shortest_delta_degrees(float(held[4]), float(measured[4]))
+                self._check_startup_timing(last_observed, row["read_completed"], "loaded settle")
+                row["raw"] = [held_raw[joint] for joint in ROBOT_JOINTS]
+                held = self._normalize_startup_position(held_raw)
                 row["position"] = held.tolist()
-                row["travel"] = travel.tolist()
-                if np.any(np.abs(travel) > limits):
-                    joint = ROBOT_JOINTS[int(np.argmax(np.abs(travel) / limits))]
-                    raise PhysicalGatewayError(
-                        f"Follower moved during the loaded startup settle: {joint} travelled "
-                        f"{travel[ROBOT_JOINTS.index(joint)]:+.2f} from the measured start. Torque released."
-                    )
-                route.check_observation(held)
+                check_loaded(held, row)
                 check_alive()
-                self.sleep(DIGITAL_STARTUP_SAMPLE_INTERVAL_SECONDS)
+                last_observed = row["read_completed"]
+                self._check_startup_timing(last_observed, self.clock(), "loaded settle acceptance")
+                if index < DIGITAL_STARTUP_SETTLE_SAMPLES - 1:
+                    self.sleep(DIGITAL_STARTUP_SAMPLE_INTERVAL_SECONDS)
         except BaseException as error:
-            details = {"stage": "digital_leader_startup", "settle": settle,
+            details = {"stage": "digital_leader_startup", "settle": settle, "pre_enable": pre_enable,
+                       "activation_attempted": activation_attempted,
                        "arm_goal_readback": self.arm_goal_readback}
             try:
-                self.close()
+                release = None
+                if not self._digital_startup_passive:
+                    release = details["startup_abort_release"] = {"all_off_verified": False}
+                self.close(startup_release=release)
             except Exception as shutdown_error:
                 details["shutdown_error"] = str(shutdown_error)
             if not isinstance(error, Exception):
@@ -3166,9 +3718,16 @@ class SO101PhysicalGateway:
         self.follower_start = anchor.copy()
         self.zero_displacement_arm_target = anchor.copy()
         self.previous_actual = held.copy()
-        self.previous_command = anchor.copy()
+        self.sync_route_anchor = held.copy()
+        self.previous_command = hold.copy()
         self.previous_elapsed_seconds = 0.0
-        self.previous_time = self.clock()
+        self.previous_time = last_observed
+        # Both program origins start on the active hold bank (retained or
+        # freshly synchronized to measured encoders). Verify before and after
+        # dispatch through the first changed raw target.
+        self._retained_start = _RetainedStart(
+            dict(target_raw_goals), dict(seed_raw), check_loaded, last_observed,
+        )
         self._restart_gravity_compensation()
         self.stall_anchor_actual = held.copy()
         self.stall_started_at[:] = np.nan
@@ -3183,12 +3742,14 @@ class SO101PhysicalGateway:
             "follower_start_raw": [measured_raw[joint] for joint in ROBOT_JOINTS],
             "follower_start_degrees": measured.tolist(),
             "retained_goal_raw_before": [retained_raw[joint] for joint in ROBOT_JOINTS],
-            "retained_goal_reused": reuse,
+            "retained_goal_reused": goal_reused,
+            "goal_synchronized_to_measured": sync_goals,
             "digital_leader_seed_degrees": anchor.tolist(),
-            "digital_leader_seed_raw": [expected_raw_goals[joint] for joint in ROBOT_JOINTS],
+            "digital_leader_seed_raw": [seed_raw[joint] for joint in ROBOT_JOINTS],
             "body_travel_limit_degrees": float(body_travel_limit_degrees),
             "gripper_travel_limit": float(gripper_travel_limit),
             "arm_goal_readback": self.arm_goal_readback,
+            "pre_enable": pre_enable,
             "loaded_settle": settle,
             "follower_calibrated_minimum": self.lower_limits.tolist(),
             "follower_calibrated_maximum": self.upper_limits.tolist(),
@@ -3204,7 +3765,7 @@ class SO101PhysicalGateway:
         close(). Absent or failed reads are reported, never taken as all-off.
         """
         trace: dict[str, Any] = {"before": None, "after": [], "errors": [],
-                                 "all_off_sampled": False}
+                                 "all_off_sampled": False, "expected_samples": DIGITAL_RELEASE_OBSERVATION_SAMPLES}
         try:
             if self.connected:
                 bus = self.follower.bus
@@ -3216,12 +3777,17 @@ class SO101PhysicalGateway:
                 bus.disable_torque(num_retry=BUS_READ_RETRIES)
                 trace["release_call_completed"] = self.clock()
                 masks = []
-                for _ in range(DIGITAL_RELEASE_OBSERVATION_SAMPLES):
+                for sample in range(DIGITAL_RELEASE_OBSERVATION_SAMPLES):
+                    if sample == DIGITAL_RELEASE_OBSERVATION_SAMPLES - 1:
+                        goals = self._sync_hold_raw_bank("Goal_Position")
+                        trace["retained_goal_raw"] = [goals[joint] for joint in ROBOT_JOINTS]
                     row = self._timed_raw_positions()
                     mask = self._sync_hold_raw_bank("Torque_Enable")
                     row["torque"] = [mask[joint] for joint in ROBOT_JOINTS]
                     masks.append(row["torque"])
                     trace["after"].append(row)
+                    if any(row["torque"]):
+                        raise PhysicalGatewayError("Torque remained enabled during release.")
                     self.sleep(DIGITAL_RELEASE_SAMPLE_INTERVAL_SECONDS)
                 trace["all_off_sampled"] = bool(masks) and all(m == [0] * 6 for m in masks)
         except Exception as error:
@@ -3238,7 +3804,8 @@ class SO101PhysicalGateway:
             trace["final_release_travel_counts"] = (rows[-1] - start).tolist()
         return trace
 
-    def close(self) -> None:
+    def close(self, *, startup_release: dict[str, Any] | None = None) -> None:
+        self._retained_start = None
         self.sync_route = None
         self.sync_route_anchor = None
         errors: list[Exception] = []
@@ -3246,8 +3813,20 @@ class SO101PhysicalGateway:
             bus = getattr(device, "bus", None)
             if bus is None:
                 continue
+            may_release = (
+                bus.is_connected and (not self.exclusive_bus or self.bus_pair_owned)
+                and not self._digital_startup_passive
+            )
+            verify_release = may_release and device is self.follower and startup_release is not None
+            if verify_release:
+                try:
+                    startup_release["group_off_started"] = self.clock()
+                    bus.sync_write("Torque_Enable", 0, normalize=False, num_retry=0)
+                    startup_release["group_off_completed"] = self.clock()
+                except Exception as error:
+                    startup_release["group_off_error"] = str(error)
             try:
-                if bus.is_connected and (not self.exclusive_bus or self.bus_pair_owned):
+                if may_release:
                     bus.disable_torque(num_retry=BUS_READ_RETRIES)
             except Exception as error:  # retain all shutdown attempts
                 errors.append(error)
@@ -3260,12 +3839,24 @@ class SO101PhysicalGateway:
                             bus.disable_torque(motors=joint, num_retry=BUS_READ_RETRIES)
                         except Exception as motor_error:
                             errors.append(motor_error)
+            if verify_release:
+                try:
+                    mask = self._checked_torque_bank(startup_release)
+                    startup_release["torque"] = [mask[j] for j in ROBOT_JOINTS]
+                    startup_release["all_off_verified"] = startup_release["torque"] == [0] * 6
+                    if not startup_release["all_off_verified"]:
+                        raise PhysicalGatewayError("One or more drives still reported torque after startup abort.")
+                except Exception as error:
+                    errors.append(error)
+                    startup_release["verification_error"] = str(error)
             try:
                 if bus.is_connected:
                     bus.disconnect(False)
-            except TypeError:
+            except TypeError as error:
                 try:
-                    if bus.is_connected:
+                    if self._digital_startup_passive:
+                        errors.append(error)
+                    elif bus.is_connected:
                         bus.disconnect()
                 except Exception as error:
                     errors.append(error)
@@ -3274,6 +3865,7 @@ class SO101PhysicalGateway:
         self.bus_pair_owned = False
         self.torque_enabled = False
         self.goal_write_may_have_armed = False
+        self._digital_startup_passive = False
         self.connected = False
         self.zero_displacement_arm_target = None
         self.live_anchored_setup_only = False
@@ -3302,12 +3894,107 @@ def inspect_physical_gateway(
         gateway.close()
 
 
+def _trace_stationary_follower(handler, protocol, probes):
+    """Time repeated unicast reads under the inspection packet allowlist.
+
+    Keep the first anomalous read. No retries, output commands or changes
+    to device state, even on failure. These sequential reads are neither
+    a release observation nor a simultaneous sample of the six motors.
+    """
+    from .torque_readback import capture_reply, inspect_reply
+
+    rows = []
+    trace = dict(samples=rows, expected_samples=RELEASE_SAMPLES, issue=None, current_events=[],
+                 hardware_authority=False, release_observed=False)
+
+    def stop(reason):
+        trace["issue"] = reason
+        return trace
+
+    def non_idle(data):
+        # Speed, load, pending write, status and moving at 56..66.
+        return any(data[2:6] + data[8:11])
+
+    for probe in probes:
+        motor = probe["id"]
+        if (probe["model_number"] != 777 or probe["communication_result"] or probe["device_error"]
+                or "registers" not in probe):
+            return stop(f"ID {motor} failed identification")
+        regs = probe["registers"]
+        if any(not r["complete"] or r["device_error"] or r["communication_result"]
+               or len(r["data"]) != size for r, size in (
+                   (regs["identity_and_limits"], 16), (regs["persistent_configuration"], 40),
+                   (regs["runtime_configuration"], 10), (regs["torque_enable"], 1),
+                   (regs["present_telemetry"], 15))):
+            return stop(f"ID {motor} incomplete inventory")
+        cfg = regs["persistent_configuration"]["data"]
+        if (cfg[:16] != regs["identity_and_limits"]["data"] or cfg[5] != motor or cfg[33]
+                or regs["torque_enable"]["data"] != [0] or regs["runtime_configuration"]["data"][0]
+                or non_idle(regs["present_telemetry"]["data"])
+                or any(regs["present_telemetry"]["data"][13:15])):
+            return stop(f"ID {motor} inconsistent configuration or non-idle inventory")
+
+    previous = time.monotonic()
+    last_reply = {}
+    last_current_event = {}
+    for index in range(RELEASE_SAMPLES):
+        if index:
+            time.sleep(INTERVAL_S)
+        row = {"start": time.monotonic(), "reads": []}
+        rows.append(row)
+        for probe in probes:
+            motor = probe["id"]
+            regs = probe["registers"]
+            for register in ("runtime_configuration", "present_telemetry"):
+                ref = regs[register]
+                address, size = ref["address"], len(ref["data"])
+                entry = {"id": motor, "address": address}
+                row["reads"].append(entry)
+                try:
+                    with capture_reply(handler, time.monotonic, entry):
+                        data, result, error = protocol.readTxRx(handler, motor, address, size)
+                except (OSError, PhysicalGatewayError) as exc:
+                    return stop(f"ID {motor} read failed: {exc}")
+                entry.update(data=list(data), communication_result=result, device_error=error)
+                reply = inspect_reply(bytes.fromhex(entry["rx_hex"]), [motor], size)
+                if (result or error or entry["truncated"] or reply["issue"]
+                        or bytes(data).hex() != reply["frames"][0]["payload_hex"]):
+                    return stop(f"ID {motor} invalid reply at {address}")
+                last = last_reply.get((motor, address), previous)
+                if (not previous <= row["start"] <= entry["start"] <= entry["end"]
+                        or not 0 <= entry["end"] - last <= MAX_CONTROL_INTERVAL_SECONDS
+                        or entry["end"] - previous > MAX_CONTROL_INTERVAL_SECONDS):
+                    return stop(f"ID {motor} stale sweep")
+                last_reply[motor, address] = entry["end"]
+                if address == 40 and (data[0] or list(data) != ref["data"]):
+                    return stop(f"ID {motor} torque or runtime configuration changed")
+                if address == 56:
+                    if non_idle(data):
+                        return stop(f"ID {motor} non-idle telemetry")
+                    if list(data[:2]) != ref["data"][:2] or list(data[11:13]) != ref["data"][11:13]:
+                        return stop(f"ID {motor} position or goal feedback changed")
+                    current = data[13] | (data[14] << 8)
+                    if current:
+                        # Any nonzero current fails the trace, even if it later
+                        # clears. Retain subsequent passive samples after one
+                        # positive LSB to distinguish a single report from a
+                        # sustained reading. No extra frames beyond the window.
+                        trace["current_events"].append(dict(id=motor, sweep=index + 1, raw=current))
+                        trace["issue"] = trace["issue"] or f"ID {motor} nonzero current feedback"
+                        if current != 1 or last_current_event.get(motor) == index - 1:
+                            return stop(f"ID {motor} sustained or larger current feedback")
+                        last_current_event[motor] = index
+        previous = row["end"] = row["reads"][-1]["end"]
+    return trace
+
+
 def inspect_isolated_servo_read_only(
     port: str,
     expected_serial_number: str,
     *,
     candidate_ids: tuple[int, ...] = (1, 3),
     include_configuration: bool = False,
+    trace_rest: bool = False,
 ) -> dict[str, Any]:
     """Identify an operator-isolated replacement without any register writes.
 
@@ -3317,12 +4004,16 @@ def inspect_isolated_servo_read_only(
     or change torque, including during cleanup. A transport allowlist rejects
     writes, broadcasts, and reads outside the identity/health register ranges.
     Model 777 identifies the STS3215 family, not its physical voltage variant.
+    Optional stationary follower tracing reuses exactly the same allowed reads.
     """
     import scservo_sdk as scs
     from serial.tools import list_ports
 
     if type(include_configuration) is not bool:
         raise PhysicalGatewayError("Configuration inspection flag must be boolean.")
+    if type(trace_rest) is not bool or (trace_rest and (
+            candidate_ids != (1, 2, 3, 4, 5, 6) or not include_configuration)):
+        raise PhysicalGatewayError("Stationary trace requires a full six-servo inventory.")
 
     if (
         not candidate_ids
@@ -3409,6 +4100,8 @@ def inspect_isolated_servo_read_only(
                     "complete": result == scs.COMM_SUCCESS and len(data) == length,
                 }
             probe["registers"] = registers
+        if trace_rest:
+            report["rest_trace"] = _trace_stationary_follower(handler, protocol, report["probes"])
     finally:
         if handler.is_open:
             handler.closePort()

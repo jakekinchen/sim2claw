@@ -23,6 +23,7 @@ import mujoco
 import numpy as np
 
 from .digital_follower import ROOT as REPO_ROOT, normalize_raw, read_follower_passive
+from .release_evidence import startup_assessment
 from .overhead_video import OverheadVideoError, list_avfoundation_cameras
 from .physical_gateway import GatewayIdentity, SO101PhysicalGateway
 from .physical_sim_replay import physical_values_to_sim
@@ -259,6 +260,7 @@ def _default_passive_follower_read(port: str, calibration_path: Path) -> dict[st
         "schema_version": LIVE_ARM_SCHEMA,
         "leader_degrees": None,
         "follower_degrees": [round(float(v), 4) for v in follower_units],
+        "startup_assessment": startup_assessment(report),
         "physical_follower_torque_enabled": not bool(report["all_six_torque_off"]),
         "torque_bits": [int(v) for v in report["torque"]],
         "all_six_torque_off": bool(report["all_six_torque_off"]),
@@ -303,6 +305,7 @@ class LiveWorkspaceService:
         self.camera_processes: dict[int, subprocess.Popen[bytes]] = {}
         self.camera_process_ids: dict[int, str] = {}
         self.stream_activity: dict[tuple[str, str], float] = {}
+        self.encoder_activity: dict[str, float] = {}
         self.snapshot_camera_ids: set[str] = set()
         self.stop_event = threading.Event()
         self.reaper = threading.Thread(
@@ -420,6 +423,7 @@ class LiveWorkspaceService:
         self.leases = {
             token: expires for token, expires in self.leases.items() if expires > now
         }
+        self.encoder_activity = {k:v for k,v in self.encoder_activity.items() if k in self.leases}
         if not self.leases:
             processes = list(self.camera_processes.values())
             self.camera_processes.clear()
@@ -456,6 +460,7 @@ class LiveWorkspaceService:
     def end_session(self, token: str) -> dict[str, Any]:
         with self.lock:
             self.leases.pop(token, None)
+            self.encoder_activity.pop(token, None)
             if not self.leases:
                 self.release_hardware(clear_sessions=False)
             return {
@@ -555,18 +560,20 @@ class LiveWorkspaceService:
             if paired_ready and self.gateway is None:
                 self._ensure_gateway(preflight)
             arm_sample, pose_source = self._sample_arm(recorder_state, preflight)
-            if arm_sample is not None and arm_sample.get("pending"):
+            if arm_sample is None or arm_sample.get("pending"):
                 self.last_arm_sample = self.last_arm_sample_monotonic = None
-            elif arm_sample is not None:
+                self.encoder_activity.pop(token, None)
+            else:
                 self.last_arm_sample = arm_sample
                 self.last_arm_sample_monotonic = arm_sample.get("observed_monotonic", self.clock())
+                self.encoder_activity[token] = self.last_arm_sample_monotonic
 
         age = (
             self.clock() - self.last_arm_sample_monotonic
             if self.last_arm_sample_monotonic is not None
             else None
         )
-        fresh = bool(token and self.last_arm_sample is not None and age is not None and age < 1.0)
+        fresh = bool(token and self.last_arm_sample is not None and age is not None and 0 <= age < 1.0)
         status = (
             "live"
             if fresh
@@ -590,6 +597,10 @@ class LiveWorkspaceService:
             "leader_port": preflight["devices"]["leader"].get("port"),
             "follower_port": preflight["devices"]["follower"].get("port"),
             "follower_profile_sha256": follower_cal.get("sha256"),
+            "startup_assessment": (
+                self.last_arm_sample.get("startup_assessment")
+                if connected and fresh and self.last_arm_sample else None
+            ),
             "follower_degrees": (
                 self.last_arm_sample.get("follower_degrees")
                 if fresh and self.last_arm_sample

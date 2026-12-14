@@ -19,8 +19,9 @@ MEASURED_FOLLOWER_PROFILE = "5f8357c4370b2dca98c48b063b6f702144cb3f2a56176c44c4e
 # Recalibrated December follower EEPROM profile enclosing the measured unpowered rear rest
 # (shoulder_lift 890..3325, elbow_flex 875..3090, wrist_flex 880..3266).
 RECALIBRATED_FOLLOWER_PROFILE = "f9bcd248f93c859fac2fe51e672b514b1b87e1fc0049bebd0a77f68f8f3c3f50"
-# Passive housing contact confirmed on the bench. Body joints are in degrees
-# and the gripper is in percent, in this follower profile's LeRobot frame.
+# Operator-reported passive contact in the MEASURED_FOLLOWER_PROFILE frame.
+# The existing exclusion floor uses this fixed reference, even after the
+# range changes. See housing_clearance_report for the common-frame comparison.
 FOLDED_HOUSING_CONTACT_POSE = (-9.010989, -105.274725, 95.604396, -103.252747, 131.824176, 0.407056)
 SYNC_CLEARANCE_M = 0.002
 FOLDED_DEPARTURE_TOLERANCE_M = 0.001
@@ -34,7 +35,9 @@ class SyncRoute:
         rest_pad_min_pan_deg: float | None = None,
         rest_pad_table_allowance_m: float = 0.0,
         allow_folded_rest_departure: bool | None = None,
+        ignore_movable_chess_pieces: bool = False,
     ):
+        self.ignore_movable_chess_pieces = bool(ignore_movable_chess_pieces)
         self.rest_pad_min_pan_deg = None if rest_pad_min_pan_deg is None else float(rest_pad_min_pan_deg)
         self.rest_pad_table_allowance_m = float(rest_pad_table_allowance_m)
         if not np.isfinite(self.rest_pad_table_allowance_m) or not 0.0 <= self.rest_pad_table_allowance_m <= 0.025:
@@ -105,8 +108,9 @@ class SyncRoute:
                 np.asarray(FOLDED_HOUSING_CONTACT_POSE), self.limits[-1]
             )
             mujoco.mj_forward(self.model, reference)
-            # A positive model gap here is known to overstate bench clearance.
-            # Use it only to expand the exclusion zone for these two housings.
+            # Historical contact was reported at the fold. The exact pair is
+            # unresolved (see 2026-12-13-rest-gap.md). Retain the exclusion
+            # floor without treating that report as calibrated separation.
             self.folded_gap_bias_m = max(0.0, self._housing_gap_m(reference))
 
     def _housing_gap_m(self, data):
@@ -130,6 +134,83 @@ class SyncRoute:
                     distance = np.linalg.norm(np.maximum(separation, 0))
             distances.append(distance)
         return min(distances)
+
+    def _box_gap_bounds_mm(self, data):
+        """Cross-check the modeled boxes in the passive report only.
+
+        Any feasible pair of points bounds distance from above. Projecting
+        both boxes onto the line between them gives a lower bound. Neither
+        bound is a measurement of the printed parts.
+        """
+        from scipy.optimize import lsq_linear
+
+        lower = upper = np.inf
+        for a, b in self.housing_pairs:
+            if any(self.model.geom_type[g] != mujoco.mjtGeom.mjGEOM_BOX for g in (a, b)):
+                return None
+            left, right = (data.geom_xmat[g].reshape(3, 3) for g in (a, b))
+            axes = np.column_stack((left, -right))
+            half = 1000 * self.model.geom_size[[a, b]].ravel()
+            delta = 1000 * (data.geom_xpos[b] - data.geom_xpos[a])
+            try:
+                result = lsq_linear(axes, delta, bounds=(-half, half), method="bvls", tol=1e-12)
+            except np.linalg.LinAlgError:
+                return None
+            if not result.success or not np.isfinite(result.x).all():
+                return None
+            residual = delta - axes @ np.clip(result.x, -half, half)
+            distance = np.linalg.norm(residual)
+            separation = 0.
+            if distance > 1e-9:
+                direction = residual / distance
+                separation = max(0., direction @ delta - np.abs(direction @ axes) @ half)
+            lower = min(lower, separation)
+            upper = min(upper, distance)
+        return [float(min(lower, upper)), float(upper)]
+
+    def housing_clearance_report(self, measured):
+        """Describe the static model at one pose without changing any guard state."""
+        if not self.measured_workspace:
+            raise ValueError("Housing clearance needs a measured follower profile.")
+        values = np.asarray(measured, dtype=float)
+        if values.shape != (6,) or not np.isfinite(values).all():
+            raise ValueError("Expected six finite joint positions.")
+        probe = mujoco.MjData(self.model)
+        probe.qpos[:] = self.data.qpos
+
+        def gap(pose):
+            probe.qpos[self.addresses] = physical_values_to_sim(pose, self.limits[-1])
+            mujoco.mj_forward(self.model, probe)
+            return float(self._housing_gap_m(probe))
+
+        current = gap(values)
+        bounds = self._box_gap_bounds_mm(probe)
+        disputed = None if bounds is None else not (
+            bounds[0] - 1e-6 <= 1000 * max(0., current) <= bounds[1] + 1e-6
+        )
+        reference = np.array(FOLDED_HOUSING_CONTACT_POSE)
+        if self.recalibrated_workspace:
+            # The two known profiles have identical homing offsets. Convert the
+            # old contact into the active frame with (old midpoint - new midpoint).
+            # This diagnostic does not replace the gateway's exclusion floor.
+            reference[1:4] += np.array([16.0, -10.0, 26.5]) * (360.0 / 4095.0)
+        same_frame = gap(reference)
+        return {
+            "proof_class": "simulation",
+            "hardware_authority": False,
+            "collision_bodies": ["left_upper_arm", "left_wrist"],
+            "reference_contact_pair_verified": False,
+            "physical_gap_mm": None,
+            "collision_shape_gap_mm": 1000 * current,
+            "independent_box_gap_bounds_mm": bounds,
+            "collision_shape_gap_disputed": disputed,
+            "guard_bias_mm": 1000 * self.folded_gap_bias_m,
+            "required_clearance_mm": 1000 * SYNC_CLEARANCE_M,
+            "guard_margin_mm": 1000 * (current - self.folded_gap_bias_m - SYNC_CLEARANCE_M),
+            "same_profile_reference_gap_mm": 1000 * same_frame,
+            "same_profile_change_mm": 1000 * (current - same_frame),
+            "same_profile_margin_mm": 1000 * (current - same_frame - SYNC_CLEARANCE_M),
+        }
 
     def check_table_height(self, pan_deg: float | None = None):
         # Treat the tabletop as an infinite plane, including beyond its edge.
@@ -161,7 +242,19 @@ class SyncRoute:
     def check_observation(self, actual):
         return self._check(actual, actual, lambda: None, observation=True)
 
-    def _check(self, start, target, check_alive, *, observation):
+    def check_power_transition(self, measured, hold, check_alive):
+        """Check power transition geometry.
+
+        Strict routes (allow_folded_rest_departure=False) require full margin
+        above housing_floor_m. Recalibrated routes that permit folded-rest
+        departure allow a stationary or monotonically outward-opening power
+        transition from natural folded rest while enforcing strict joint
+        limits, tabletop clearance, all other link clearances, a positive
+        folded-rest box-gap floor, and monotonic anti-pinch checks.
+        """
+        return self._check(measured, hold, check_alive, observation=False, powering=True)
+
+    def _check(self, start, target, check_alive, *, observation, powering=False):
         if not np.all(np.isfinite(start)) or not np.all(np.isfinite(target)):
             raise ValueError("Nonfinite joint observation or target")
         distance = max(abs(target - start))
@@ -187,7 +280,12 @@ class SyncRoute:
                     if not self.allow_folded_rest_departure:
                         raise ValueError(
                             "Insufficient wrist-to-upper-arm clearance for powered sync. "
-                            "The housings touch at the follower's folded rest."
+                            "The modeled gap fails the required clearance margin."
+                        )
+                    if powering and gap_m <= FOLDED_DEPARTURE_TOLERANCE_M:
+                        raise ValueError(
+                            "Insufficient wrist-to-upper-arm clearance for powered sync. "
+                            "The modeled gap fails the folded-rest minimum floor."
                         )
                     in_folded_departure = True
                     if observation:
@@ -200,12 +298,21 @@ class SyncRoute:
                                 "Wrist-to-upper-arm gap closed deeper than folded rest tolerance."
                             )
                     else:
-                        # Commanded segment from folded rest may only move monotonically outward
-                        # (opening elbow_flex) or hold without closing deeper into housing contact.
+                        # Commanded segment or power transition from folded rest may only
+                        # move monotonically outward (opening elbow_flex) or hold without
+                        # closing deeper into housing contact.
                         assert start_gap_m is not None
                         if gap_m < start_gap_m - 0.0002:
                             raise ValueError(
                                 "Insufficient wrist-to-upper-arm clearance: path closes toward folded housing contact."
+                            )
+                        if (
+                            powering
+                            and self._rest_departure_min_gap_m is not None
+                            and gap_m < self._rest_departure_min_gap_m - FOLDED_DEPARTURE_TOLERANCE_M
+                        ):
+                            raise ValueError(
+                                "Wrist-to-upper-arm gap closed deeper than folded rest tolerance."
                             )
                 elif observation and self.allow_folded_rest_departure:
                     # Once unfolded clear of folded rest, track higher floor monotonically up to normal clearance.
@@ -214,7 +321,8 @@ class SyncRoute:
                         max(self._rest_departure_min_gap_m or 0.0, gap_m - FOLDED_DEPARTURE_TOLERANCE_M),
                     )
             limits = self.limits
-            if self.measured_workspace and values[1] < -100 and values[2] > 90 and (observation or index < steps):
+            if (not powering and self.measured_workspace and values[1] < -100 and values[2] > 90
+                    and (observation or index < steps)):
                 # Twelve stationary, torque-off reads at folded rest returned 929
                 # with a 933-count minimum goal. Only measured poses or the
                 # inbound segment may use those four counts; never its goal.
@@ -252,6 +360,12 @@ class SyncRoute:
                     ]
                     if in_folded_departure and set(names) == {"left_upper_arm", "left_wrist"}:
                         continue
+                    if self.ignore_movable_chess_pieces:
+                        jaw_bodies = {"left_gripper", "left_moving_jaw_so101_v1"}
+                        is_piece = [n.startswith(("brown_pawn_", "tan_pawn_")) for n in names]
+                        is_jaw = [n in jaw_bodies for n in names]
+                        if (is_piece[0] and is_jaw[1]) or (is_piece[1] and is_jaw[0]):
+                            continue
                     raise ValueError(
                         f"Sync path approaches {names[0]} and {names[1]} within 2 mm. Reposition before syncing."
                     )

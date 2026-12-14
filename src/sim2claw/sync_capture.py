@@ -9,12 +9,19 @@ import re
 import subprocess
 import threading
 import time
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
 
 from .teleop_recording import _atomic_json
 from .scene import ROBOT_JOINTS
+
+
+CAMERA_CONFIG = Path("configs/studio/sync_button_cameras.json")
+INSTALLED_CAMERA_HELPER = Path(
+    "/Applications/SO101SyncButton.app/Contents/Resources/so101-camera-recorder"
+)
 
 
 def assigned_cameras(config, devices):
@@ -120,6 +127,47 @@ def inventory():
     return json.loads(output)["SPCameraDataType"]
 
 
+@contextmanager
+def record_bound_cameras(root, directory, receipt, *, helper=None):
+    """Require the assigned cameras and retain each stream that can be finalized."""
+    cameras = {}
+    streams = receipt["cameras"] = {}
+    errors = receipt["camera_errors"] = []
+
+    def check():
+        for name, camera in cameras.items():
+            if not camera.check() or time.monotonic() - camera.last_growth > 0.25:
+                raise RuntimeError(f"Stale frames from {name}")
+
+    try:
+        configured = json.loads((root / CAMERA_CONFIG).read_text(encoding="utf-8"))
+        selected, missing = assigned_cameras(configured, inventory())
+        if missing:
+            raise RuntimeError("Missing assigned cameras: " + ", ".join(cam["id"] for cam in missing))
+        helper = helper or os.environ.get("SO101_CAMERA_HELPER") or INSTALLED_CAMERA_HELPER
+        for spec in selected:
+            name = spec["id"]
+            cameras[name] = Camera(helper, spec, directory / name)
+        deadline = time.monotonic() + 6
+        while not all([camera.check() for camera in cameras.values()]):
+            if time.monotonic() >= deadline:
+                raise TimeoutError("Waiting for assigned camera frames timed out")
+            time.sleep(0.025)
+        check()
+        yield check
+    finally:
+        for name, camera in cameras.items():
+            try:
+                camera.stop()
+            except Exception as error:
+                errors.append(f"{name}: {error}")
+        for name, camera in cameras.items():
+            try:
+                streams[name] = camera.finish()
+            except Exception as error:
+                errors.append(f"{name}: {error}")
+
+
 class Capture:
     def __init__(
         self,
@@ -138,7 +186,7 @@ class Capture:
             / "runs/sync-button/recordings"
             / (datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ-") + uuid4().hex[:10])
         )
-        self.config = config or root / "configs/studio/sync_button_cameras.json"
+        self.config = config or root / CAMERA_CONFIG
         self.helper = helper or os.environ.get("SO101_CAMERA_HELPER", "")
         self.gateway = gateway
         self.notify = notify

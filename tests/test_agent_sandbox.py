@@ -252,7 +252,7 @@ def build_sandbox(
             verify_arm_goal_readback=True,
         )
 
-    perm_route = route or SimpleNamespace(check=lambda *_: {}, check_observation=lambda _p: {})
+    perm_route = route or SimpleNamespace(check_power_transition=lambda *_: {}, check=lambda *_: {}, check_observation=lambda _p: {})
     sandbox = sb.AgentSandbox(
         tmp_path / "auth",
         tmp_path / "out",
@@ -389,7 +389,7 @@ def test_proactive_route_and_box_refusals_block_unsafe_targets_before_motion(tmp
         if blocked["flag"]:
             raise ValueError("Sync path enters the tabletop clearance zone.")
 
-    route = SimpleNamespace(check=check_route, check_observation=lambda _p: {})
+    route = SimpleNamespace(check_power_transition=check_route, check=check_route, check_observation=lambda _p: {})
     sandbox, bus, _follower, _clock, _calls = build_sandbox(tmp_path, monkeypatch, route=route)
     sandbox.arm()
     try:
@@ -530,10 +530,11 @@ def test_real_sync_route_permits_safe_opening_and_blocks_folded_contact_before_m
     assert receipt["passed"] is True and receipt["released_and_verified_off"] is True
 
 
-def test_immediate_group_enable_and_full_excursion_from_natural_rest_stop(tmp_path, monkeypatch):
+@pytest.mark.parametrize("offset", [0, 89])
+def test_group_enable_and_full_excursion_from_natural_rest_stop(tmp_path, monkeypatch, offset):
     # Start resting at natural unpowered stop ID2=935 with a stale retained Goal_Position on ID2.
     rest_pose = (2034, 935, 2954, 1195, 1211, 2494)
-    stale_goal = (2034, 1024, 2954, 1195, 1211, 2494)
+    stale_goal = (2034, 935 + offset, 2954, 1195, 1211, 2494)
     policy = sb.SandboxPolicy(
         joint_min_raw=(1200, 925, 1400, 960, 500, 2023),
         joint_max_raw=(2900, 2400, 2980, 3220, 3800, 3450),
@@ -544,8 +545,13 @@ def test_immediate_group_enable_and_full_excursion_from_natural_rest_stop(tmp_pa
     sandbox, bus, _follower, _clock, _calls = build_sandbox(
         tmp_path, monkeypatch, policy=policy, pose=rest_pose, goal=stale_goal
     )
-    # Simulate STS3215 asynchronous PWM load appearing immediately after Goal_Position write
-    # even before Torque_Enable readback settles.
+    if offset:
+        with pytest.raises(PhysicalGatewayError, match="six counts"):
+            sandbox.arm()
+        assert not any(bus.state["Torque_Enable"].values())
+        assert list(bus.state["Goal_Position"].values()) == list(stale_goal)
+        return
+    # Simulate drive output once group activation has occurred.
     orig_read_tx_rx = bus.packet_handler.readTxRx
 
     def sts3215_read_tx_rx(port, servo_id, addr, length):

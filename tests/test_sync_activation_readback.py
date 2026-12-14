@@ -68,6 +68,7 @@ def setup_gateway(encoder, *, pose=PARK, goal=PARK, torque=(0,) * 6):
     gateway.identity = SimpleNamespace(follower_calibration_sha256=CALIBRATION_SHA256)
     gateway.verify_arm_goal_readback = True
     gateway.clock = lambda: 0.0
+    gateway.command_guard = Mock()
     gateway.close = Mock()
     gateway.lower_limits = np.array(normalized(encoder, LOWER))
     gateway.upper_limits = np.array(normalized(encoder, UPPER))
