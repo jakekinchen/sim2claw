@@ -15,8 +15,21 @@ The three physical pawn moves have different start and end squares. They cannot 
 
 The placement scorer SHA-256 is `d22cf0b04244443936df3f997fb77ca56db85f35b39d65319b68d2ad56f7edc1`. The six reserved route definitions hash to `6c07bc745381860cc0d9e4faa592b4473a8a7419333d0749a180c6c44ef22bbc` using sorted compact JSON. The simulation uses a smaller destination set. Do not use its outcomes to tune the reserved physical trials.
 
+### Simulated within-condition radial RMS in millimeters
+
+The paired error model used 24 samples per destination and controller. These were simulation samples generated from assumptions informed by earlier pawns. The measurements below describe the model alone.
+
+| Destination | Baseline | Adaptive | Adaptive with frozen bias |
+|---|---:|---:|---:|
+| E3 | 2.823 | 2.176 | 2.175 |
+| C3 | 2.325 | 1.471 | 1.470 |
+| F1 | 2.343 | 1.986 | 1.987 |
+| A1 | 2.021 | 1.675 | 1.675 |
+
+In this simulation the within-move correction accounts for nearly all of the reduction in scatter. A constant offset can change the mean place position while leaving the spread essentially unchanged. Repeated physical trials at the same start, destination and piece configuration are needed to estimate actual scatter.
+
 ## Source snapshot boundaries
 
 This directory preserves the authored experiment scripts in their original relative layout. Some are historical, assume the local `runs/qualification/c2-pawn-dec13` layout, require local calibration or companion repositories, and write beside their source. Others include live entry points or run at import time. Read them as source records. Do not import or launch them as a suite. Keep the actual run tree, data, model files, camera recordings and receipts outside Git. Local bench inputs are necessary to reproduce those experiments. Source checks alone cannot validate them.
 
-Before considering physical use, reconcile board height and sleeve geometry, verify piece and neighbor clearance and enforce all independent project gates. The staged driver currently checks only part of the manifest, excludes movable pieces in its route call and defines a scoring helper without invoking it on the live return path. A successful motion receipt alone is insufficient for a scored placement.
+Before considering physical use, reconcile board height and sleeve geometry, verify piece and neighbor clearance and enforce all independent project gates. The staged driver currently checks only part of the manifest, enables a [route exception](../../../src/sim2claw/sync_route.py#L363) for jaw contact with modeled pawns without checking which pawn is the target and defines a scoring helper without invoking it on the live return path. A successful motion receipt alone is insufficient for a scored placement.
