@@ -123,23 +123,52 @@ Gate: the separately owned CPU/fp32 evaluator passes every consequence and
 action-ownership gate for the declared rung. Planned stages and actions remain
 explicit in the claim.
 
-### Phase 4D — Teleoperation and sim-plus-real anchoring
+### Phase 4D — Unified experience acquisition (owner direction, 2026-12-14)
 
-Collect a small diverse source set, not exhaustive task instances. The first
-simulation recipe targets 10--20 good leader/follower source episodes plus
-repo-native constructive experts, expanded into 500--2,000 validated episodes
-for one grasp family. Cover near/far, left/right, central/edge, approach style,
-placement speed, and recovery modes; prevent rare contact/recovery data from
-being drowned out by transit.
+Treat teleoperation as an optional experience source, not a prerequisite for
+skill acquisition. Preserve previous teleoperation cohorts and frozen
+experiments as historical evidence; the earlier 10–20 demonstration /
+500–2,000 episode recipe is a comparison baseline, not a required quota.
 
-Physical teleoperation is later and separately authorized. Record leader
-targets, follower commands, actual state, timestamps, pose sensing, available
-effort/current, and outcomes. Use real episodes to anchor rather than replace
-the simulation mixture.
+Use one versioned experience envelope across constructive code-as-policy,
+motion planning, simulated exploration/RL, autonomous physical practice,
+retrieved or egocentric demonstrations, and operator teleoperation. Record
+task and embodiment identity, source type, observation/action timestamps and
+frames, commands versus measured state, uncertainty, intervention provenance,
+termination, outcomes, evaluator identity and admission/rejection reasons.
+Keep raw evidence immutable; adapters normalize metadata without pretending
+different proof classes or action spaces are interchangeable.
 
-Gate: synchronized data lineage, frozen sim/real mixture identity, evaluator-
-owned simulation and physical verdicts, and no authority inferred from data
-collection alone.
+The agent selects acquisition methods by expected information gain, cost,
+safety and evidence quality. Prefer executable hypotheses and simulation;
+request additional viewpoints when geometry is uncertain; request human
+guidance when autonomous discovery is inefficient or the objective is
+ambiguous. Learned ACT/VLA/flow-matching policies may distill validated
+agent-generated or human trajectories; RL may refine contact-sensitive
+behavior. No particular learning method is mandatory. A separate evaluator
+owns reward/outcome verification and promotion; no self-certified success.
+
+Make active perception an optional runtime capability: an observer may
+request calibrated views, attach frame/pose covariance and provenance, and
+update the shared world estimate. Fiducials remain useful reference evidence,
+not a mandatory deployment input. Start with saved-image/replay fixtures;
+physical camera or robot movement requires separately granted authority.
+
+First proposed software slice: map existing episode/source-recorder,
+gateway, SkillBridge and Neon localization interfaces to the envelope; build
+fixture adapters for constructive simulation and existing teleop evidence,
+plus an abstention/additional-observation request. Keep physical execution
+disabled. Compare autonomous-only, demonstration-seeded and hybrid
+acquisition on identical frozen tasks and evaluation budgets. Track verified
+skill success/generalization, human intervention minutes per accepted skill,
+attempts, compute/wall time, resets, safety refusals and evidence completeness.
+
+Gate: schema and negative fixtures, immutable lineage, source-specific proof
+classes, no held-out leakage, independently evaluated outcomes, replayable
+rejections and no authority inferred from acquisition. This is a strategic
+roadmap proposal only: no campaign activation, hardware access, training,
+paid compute or policy promotion is authorized by this edit. The live role
+compiler and existing safety/physical prerequisites remain authoritative.
 
 ## Phase 5 — Gateway
 
