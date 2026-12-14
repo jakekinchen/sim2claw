@@ -7,7 +7,8 @@ Date: 2026-12-14 America/Chicago
 
 Gyroid should become a coherent agentic robotics workspace, not a collection
 of competing runtimes. The owner has directed consolidation, minimal agent
-interfaces, unified experience acquisition and local-first experimentation.
+interfaces, unified experience acquisition and local-first execution with
+frontier-assisted bootstrapping and progressive inference localization.
 This decision guides successor software work; it does not activate a campaign.
 The generated GOAL.md, live role compiler, frozen contracts, native evaluators
 and hardware authority remain authoritative within their scopes. In particular,
@@ -34,7 +35,7 @@ capabilities to a model; the internal registry can be richer.
 | Layer | Owns | Reuse first |
 | --- | --- | --- |
 | Studio / operator | Task intent, inspection, explicit controls, timeline | Studio and local workbench |
-| Task orchestration / provider | Semantic interpretation, uncertain grounding, goal decomposition, action selection, novel recovery | Existing task orchestrator and model adapter; local VLM adapter |
+| Task orchestration / provider | Semantic interpretation, uncertain grounding, goal decomposition, action selection, novel recovery | Codex/frontier agent harness initially; existing orchestrator/provider seam; qualified local VLM adapters later |
 | Agent-facing capability gateway | Discovery, per-client permission, schema validation, versioned invocation | Capability gateway and certified registry |
 | Managed execution | Preconditions, frames, planning, measured completion, scheduling, bounded recovery, fresh observations, cancellation, safe terminal state | Action harness lifecycle and domain primitives/planners |
 | Embodiment adapter / hardware boundary | Native commands, feedback, watchdogs and hardware-specific enforcement | Existing simulation adapters and reviewed physical gateway |
@@ -52,6 +53,39 @@ Preserve the existing compiler's evidence-gated escalation; its current
 panel-specific ladder is not a universal theorem about all tasks. The
 pick/place state machine likewise remains a domain implementation; do not
 require locomotion or button presses to traverse grasp/lift/place phases.
+
+## Intelligence strategy: frontier-assisted bootstrapping
+
+Local-first execution is not local-first inference. Initially use the existing
+Codex harness (cloud-hosted frontier reasoning), other explicitly authorized
+frontier providers where useful, and deterministic teachers to develop,
+discover, test and operate capabilities in the permitted environment. The
+agent interacts through the managed runtime; the simulator, native control
+loops, hardware safety boundary, evaluation and evidence storage stay local
+or at the edge. Cloud reasoning must never be a motor-control or safety-loop
+dependency. Reuse the existing harness; no mandatory new cloud provider,
+billing arrangement, routing layer or parallel execution path.
+
+Qualify local multimodal inference early, in parallel once the action and
+observation seam is clear. Local model availability, conversion, performance
+and parity are not prerequisites for runtime integration, capability
+discovery or initial acquisition. Compare local candidates with the frontier
+reference and classical baseline under comparable tasks, observations and
+authority; document any harness/compute differences. Use bounded local
+models for routine reasoning or high-volume simulation experience when
+independent evaluation shows acceptable task success, recovery, generality,
+latency and resource use for that workload. Keep frontier reasoning available
+for harder or novel problems; do not add automatic model routing until a
+measured need justifies it. Keep certified deterministic skills first when
+sufficient, regardless of where reasoning occurs.
+
+Collect provider/model and harness identity, decision inputs/outputs,
+requested and executed actions, costs and independent outcomes from the
+start so that early frontier-assisted work contributes reusable evidence.
+A cloud provider, subscription, or existing tool access is not additional
+authorization to transmit sensitive observations, use paid compute, access
+hardware or start an unattended campaign. Preserve existing data handling,
+budget, execution and evaluation boundaries.
 
 ## Execution and observation semantics
 
@@ -143,14 +177,17 @@ These are dependencies and proposed acceptance gates, not active task cards.
    observation, conflicting lease and refusal fixtures. No serial/camera/
    hardware I/O. Require matching trace identities and no silent action
    mutation. Keep existing tests and golden receipts intact.
-3. **Local inference canary (parallel once the contract is clear).** Reuse
-   the existing server-side provider seam. Qualify a single MLX-VLM backend
-   with saved images and structured actions; pin checkpoint, processor,
-   quantization, prompt/adapter and runtime versions. Compare deterministic
-   baseline, available unmodified base model and fine-tuned candidates
-   (Lento, Binh's Gemma if compatible/available); a frontier reference only
-   under existing budget authority. Keep interface and observations comparable;
-   separate model-native interface comparisons as explicit ablations.
+3. **Frontier-assisted baseline and parallel local inference canary.** Use
+   Codex through the existing harness for initial agentic development and
+   simulation trials within existing authority, recording a reproducible
+   frontier reference alongside deterministic baselines. Reuse the existing
+   provider seam to qualify a single MLX-VLM backend with saved images and
+   structured actions; pin checkpoint, processor, quantization, prompt/adapter
+   and runtime versions. Compare available base models and fine-tuned
+   candidates (Lento, Binh's Gemma if compatible/available) against those
+   references. Keep interface and observations comparable; separate model-
+   native interface comparisons as explicit ablations. This local canary is
+   non-blocking: it may fail or be deferred without blocking runtime work.
    Validate schema/action parity, grounding, memory peak, prefill/decode/
    perception latency, end-to-end task time and refusal/recovery. If conversion
    fails, retain the blocker and try a supported candidate rather than
@@ -166,10 +203,14 @@ These are dependencies and proposed acceptance gates, not active task cards.
    separate. Fixture adapters for constructive sim and historical teleop
    precede any acquisition run. No privileged teacher/evaluator state leaks
    into deployable VLM inputs.
-5. **Bounded local acquisition.** After software gates, propose a local
-   simulation campaign with constructive teachers, randomized scenarios and
-   recovery cases. Compare autonomous-only, demonstration-seeded and hybrid
-   methods on frozen equivalent tasks, budgets and independent evaluators.
+5. **Bounded experience acquisition; progressively localize inference.**
+   After the applicable software gates, propose a locally executed simulation
+   campaign with constructive teachers, Codex/frontier-assisted exploration,
+   randomized scenarios and recovery cases. Local inference is optional until
+   qualified for a given workload. Compare autonomous-only, demonstration-
+   seeded and hybrid methods on frozen equivalent tasks, budgets and
+   independent evaluators; measure provider cost and marginal local energy
+   separately. A local-inference canary is not a prerequisite for acquisition.
    Report task success/generalization, intervention minutes, decisions and
    tokens per successful task, compute/wall time, useful admitted episodes per
    compute-hour, energy when measured, and safety refusals. Count rejected
@@ -189,12 +230,14 @@ These are dependencies and proposed acceptance gates, not active task cards.
    no action rewriting in action-frozen studies. A policy cannot promote
    itself, and a new model must not invalidate a previously frozen experiment.
 
-## Local-first compute and interoperability
+## Local-first execution compute and interoperability
 
 The [shared workcell plan](../operations/SHARED_WORKCELL.md) already records an
 M3 Ultra / 96 GiB workstation at inspection time; recheck current available
 memory and competing jobs before selecting precision and concurrency. Prefer
-existing Mac inference and simulator resources. Record actual wall power
+existing Mac simulation, runtime and training resources for applicable jobs.
+Initially leverage authorized cloud frontier reasoning; shift inference to the
+Mac for independently qualified workloads. Record actual wall power
 where available; electricity is a marginal expense, not total cost, and
 throughput, memory, cooling, storage and workload contention matter.
 A future DGX Spark is an optional CUDA node for compatible inference/training

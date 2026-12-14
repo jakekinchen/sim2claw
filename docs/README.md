@@ -34,11 +34,13 @@ remain in place so citations and hashes retain their meaning.
 ## Forward Gyroid architecture (2026-12-14)
 
 - [Decision 0014: managed robotics execution](decisions/0014-managed-robotics-execution.md)
-  — shared execution semantics, runtime/capability ownership, local inference,
-  evidence acquisition and dependency-ordered integration gates. Includes
+  — shared execution semantics, runtime/capability ownership, frontier-assisted
+  bootstrapping, progressive inference localization, evidence acquisition and
+  dependency-ordered integration gates. Includes
   pinned branch sources for the December capability stack and action harness.
 - [Manual build plan](BUILD_PLAN.md) — revised Phase 4D (unified experience)
-  and Phase 5 (managed gateway convergence and local inference).
+  and Phase 5 (managed gateway convergence, Codex/frontier baseline and
+  non-blocking local inference qualification).
 
 These are successor planning documents, not active campaign cards or grants of
 authority. Existing implementation and historical proof remain scoped to
