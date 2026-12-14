@@ -134,11 +134,13 @@ No agent-managed sleeps to synchronize ordinary motion. An event-conditioned
 dwell is only appropriate when time is material to the task.
 
 Preserve G0--G7, the existing battery hardware decision, mechanical unknowns,
-and the separate repository ownership. Local VLM inference may later assist
-task-level choices through the same managed interface; it must not replace
-native control loops. Use the Mac first under a measured resource budget; a
-future CUDA node such as DGX Spark is optional and does not bypass the
-local-first or reference-evaluator rules. This note authorizes neither
+and the separate repository ownership. Codex/frontier reasoning is the
+initial agentic baseline; qualified local VLM inference may later assist
+task-level choices through the same managed interface. Neither replaces
+native control loops or becomes a safety dependency. Use the Mac first for
+execution, simulation and applicable training under a measured resource
+budget; a future CUDA node such as DGX Spark is optional and does not bypass
+the local-execution or reference-evaluator rules. This note authorizes neither
 physical service nor changes to the active MicroDuck training queue.
 
 ## Local compute first
@@ -174,7 +176,10 @@ CPU MuJoCo and distinguishes the newer MJX-Warp backend's tradeoffs.
 Benchmark any new backend against this actual workcell before adopting it.
 [MuJoCo MJX documentation](https://mujoco.readthedocs.io/en/stable/mjx.html).
 
-NVIDIA/Brev is the owner's last-resort inference/validation lane. Each use must
+NVIDIA/Brev rented GPU compute is the owner's last-resort local-compute
+fallback for inference/validation workloads that cannot run on the Mac. This
+is distinct from authorized cloud-hosted frontier reasoning via Codex. Each
+rented instance use must
 identify the unresolved local gate, exact inputs/checkpoint and cases, maximum
 duration/cost, instance identity, retained outputs and stop/delete condition.
 It must not become an unbounded default training lane. Stop or delete the

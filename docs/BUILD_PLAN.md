@@ -9,7 +9,10 @@ implementation from `sim2claw-imported-archive`.
 proposed common execution boundary and dependency order for future Gyroid
 integration. It reconciles the December capability stack, action harness,
 Neon qualification, Studio orchestration and experience acquisition without
-creating a parallel robotics stack. It is a roadmap, not a new live campaign.
+creating a parallel robotics stack. Bootstrap agentic reasoning using Codex
+and authorized frontier inference, execute locally, and qualify cheaper local
+inference progressively without blocking the runtime. It is a roadmap, not
+a new live campaign.
 The July implementation state and frozen research claims below remain
 historical evidence; the live manifest and role compiler govern execution.
 
@@ -141,7 +144,8 @@ experiments as historical evidence; the earlier 10–20 demonstration /
 500–2,000 episode recipe is a comparison baseline, not a required quota.
 
 Use a common versioned experience envelope across constructive simulation
-teachers, motion planning, simulated exploration/RL, authorized physical
+teachers, Codex/frontier-assisted exploration, qualified local model trials,
+motion planning, simulated exploration/RL, authorized physical
 practice, retrieved or egocentric demonstrations, and operator teleoperation.
 Code-as-policy is an optional experimental teacher, not a parallel runtime. Record
 task and embodiment identity, source type, observation/action timestamps and
@@ -180,6 +184,8 @@ skill success/generalization, human intervention minutes per accepted skill,
 attempts, compute/wall time, resets, safety refusals and evidence completeness.
 For model-driven acquisition also track decisions/tokens per successful task,
 verified useful episodes per compute-hour and, when measured, per kWh.
+Record frontier/harness identity and provider cost separately from local
+execution resources; local inference qualification is not an acquisition gate.
 
 Gate: schema and negative fixtures, immutable lineage, source-specific proof
 classes, no held-out leakage, independently evaluated outcomes, replayable
@@ -207,20 +213,31 @@ cancellation and duplicate requests. Independent consequence evaluators and
 proof classes remain unchanged. This is an integration gate, not a new
 universal joint ABI or a requirement to rewrite either domain runner.
 
-### Phase 5A — Local embodied inference (parallel, software only)
+### Phase 5A — Frontier bootstrapping and progressive inference localization
 
-Qualify one local vision-language inference adapter on the existing Mac
-before adding routing or compute infrastructure. Use pinned model and
-quantization identities, structured output validation, bounded context,
-cancellation, memory and latency telemetry. Compare with classical baselines,
-base checkpoints and a separately budgeted frontier reference when authorized;
-candidate Lento and Gemma checkpoints are experiments, not dependencies.
-Measure useful verified work per compute-hour and costs, not just token rate.
-See Decision 0014 for the experiment and promotion boundaries.
+Use the existing Codex harness and authorized frontier inference initially for
+agentic development, discovery and bounded simulation trials. Keep the
+runtime, safety, native control loops, simulation and evaluation local or at
+the edge. Preserve deterministic and certified execution wherever sufficient;
+record model/harness identity, decisions, measured outcomes and costs.
 
-Gate: a saved-observation replay and bounded simulation run return compatible
-outcomes and fail closed on malformed actions or unavailable models. No
-physical authority, paid compute, training or policy-quality claim follows
+Qualify one local vision-language inference adapter on the existing Mac in
+parallel once the common action/observation seam is clear. Reuse the existing
+provider interface; use pinned model and quantization identities, structured
+output validation, bounded context, cancellation, memory and latency
+telemetry. Compare available base and fine-tuned checkpoints with classical
+baselines and the authorized frontier reference; Lento and Gemma are
+experiments, not dependencies. Migrate individual workloads only when
+independent evaluation demonstrates sufficient reliability, generality and
+efficiency. Do not introduce routing or new compute infrastructure without a
+measured need. Track useful verified work per compute-hour and costs, not just
+token rate. See Decision 0014 for the experiment and promotion boundaries.
+
+Local-provider gate: a saved-observation replay and bounded simulation run
+return compatible outcomes and fail closed on malformed actions or unavailable
+models. This gate applies to local-provider adoption, not to runtime
+development, initial frontier-assisted operation or experience acquisition.
+No physical authority, paid compute, training or policy-quality claim follows
 from transport or inference compatibility alone.
 
 ## Phase 6 — Physical prerequisites

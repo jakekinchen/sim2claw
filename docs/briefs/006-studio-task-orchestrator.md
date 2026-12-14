@@ -22,8 +22,10 @@ rather than silently substitute another model.
 The completed B--G experiment below retains its original exact provider,
 ACT-only allowlist, evaluator and receipt bindings. Future work follows
 [Decision 0014](../decisions/0014-managed-robotics-execution.md): extend the
-existing server-side model adapter to interchangeable local/cloud providers
-and use a task-filtered view of the existing certified capability registry,
+existing orchestration/provider seam, initially using the Codex/frontier
+harness within existing authority; qualify interchangeable local providers in
+parallel without blocking runtime work. Use a task-filtered view of the
+existing certified capability registry,
 rather than build another registry or retain an ACT-only production interface.
 The orchestrator proposes a structured action; the managed runtime validates,
 executes, observes and verifies it before the next conflicting action.
