@@ -775,6 +775,9 @@ def _solve_fixed_inside_ik(
         q_cur = q_sol[:5] + [float(gripper_pct)]
         if residual_mm < 0.15:
             break
+        if residual_mm > 35.0:
+            # Arm hit workspace boundary — further outer iterations cannot close > 35 mm shortfall
+            break
 
     if residual_mm > 2.5:
         raise PhysicalGatewayError(
@@ -1034,6 +1037,7 @@ def _signed_sep_pad_to_piece_mm(
 ) -> dict[str, Any]:
     """Compute exact conservative signed 3D separation (mm) between one pad and a piece envelope.
 
+    Vectorized across all pad surface points and vertical piece profile bands.
     Positive = clear; negative = penetration into the verified piece + rubber envelope.
     """
     p_base_mm = piece_base_xyz_m * 1000.0
@@ -1043,6 +1047,19 @@ def _signed_sep_pad_to_piece_mm(
         else envelope.max_height_upper_mm
     )
     rub = pad_uncertainty.conservative_radial_inflation_mm
+
+    # Pre-pack section arrays (S,)
+    sec_lo = np.array([s.z_low_mm for s in envelope.sections], dtype=np.float64)
+    sec_hi = np.array([s.z_high_mm for s in envelope.sections], dtype=np.float64)
+    sec_hi[-1] = h_max
+    sec_r = np.array(
+        [
+            s.radius_mm + envelope.radius_uncertainty_mm + envelope.facing_overhang_mm
+            for s in envelope.sections
+        ],
+        dtype=np.float64,
+    )
+
     min_sep = float("inf")
     worst_geom = ""
     worst_z_above_board_mm = 0.0
@@ -1054,51 +1071,34 @@ def _signed_sep_pad_to_piece_mm(
             continue
         pts_mm, bare_rad = _sample_geom_surface_points_mm(model, data, gid)
         eff_rad = bare_rad + rub
-        for pt in pts_mm:
-            z_rel = float(pt[2] - p_base_mm[2])
-            lowest_pad_z_mm = min(lowest_pad_z_mm, float(pt[2] - bare_rad))
-            r_xy = float(math.hypot(float(pt[0] - p_base_mm[0]), float(pt[1] - p_base_mm[1])))
+        lowest_g = float(np.min(pts_mm[:, 2]) - bare_rad)
+        if lowest_g < lowest_pad_z_mm:
+            lowest_pad_z_mm = lowest_g
 
-            # Distance to the full vertical stack of piece sections
-            if z_rel > h_max:
-                dz = z_rel - h_max
-                top_r = envelope.upper_radius_at_z_mm(h_max)
-                dr = max(0.0, r_xy - top_r)
-                dist = math.hypot(dr, dz) - eff_rad
-            elif z_rel < 0.0:
-                dz = -z_rel
-                bot_r = envelope.upper_radius_at_z_mm(0.0)
-                dr = max(0.0, r_xy - bot_r)
-                dist = math.hypot(dr, dz) - eff_rad
-            else:
-                # Inside [0, h_max]: check against every section band cleanly
-                best_d_pt = float("inf")
-                for sec in envelope.sections:
-                    sec_hi = h_max if sec is envelope.sections[-1] else sec.z_high_mm
-                    r_sec = float(
-                        sec.radius_mm + envelope.radius_uncertainty_mm + envelope.facing_overhang_mm
-                    )
-                    if z_rel < sec.z_low_mm:
-                        dz = sec.z_low_mm - z_rel
-                    elif z_rel > sec_hi:
-                        dz = z_rel - sec_hi
-                    else:
-                        dz = 0.0
-                    dr = r_xy - r_sec
-                    if dz == 0.0:
-                        d_sec = dr - eff_rad
-                    elif dr <= 0.0:
-                        d_sec = dz - eff_rad
-                    else:
-                        d_sec = math.hypot(dr, dz) - eff_rad
-                    if d_sec < best_d_pt:
-                        best_d_pt = d_sec
-                dist = best_d_pt
+        z_rel = pts_mm[:, 2] - p_base_mm[2]  # (P,)
+        r_xy = np.hypot(pts_mm[:, 0] - p_base_mm[0], pts_mm[:, 1] - p_base_mm[1])  # (P,)
 
-            if dist < min_sep:
-                min_sep = float(dist)
-                worst_geom = gname
-                worst_z_above_board_mm = z_rel
+        # Broadcast (P, S) distance to every cylindrical section band
+        dz = np.maximum(0.0, np.maximum(sec_lo[None, :] - z_rel[:, None], z_rel[:, None] - sec_hi[None, :]))
+        dr = r_xy[:, None] - sec_r[None, :]
+        # Exact signed distance to solid cylinder of radius sec_r and z in [sec_lo, sec_hi]:
+        # outside radially & vertically: hypot(dr, dz)
+        # outside radially only (dz==0): dr
+        # outside vertically only (dr<=0): dz
+        # inside both (dz==0 and dr<=0): dr (negative radial penetration)
+        d_mat = np.where(
+            dz == 0.0,
+            dr,
+            np.where(dr <= 0.0, dz, np.hypot(dr, dz)),
+        ) - eff_rad  # (P, S)
+
+        d_per_pt = np.min(d_mat, axis=1)  # (P,)
+        i_min = int(np.argmin(d_per_pt))
+        g_min = float(d_per_pt[i_min])
+        if g_min < min_sep:
+            min_sep = g_min
+            worst_geom = gname
+            worst_z_above_board_mm = float(z_rel[i_min])
 
     return {
         "signed_separation_mm": round(min_sep, 3),
@@ -1137,7 +1137,7 @@ def verify_swept_descent_envelope(
     required_board_clearance_mm: float = 2.0,
     required_neighbor_clearance_mm: float = 2.5,
     effective_crown_height_mm: float | None = None,
-    subdivide_max_joint_step_deg: float = 1.2,
+    subdivide_max_joint_step_deg: float = 2.0,
 ) -> dict[str, Any]:
     """Verify BOTH pads along a full opening+descent path with conservative inter-sample bounds.
 

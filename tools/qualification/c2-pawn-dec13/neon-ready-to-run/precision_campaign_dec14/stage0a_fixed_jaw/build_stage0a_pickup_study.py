@@ -94,7 +94,7 @@ def _audit_runs_11_13_vision_heights(
         else {}
     )
     astra_by_src = {
-        str(r.get("source")): r for r in astra_replay.get("runs", [])
+        str(r.get("src")): r for r in astra_replay.get("trials", [])
     }
 
     runs_out: dict[str, Any] = {}
@@ -169,7 +169,7 @@ def _audit_runs_11_13_vision_heights(
         duplicate_side_match = len(uv833_seen) != len(set(uv833_seen))
 
         astra_row = astra_by_src.get(src_sq, {})
-        reported_h = astra_row.get("reported_vision_height_mm")
+        reported_h = astra_row.get("vision_height_mm")
         floor_check = resolve_piece_envelope_with_vision(
             pawn_env, vision_est_height_mm=reported_h
         )
@@ -369,39 +369,44 @@ def _screen_source_square(
             "final_grasp_fixed_gap_sens_mm": swept_sens["final_grasp_fixed_gap_mm"],
         }
 
-    # Smallest supported fixed-pad gap under BOTH regimes (Cartesian + row aligned)
-    gap_cur = select_smallest_supported_fixed_gap(
-        kin,
-        p_base,
-        env,
-        bf,
-        candidate_gaps_mm=(2.0, 3.0, 4.0, 5.0, 6.0, 7.5, 9.0),
-        candidate_open_grips_pct=(26.0, 30.0, 35.0) if piece_type == "pawn" else (30.0, 35.0, 40.0),
-        uncertainty_bound_mm=5.0,
-        board_z_uncertainty_mm=3.5,
-        path_mode="cartesian",
-        align_edge_to_row=True,
-        pad_uncertainty=pad_unmeas,
-        start_deg=REST_START_DEG,
-        route=kin.route,
-    )
-    gap_sens = select_smallest_supported_fixed_gap(
-        kin,
-        p_base,
-        env,
-        bf,
-        candidate_gaps_mm=(1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.5, 8.0),
-        candidate_open_grips_pct=(24.0, 26.0, 28.0, 32.0) if piece_type == "pawn" else (28.0, 32.0, 36.0),
-        uncertainty_bound_mm=2.0,
-        board_z_uncertainty_mm=1.0,
-        path_mode="cartesian",
-        align_edge_to_row=True,
-        pad_uncertainty=pad_post_sens,
-        start_deg=REST_START_DEG,
-        route=kin.route,
-    )
-
     c3 = strategies["cand3_fixed_pad_row_aligned_cartesian"]
+    if c3.get("feasible"):
+        # Smallest supported fixed-pad gap under BOTH regimes (Cartesian + row aligned)
+        gap_cur = select_smallest_supported_fixed_gap(
+            kin,
+            p_base,
+            env,
+            bf,
+            candidate_gaps_mm=(2.0, 3.0, 4.0, 5.0, 6.0, 7.5, 9.0),
+            candidate_open_grips_pct=(26.0, 30.0, 35.0) if piece_type == "pawn" else (30.0, 35.0, 40.0),
+            uncertainty_bound_mm=5.0,
+            board_z_uncertainty_mm=3.5,
+            path_mode="cartesian",
+            align_edge_to_row=True,
+            pad_uncertainty=pad_unmeas,
+            start_deg=REST_START_DEG,
+            route=kin.route,
+        )
+        gap_sens = select_smallest_supported_fixed_gap(
+            kin,
+            p_base,
+            env,
+            bf,
+            candidate_gaps_mm=(1.5, 2.0, 2.5, 3.0, 3.5, 4.0, 5.0, 6.5, 8.0),
+            candidate_open_grips_pct=(24.0, 26.0, 28.0, 32.0) if piece_type == "pawn" else (28.0, 32.0, 36.0),
+            uncertainty_bound_mm=2.0,
+            board_z_uncertainty_mm=1.0,
+            path_mode="cartesian",
+            align_edge_to_row=True,
+            pad_uncertainty=pad_post_sens,
+            start_deg=REST_START_DEG,
+            route=kin.route,
+        )
+    else:
+        refusal = f"cand3_infeasible: {c3.get('refusal_reason')}"
+        gap_cur = {"feasible": False, "selected": None, "refusal_reason": refusal}
+        gap_sens = {"feasible": False, "selected": None, "refusal_reason": refusal}
+
     supported_kin_and_vis = bool(
         c3.get("feasible") and c3.get("fixed_side_toward_robot") and vis["dual_visible"]
     )
@@ -496,7 +501,8 @@ def main() -> None:
             ordered_squares.append(s)
 
     pawn_screening: dict[str, Any] = {}
-    for sq in ordered_squares:
+    for idx_sq, sq in enumerate(ordered_squares, start=1):
+        print(f"  screening pawn {idx_sq}/{len(ordered_squares)}: {sq} ...", flush=True)
         pawn_screening[sq] = _screen_source_square(kin, cal, bf, sq, piece_type="pawn")
 
     # Multi-piece screening on key sources (central + far)
@@ -510,6 +516,7 @@ def main() -> None:
         ("C4", "rook", None),
         ("B2", "bishop", None),
     ):
+        print(f"  screening {ptype} at {sq} (facing={facing}) ...", flush=True)
         multipiece_screening.append(
             _screen_source_square(kin, cal, bf, sq, piece_type=ptype, facing=facing)
         )
