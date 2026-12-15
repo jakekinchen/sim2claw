@@ -33,14 +33,16 @@ remain in place so citations and hashes retain their meaning.
 
 ## Forward Gyroid architecture (2026-12-14)
 
-- [Decision 0014: managed robotics execution](decisions/0014-managed-robotics-execution.md)
-  — shared execution semantics, runtime/capability ownership, frontier-assisted
-  bootstrapping, progressive inference localization, evidence acquisition and
-  dependency-ordered integration gates. Includes
-  pinned branch sources for the December capability stack and action harness.
-- [Manual build plan](BUILD_PLAN.md) — revised Phase 4D (unified experience)
-  and Phase 5 (managed gateway convergence, Codex/frontier baseline and
-  non-blocking local inference qualification).
+- [Decision 0014](decisions/0014-managed-robotics-execution.md) defines one
+  managed runtime for [unfamiliar workspaces](decisions/0014-managed-robotics-execution.md#starting-in-an-unfamiliar-workspace),
+  bounded primitives, optional skills and independently verified handoffs.
+- The [first product benchmark](BUILD_PLAN.md#first-product-benchmark)
+  tests one-request composition with Codex in simulation, then measures
+  whether improved skills transfer to other models. Local inference
+  qualification proceeds in parallel.
+- [Studio](briefs/006-studio-task-orchestrator.md) and the
+  [shared workcell](operations/SHARED_WORKCELL.md) apply those boundaries
+  to operator interaction and coordination between robots.
 
 These are successor planning documents, not active campaign cards or grants of
 authority. Existing implementation and historical proof remain scoped to

@@ -1,7 +1,12 @@
 # Decision 0014: Managed robotics execution and intelligence substitutability
 
-Status: proposed for owner review; documentation-only strategic direction
-Date: 2026-12-14 America/Chicago
+**Proposed for owner review** · 2026-12-14 America/Chicago · Planning only
+
+Gyroid should be useful in a workspace where it has **zero task skills**.
+Give the agent bounded ways to observe, measure and try a method. As evidence
+accumulates, let it delegate more of the job. The first product test is
+whether one ordinary request can combine existing abilities in a way that
+was never rehearsed, with the intended result independently verified.
 
 ## Context and scope
 
@@ -25,18 +30,18 @@ the default. Neither checkpoint nor its portability is assumed verified.
 
 ## Decision
 
-One canonical execution semantics, not necessarily one process, transport,
-language, simulator or actuator ABI. Intelligence providers, operator clients
-and policy backends are substitutable; the runtime owns deterministic execution
-and safety. Keep native high-frequency policy/control loops out of the
-reasoning loop. Expose only the necessary, embodiment- and task-relevant
-capabilities to a model; the internal registry can be richer.
+Use a single execution contract across providers, clients and policy
+backends. Keep high-frequency feedback and enforcement local. The agent can
+select a bounded primitive, compose several, or invoke a qualified routine
+through the same runtime. Neither certification nor a more capable model
+expands the permitted action space.
 
 | Layer | Owns | Reuse first |
 | --- | --- | --- |
 | Studio / operator | Task intent, inspection, explicit controls, timeline | Studio and local workbench |
 | Task orchestration / provider | Semantic interpretation, uncertain grounding, goal decomposition, action selection, novel recovery | Codex/frontier agent harness initially; existing orchestrator/provider seam; qualified local VLM adapters later |
-| Agent-facing capability gateway | Discovery, per-client permission, schema validation, versioned invocation | Capability gateway and certified registry |
+| Agent-facing capability gateway | Expose permitted primitives and optional routines, check caller scope and schema, bind versions | Existing gateway, adapter capabilities and certified registry |
+| Workspace estimates | Frames, calibration, timing, object hypotheses, uncertainty, validity and scope of supporting evidence | Existing observation contracts, calibration records, WorldBundle and episode references |
 | Managed execution | Preconditions, frames, planning, measured completion, scheduling, bounded recovery, fresh observations, cancellation, safe terminal state | Action harness lifecycle and domain primitives/planners |
 | Embodiment adapter / hardware boundary | Native commands, feedback, watchdogs and hardware-specific enforcement | Existing simulation adapters and reviewed physical gateway |
 | Evidence and learning | Trace lineage, independent admission/certification, twin qualification and data derivation | Source episodes, action receipts, SAIL/ClawLoop and compiler/evaluator |
@@ -46,13 +51,89 @@ different trust boundaries. Never let a model, ROS device, MCP client,
 planner or code interpreter bypass the physical gateway. Simulation permission,
 read-only perception, certification and physical task authority are distinct.
 
-Prefer classical or already certified behaviors where they meet a frozen task
-gate. Use model reasoning, learned policies or RL when a demonstrated gap
-justifies them, not to replace deterministic functionality that already works.
+For a known job, prefer the simplest independently qualified behavior that
+meets the task gate. For a new job, try binding different parameters and
+composing existing behaviors before adding a skill or training a policy.
 Preserve the existing compiler's evidence-gated escalation; its current
 panel-specific ladder is not a universal theorem about all tasks. The
 pick/place state machine likewise remains a domain implementation; do not
 require locomotion or button presses to traverse grasp/lift/place phases.
+
+## Starting in an unfamiliar workspace
+
+Commission only what the requested job needs. Reuse valid evidence on a
+return visit. A missing skill should lead to measurement or a bounded
+experiment if permitted. A missing permission or an unknown safe operating
+region must never trigger exploratory motion.
+
+| Question | Action through the same runtime | Evidence needed to proceed |
+| --- | --- | --- |
+| What can I observe here? | Inspect the adapter's declared sensors, controlled axes, available views, tool, frames, limits and permissions. Start with available passive observations. | A time-aligned view with uncertainty, occlusions and unknown regions marked. With no admissible view, request specific missing evidence or stop. |
+| Where can I move? | Register the relevant workspace and check calibration on independent landmarks. An active viewpoint change is a motion request, allowed only inside an already established envelope. | Frame transforms, residuals and a bounded usable region. A missing world transform cannot justify a motion that depends on that transform. |
+| How does this robot respond? | Where needed, compare permitted contact-free test motions with measured response. Estimate only identifiable quantities such as latency, tracking error or repeatability. | Validate predictions on separate motions. Keep weakly identified parameters unknown and reduce scope or stop if they matter to this task. |
+| How does this object behave? | Where contact is separately permitted, compare bounded methods on suitable test objects. Vary one factor such as approach direction under matched starting conditions. | Record attempts, misses, slip, displacement, retention, release, uncertainty, resets and effort. Check the result on a fresh case before relying on a method. |
+
+For example, compare two approaches to the same part on matched development
+layouts. Estimate how often each method completes the transfer and leaves
+the part usable for the next step. Include failed attempts, elapsed time,
+resets and operator help. A quick pickup that prevents the next operation
+fails the sequence. Stop probing once the evidence supports a method for
+this job or the budget is spent. If neither method qualifies, report the
+remaining uncertainty. A handling estimate can guide the next choice
+without becoming a certified skill.
+
+Attach estimates to the relevant robot, tool, sensor, object class, frame
+and workspace revisions with their evidence and range of validity. A
+camera bump invalidates dependent geometry and queued targets. A gripper
+change invalidates affected contact assumptions. Invalidate affected
+handoffs and recheck only the missing dependencies before resuming.
+Changing a method, issuing a retry or switching models cannot reset the
+shared time, motion, contact, intervention or compute budget.
+
+Start with deliberately unfamiliar **simulation** fixtures. A proposed
+probe states the unknown, observable result that would change the decision,
+limits, stop condition and disposition if interrupted. Decline a probe whose
+outcome cannot distinguish the alternatives or whose reset or safe stop is
+unsupported. Reuse [staged identification](0010-recorded-action-replay-and-staged-sysid.md)
+for fitting and validation where applicable. Workspace readiness is specific
+to the job and evidence class. It grants no physical access.
+
+## Choosing how much to delegate
+
+Expose a small, relevant set of supported observations, trajectory previews,
+bounded pose changes and gripper requests even with an empty task registry.
+Apply the same authorization, collision and feasibility checks, leases,
+timeouts, cancellation and receipts at every level. Separate what the
+provider **sees** from what the runtime **permits**. A primitive-only view
+must remain testable even after a library exists.
+
+For each reusable skill, declare parameters and ranges, observable entry
+conditions, effects and protected invariants, evidence required on exit,
+failure reasons, retry limits and safe interruption points. On an uncertain
+grasp, return the observed change, uncertainty and available next checks
+before another discretionary attempt. Record every internal attempt.
+Automatic protective responses remain local and immediate. A routine must
+yield at a safe boundary before the agent changes strategy. Never leave
+control or a held object dependent on a network reply.
+
+At each handoff, check the actual result against the next step's entry
+conditions. Preserve identity and the original goal across re-observation.
+If a condition no longer holds, reacquire evidence, recover within scope
+or stop. A completed movement, a verified subgoal and a verified whole job
+are three different outcomes. Qualify transitions on preceding stages'
+actual endpoints and full sequences without resets. Use [Decision 0009](0009-pawn-bidirectional-composability-evaluation.md)
+as an endpoint diagnostic only. Keep geometry and thresholds specific to
+each task and workcell.
+
+[Apple AMP §2D.2](https://arxiv.org/html/2611.09892v4#S2.SS4.SSS2)
+found that adding optional pick/place routines hurt the four strongest
+models in its comparison even though direct control remained available.
+[Figure 4M](https://arxiv.org/html/2611.09892v4#S2.SS3) separately found
+benefits from inheriting another model's experience. Test assistance and
+experience transfer independently. Neither result prescribes a permanent
+interface for a model tier. [Experience-time Scaling, Figure 13](https://experience-time-scaling.github.io/#where-the-gains-from-rl-come-from)
+motivates whole-job practice after isolated rehearsal. These are external
+results. Gyroid needs its own qualification evidence.
 
 ## Intelligence strategy: frontier-assisted bootstrapping
 
@@ -76,8 +157,8 @@ models for routine reasoning or high-volume simulation experience when
 independent evaluation shows acceptable task success, recovery, generality,
 latency and resource use for that workload. Keep frontier reasoning available
 for harder or novel problems; do not add automatic model routing until a
-measured need justifies it. Keep certified deterministic skills first when
-sufficient, regardless of where reasoning occurs.
+measured need justifies it. Select the level of delegation by observed
+workload results, regardless of where reasoning occurs.
 
 Collect provider/model and harness identity, decision inputs/outputs,
 requested and executed actions, costs and independent outcomes from the
@@ -129,6 +210,43 @@ demonstrated need. Existing reviewed bounded agent programs may remain
 compiler/acquisition backends; their constraints do not constitute a
 general-purpose sandbox and they acquire no physical authority.
 
+### Two independent checks for simulator dependence
+
+The simulator owns dynamics and sensor synthesis. At decision time, the
+agent **and every execution branch** may consume only the declared sensor
+stream, measured state, public calibration, authorized goal and their
+observable derivatives. Include capture, arrival and decision times,
+uncertainty and missing measurements. Native feedback can be faster than
+the agent's view. The information must still exist on the target device.
+
+1. **Observation check.** Construct the decision view from an allowlist,
+   including nested history, identifiers, paths, status and error messages.
+   Keep hidden fixture labels, true object identities and poses, exact
+   simulator contacts and evaluation results out of the view. Exercise real
+   serialization, including failures and retries. Use opaque case IDs.
+2. **Execution check.** Restrict planning, grasp detection, carry, recovery
+   and completion to observable inputs. With identical sensor streams,
+   goals and controller state, changing only private labels or scoring data
+   must leave actions and branches unchanged. Then vary the sensor evidence
+   for a miss or slip and require appropriate correction or abstention.
+   Test closed-loop motion as well as recorded decisions.
+
+Separate privileged simulation setup, resets, constructive teachers and the
+independent evaluator from the deployable path. Retain private truth for
+scoring and audit. A privileged demonstration can inform development only
+with explicit lineage and independent admission. Its success cannot
+qualify an observable controller. Development feedback may guide the next
+revision between rounds. Keep hidden validation traces out of that loop.
+
+**Why both checks matter.** In the separate Gyroid checkout at `d3f3fc4`,
+the executor forwards execution metrics into history, and the chess
+routine consults simulated pawn height before transport. In the v4 saved
+simulation review, all 243 proposed action kinds and parameters matched
+without history. This leaves the motion routine untested under observable
+feedback. A separate selector probe changed the proposed source correctly
+in 31/31 discriminating scenes by reordering eligible squares. No alternate
+move was executed. Keep those cases as development diagnostics only.
+
 ## Integration with existing work (pinned review inputs)
 
 These are branch snapshots, not claims about what is merged or locally running.
@@ -177,23 +295,7 @@ These are dependencies and proposed acceptance gates, not active task cards.
    observation, conflicting lease and refusal fixtures. No serial/camera/
    hardware I/O. Require matching trace identities and no silent action
    mutation. Keep existing tests and golden receipts intact.
-3. **Frontier-assisted baseline and parallel local inference canary.** Use
-   Codex through the existing harness for initial agentic development and
-   simulation trials within existing authority, recording a reproducible
-   frontier reference alongside deterministic baselines. Reuse the existing
-   provider seam to qualify a single MLX-VLM backend with saved images and
-   structured actions; pin checkpoint, processor, quantization, prompt/adapter
-   and runtime versions. Compare available base models and fine-tuned
-   candidates (Lento, Binh's Gemma if compatible/available) against those
-   references. Keep interface and observations comparable; separate model-
-   native interface comparisons as explicit ablations. This local canary is
-   non-blocking: it may fail or be deferred without blocking runtime work.
-   Validate schema/action parity, grounding, memory peak, prefill/decode/
-   perception latency, end-to-end task time and refusal/recovery. If conversion
-   fails, retain the blocker and try a supported candidate rather than
-   reimplementing NVIDIA serving infrastructure. No inference speed or
-   checkpoint compatibility claim before measurement.
-4. **Experience envelope and replay.** Map existing source episodes, action
+3. **Experience envelope and replay.** Map existing source episodes, action
    receipts, gateway records and native adapters to a small versioned index
    of immutable evidence; add only missing decision-level fields. Include
    source, policy/model/interface/runtime identity, task/scene/embodiment,
@@ -201,9 +303,21 @@ These are dependencies and proposed acceptance gates, not active task cards.
    interventions, termination, evaluator and admission outcome. Preserve
    rejected and failed traces; keep proof classes and train/held-out identities
    separate. Fixture adapters for constructive sim and historical teleop
-   precede any acquisition run. No privileged teacher/evaluator state leaks
-   into deployable VLM inputs.
-5. **Bounded experience acquisition; progressively localize inference.**
+   precede any acquisition run. Pass both simulator-dependence checks
+   before counting a result as evidence for deployment-compatible practice.
+4. **First product benchmark.** Demonstrate commissioning in an unfamiliar
+   simulated workspace with no task routines, then explicit parameter
+   binding and a Codex-driven composition on fresh cases. Compare against
+   deterministic execution. Test handoffs from the first sequence onward.
+   Freeze the benchmark before improving the library. See the
+   [build plan](../BUILD_PLAN.md#first-product-benchmark) for controls.
+   In parallel, once the interface is stable, try one MLX-VLM adapter on
+   saved observations and bounded simulation. Pin the model, processor,
+   quantization, prompt, adapter and runtime. Record grounding, action
+   parity, memory, perception and inference latency, recovery and total
+   time. If conversion fails, record the blocker and try a supported
+   candidate. This canary never blocks the frontier baseline.
+5. **Bounded practice and measured transfer.**
    After the applicable software gates, propose a locally executed simulation
    campaign with constructive teachers, Codex/frontier-assisted exploration,
    randomized scenarios and recovery cases. Local inference is optional until
@@ -216,13 +330,27 @@ These are dependencies and proposed acceptance gates, not active task cards.
    compute-hour, energy when measured, and safety refusals. Count rejected
    episodes too; do not optimize raw volume. Use existing workers, receipts
    and explicit resource ceilings. Teleoperation is optional, not mandatory.
+   Keep the executing library fixed within a round. An improvement agent
+   may compare development traces, branch simulator checkpoints, and
+   propose changes to code, parameters or concise usage notes. Validate
+   from ordinary starts after targeted practice. The independent compiler
+   and evaluator decide promotion and rollback eligibility.
+
+   Measure each proposed addition against the prior version on paired
+   unseen combinations, including regressions, cost and human effort.
+   Consolidate overlapping routines, retain job-specific improvements as
+   scoped recipes, replace dominated versions and retire stale entries
+   from discovery. Preserve old receipts, version bindings and rollback
+   history. Recheck dependent compositions before advertising them.
+   Compare the same frozen versions across providers before claiming
+   that cheaper models inherited an improvement.
 6. **Physical qualification (independent).** Continue Neon and native safety/
    fidelity work without model-driven motion authority. Require exact hardware
    and calibration identity, independent readiness and supported startup/
    release evidence, shadow checks, reviewed gateway and separately authorized
    bounded canary. Never infer readiness from a simulated episode or a local
    model benchmark. Keep existing stops, thresholds and frozen gates.
-7. **Learning only for a measured gap.** Reuse the existing capability
+7. **Weight training only for a measured gap.** Reuse the existing capability
    compiler, source adapters and separate CPU/fp32 evaluator. Try constructive
    or verified skills first and supervised imitation before RL when suitable.
    Train/fine-tune only with approved data, a held-out split, a named deficiency

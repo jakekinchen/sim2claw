@@ -133,6 +133,16 @@ service invocation only after its own evaluator and interlock are satisfied.
 No agent-managed sleeps to synchronize ordinary motion. An event-conditioned
 dwell is only appropriate when time is material to the task.
 
+On first use, [establish the relevant workspace evidence](../decisions/0014-managed-robotics-execution.md#starting-in-an-unfamiliar-workspace)
+for each actor and the shared fixture. A proven arm frame says nothing
+about the duck's pose or stability. Recheck docking and protected regions
+from current observations immediately before dispatch and at the next
+handoff. If the duck shifts or the frame binding expires, invalidate
+dependent targets, let the native owner reach its safe disposition and
+require fresh evidence before continuing. Test this case in simulation
+without resetting either actor between stages. Neither a task routine
+nor a bounded primitive may skip an interlock.
+
 Preserve G0--G7, the existing battery hardware decision, mechanical unknowns,
 and the separate repository ownership. Codex/frontier reasoning is the
 initial agentic baseline; qualified local VLM inference may later assist
