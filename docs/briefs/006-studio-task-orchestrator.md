@@ -21,18 +21,29 @@ rather than silently substitute another model.
 
 The completed B--G experiment below retains its original exact provider,
 ACT-only allowlist, evaluator and receipt bindings. Future work follows
-[Decision 0014](../decisions/0014-managed-robotics-execution.md): extend the
-existing orchestration/provider seam, initially using the Codex/frontier
-harness within existing authority; qualify interchangeable local providers in
-parallel without blocking runtime work. Use a task-filtered view of the
-existing certified capability registry,
-rather than build another registry or retain an ACT-only production interface.
-The orchestrator proposes a structured action; the managed runtime validates,
-executes, observes and verifies it before the next conflicting action.
-Completion events can wake the orchestrator; it need not guess motor-settling
-times or poll for each action. Preserve observe-only, simulation, shadow and
-separately authorized physical modes. Start with offline/simulation contracts;
-this note neither changes the historical experiment nor promotes a skill.
+[Decision 0014](../decisions/0014-managed-robotics-execution.md) through
+the existing provider interface. Start with Codex in permitted simulation
+and qualify local providers in parallel.
+
+- Accept an outcome in plain language. Resolve selectors, destinations,
+  ordering and protected objects against current observations. If multiple
+  interpretations would change the result, ask one focused question.
+  Never silently substitute a supported goal.
+- In an unfamiliar workspace, show what is known, what needs checking and
+  which bounded observations or probes are permitted. Reuse valid setup
+  evidence. Never make users pick a controller or supply motor timings.
+- Offer task-relevant primitives even when no task skill exists. Optionally
+  expose certified routines through the same gateway. On a failed step,
+  surface the observed result and safe options before discretionary retry.
+  For example, “C3 is occupied. I left the pieces in place.”
+- The runtime checks each request, owns settling and sends completion or
+  interruption events. Distinguish progress, uncertainty, refusal and
+  verified task completion. Log operator corrections and setup time for the
+  [composition benchmark](../BUILD_PLAN.md#first-product-benchmark).
+  Keep observe-only, simulation, shadow and separately authorized physical
+  scopes distinct. A missing skill never expands permissions.
+
+The remainder describes the original experiment.
 
 ## Objective
 

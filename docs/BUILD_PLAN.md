@@ -13,6 +13,13 @@ creating a parallel robotics stack. Bootstrap agentic reasoning using Codex
 and authorized frontier inference, execute locally, and qualify cheaper local
 inference progressively without blocking the runtime. It is a roadmap, not
 a new live campaign.
+
+**Next product milestone.** Can an agent enter an unfamiliar simulated
+workspace and fulfill a new request without coaching, using capabilities
+we already have? Follow the [first product benchmark](#first-product-benchmark)
+before scaling autonomous practice. Phase 4D describes the evidence used
+throughout. Phase 5 supplies the execution and evaluation path.
+
 The July implementation state and frozen research claims below remain
 historical evidence; the live manifest and role compiler govern execution.
 
@@ -168,18 +175,21 @@ behavior. Prefer supervised imitation of verified demonstrations before RL
 when a learning deficit is identified; no particular learning method is mandatory. A separate evaluator
 owns reward/outcome verification and promotion; no self-certified success.
 
-Make active perception an optional runtime capability: an observer may
-request calibrated views, attach frame/pose covariance and provenance, and
-update the shared world estimate. Fiducials remain useful reference evidence,
-not a mandatory deployment input. Start with saved-image/replay fixtures;
-physical camera or robot movement requires separately granted authority.
+For an unfamiliar workspace, collect the smallest amount of evidence that
+resolves a decision. Record the prior uncertainty, proposed probe, alternative
+methods, accepted action, measured outcome, new estimate and residual unknowns.
+Keep confidence and validity tied to the relevant setup. Distinguish a fresh
+frame from a viewpoint change that requires motion. Fiducials are optional.
+Begin with saved observations and simulated sensors. Physical capture and
+movement require their own authority.
 
 First proposed software slice: map existing episode/source-recorder,
 gateway, SkillBridge and Neon localization interfaces to the envelope; build
 fixture adapters for constructive simulation and existing teleop evidence,
 plus an abstention/additional-observation request. Keep physical execution
-disabled. Compare autonomous-only, demonstration-seeded and hybrid
-acquisition on identical frozen tasks and evaluation budgets. Track verified
+disabled. After the initial composition baseline, compare autonomous-only,
+demonstration-seeded and hybrid acquisition on identical frozen tasks and
+evaluation budgets. Track verified
 skill success/generalization, human intervention minutes per accepted skill,
 attempts, compute/wall time, resets, safety refusals and evidence completeness.
 For model-driven acquisition also track decisions/tokens per successful task,
@@ -212,6 +222,71 @@ with fault fixtures for stale observations, refusal, blocked motion, timeout,
 cancellation and duplicate requests. Independent consequence evaluators and
 proof classes remain unchanged. This is an integration gate, not a new
 universal joint ABI or a requirement to rewrite either domain runner.
+
+### First product benchmark
+
+**P0 · Establish the baseline before autonomous improvement.** In simulation,
+freeze task feasibility, object identities, admissible sensors, tolerances,
+perturbations, seeds, action and time budgets, allowed interventions and
+evaluator behavior before comparing candidates. Use separate development
+cases for design. Reserve new cases for each promotion decision. Keep
+prior v4 diagnostics and the frozen pawn scorecards separate.
+
+| Order | Deliverable | Discriminating test |
+| --- | --- | --- |
+| 1 | Deployment-compatible feedback | Test history and executor branches independently as specified in [Decision 0014](decisions/0014-managed-robotics-execution.md#two-independent-checks-for-simulator-dependence). Show that private scoring changes cannot steer execution and that observable loss of grasp can. |
+| 2 | Workspace commissioning with zero task routines | Start with a known device envelope and an unfamiliar layout. Recover a useful calibration, validate a response estimate on a different trajectory and compare permitted object-handling methods. Withhold a required observation or invalidate calibration and require a scoped stop or remeasurement. |
+| 3 | Parameterized transfer and independent task scoring | Bind source selector, destination, exclusions and preserved identities explicitly. Test rightmost and leftmost on identical scenes, and one goal on rearranged scenes. Execute both alternatives from separate resets. Reject unsupported rules and occupied targets. |
+| 4 | Codex composition through the existing provider | Give one natural-language request. Compare interpreted goals, actual movements, handoffs and final state against the same deterministic controller with the correct structured goal. Include changed instructions, no-action requests, ambiguous intent and mid-sequence disruptions. |
+
+**Example.** “Move the leftmost dark pawn in A2–C2 to C3. Put the next
+dark pawn from that original row into the vacated square. Leave everything
+else alone.” Use independently feasible two-pawn layouts. Bind both original
+identities and the vacancy. Re-observe after the first move and verify the
+destination, vacancy and protected pieces before the second. Include a
+counterexample where the first move finishes but the second is no longer
+valid. Score the whole sequence without intervening resets or privileged
+corrections. A justified stop can pass a refusal test without earning a
+completed job.
+
+**Primary measure.** Report independently verified, unassisted completions
+over all feasible, unambiguous requests, including timeouts, unnecessary
+refusals and requests for coaching in the denominator. Report counts,
+uncertainty and paired wins and regressions. Break out new wording, new
+layouts, unseen combinations of known operations and entirely new task
+families. If a family has no reserved cases, mark it untested. Separate
+first visits from repeat visits and include setup time and interventions.
+
+Score correct refusals, clarifications and intentional no-ops separately.
+Show wrong-object actions, unintended disturbances, false completion,
+handoff failures, successful recoveries, retries, time, operator minutes and
+cost per verified completion including failed attempts. Preserve the current
+negative controls. A false pass or unauthorized action blocks promotion.
+
+**P1 · Improve from development failures and test inheritance.** Rehearse
+weak transitions from checkpoints, then rerun complete jobs. Compare the
+following four cells once the local candidate is available. Freeze both
+libraries and disable updates during evaluation.
+
+| Reasoning provider | Original library | Improved library |
+| --- | --- | --- |
+| Codex / frontier reference | A | B |
+| Qualified local candidate | C | D |
+
+Hold case assignments, starting observations, sensor access, authority,
+runtime, evaluator and budgets fixed. Later observations must reflect each
+run's actual actions. Compare B−A and D−C for library gains, A−C and B−D
+for provider differences, and (D−C)−(B−A) for interaction. Attribute
+inherited gains only when the recipient had no extra practice. Record
+differences in prompts, reasoning budgets and compute. Report unsupported
+cells as unmeasured. Keep same-task rehearsal separate from transfer.
+
+In a separate paired comparison, show the same model primitives alone
+versus primitives plus optional routines with the same observation access.
+Record which it chose, the first visible failure, internal retries and when
+it could intervene. Keep task-level checks and local protections identical.
+Select the simplest interface meeting the frozen workload requirements.
+Repeat this comparison after a material model or routine change.
 
 ### Phase 5A — Frontier bootstrapping and progressive inference localization
 
