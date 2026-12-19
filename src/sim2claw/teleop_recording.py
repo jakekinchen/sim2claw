@@ -33,6 +33,7 @@ from .overhead_video import (
     OverheadVideoRecorder,
     WristVideoRecorder,
 )
+from .gravity_lag import default_gravity_lag_model
 from .paths import REPO_ROOT
 from .physical_gateway import (
     BODY_COMMAND_RATE_LIMIT_DEG_S,
@@ -73,8 +74,9 @@ from .state_trace import EpisodeStateTraceRecorder
 
 SOURCE_SCHEMA = SAMPLE_SCHEMA
 PHYSICAL_SAMPLE_SCHEMA = "sim2claw.physical_teleoperation_sample.v1"
-DEFAULT_LEADER_SERIAL_SUFFIX = "0448141"
-DEFAULT_FOLLOWER_SERIAL_SUFFIX = "0406411"
+# These adapter suffixes are bound to their roles by the saved arm calibrations.
+DEFAULT_LEADER_SERIAL_SUFFIX = "PLE0011"
+DEFAULT_FOLLOWER_SERIAL_SUFFIX = "PLE0021"
 EXCITATION_CONTROL_SOURCE = "frozen_precompiled_follower_actions"
 EXCITATION_SOURCE_PROOF_CLASS = (
     "physical_precompiled_follower_excitation_source_unqualified"
@@ -476,6 +478,7 @@ def _physical_excitation_gateway(
         device_factory=_physical_excitation_devices,
         configure_devices=False,
         require_initial_follower_torque_off=True,
+        gravity_lag_model=default_gravity_lag_model(),
     )
 
 
@@ -809,6 +812,7 @@ class PhysicalFollowerBackend:
         self.gateway = SO101PhysicalGateway(
             _gateway_identity(preflight),
             configure_devices=False,
+            gravity_lag_model=default_gravity_lag_model(),
         )
 
     def open(self) -> dict[str, Any]:
@@ -839,6 +843,7 @@ class ZeroDisplacementHoldBackend:
         self.gateway = SO101PhysicalGateway(
             _gateway_identity(preflight),
             configure_devices=False,
+            gravity_lag_model=default_gravity_lag_model(),
         )
 
     def open(self) -> dict[str, Any]:

@@ -20,6 +20,7 @@ from sim2claw.physical_canary import (
     _compile_post_normalization_actions,
     compile_physical_canary_normalization,
     compile_physical_canary_packet,
+    execute_physical_canary_normalization,
     execute_physical_canary_packet,
 )
 from sim2claw.physical_canary_replay import (
@@ -555,6 +556,53 @@ def test_normalization_plan_is_bounded_and_execution_is_torque_off(tmp_path: Pat
     assert max(abs(a - b) for a, b in zip(plan["anchor_degrees"], plan["target_degrees"])) <= 5.0
     assert plan["target_degrees"][1] == -107.0
     assert plan["target_degrees"][3] == -107.0
+
+
+@pytest.mark.parametrize("wrist_minimum", [-105.0, -104.3])
+def test_normalization_checks_observed_hold_before_opening_gateway(
+    tmp_path: Path, wrist_minimum: float,
+) -> None:
+    plan_path = tmp_path / "normalization-plan.json"
+    receipt_path = tmp_path / "normalization-receipt.json"
+    preflight = _preflight()
+    preflight["follower_calibrated_minimum"] = [-180.0] * 3 + [wrist_minimum, -180.0, 0.0]
+    plan = compile_physical_canary_normalization(plan_path, preflight_fn=lambda: preflight)
+    plan["physical_packet_execution_admitted"] = True
+    plan["independent_review"] = {
+        "reviewer": "fixture-reviewer",
+        "reviewed_at": "2026-12-03T00:00:00Z",
+        "decision_id": "fixture-admission",
+        "bounded_normalization_reviewed": True,
+        "clear_workspace_acknowledged": True,
+    }
+    del plan["plan_sha256"]
+    plan["plan_sha256"] = hashlib.sha256(
+        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    _write(plan_path, plan)
+    gateway = _Gateway()
+
+    def gateway_factory(_identity: object) -> _Gateway:
+        if wrist_minimum > ANCHOR_DEGREES[3]:
+            pytest.fail("An out-of-range normalization attempted to construct a gateway")
+        return gateway
+
+    def execute() -> dict[str, object]:
+        return execute_physical_canary_normalization(
+            plan_path, receipt_path, operator_acknowledged=True,
+            preflight_fn=lambda: preflight, gateway_factory=gateway_factory,
+            clock_fn=lambda: 0.0, sleep_fn=lambda _: None,
+        )
+
+    if wrist_minimum > ANCHOR_DEGREES[3]:
+        with pytest.raises(PhysicalCanaryError, match="normalization startup hold"):
+            execute()
+        assert not receipt_path.exists()
+    else:
+        result = execute()
+        assert result["completed_samples"] == len(plan["actions_degrees"])
+        assert gateway.closed
+        np.testing.assert_array_equal(gateway.samples, plan["actions_degrees"])
 
 
 def test_physical_canary_execution_requires_admission_and_never_overwrites(tmp_path: Path) -> None:

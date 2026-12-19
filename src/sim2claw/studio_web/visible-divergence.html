@@ -75,6 +75,68 @@
         </div>
       </section>
 
+      <section class="diagnostics-deck" id="diagnostics-deck" aria-label="Synchronized trajectory and measured joint residual diagnostics">
+        <article class="diag-card pawn-track-card" id="pawn-track-card">
+          <header class="diag-head">
+            <div>
+              <b>Simulated pawn path</b>
+              <small class="diag-badge fk-badge">MuJoCo FK · not physical mocap</small>
+            </div>
+            <div class="diag-ramp" aria-hidden="true">
+              <span>start</span>
+              <i></i>
+              <span>finish</span>
+            </div>
+          </header>
+          <div class="diag-canvas-wrap">
+            <canvas id="pawn-track-canvas" aria-label="Paired 3D and top-view X-Y simulated pawn trajectory in millimeters"></canvas>
+          </div>
+          <footer class="diag-foot" id="pawn-track-readout">
+            <span>Sim pawn: <b id="pawn-xyz-now">—</b></span>
+            <span>ΔXY: <b id="pawn-dxy-now">—</b></span>
+            <span>Tilt: <b id="pawn-tilt-now">—</b></span>
+          </footer>
+        </article>
+
+        <article class="diag-card residual-strip-card" id="residual-strip-card">
+          <header class="diag-head">
+            <div>
+              <b>Measured joint residuals</b>
+              <small class="diag-badge proof-badge" id="residual-proof-badge">Observation-conditioned FK mirror · display-warped diagnostic</small>
+            </div>
+            <div class="joint-chips" id="joint-chips" role="group" aria-label="Joint residual channels"></div>
+          </header>
+          <div class="residual-body">
+            <div class="diag-canvas-wrap residual-canvas-wrap">
+              <canvas id="residual-canvas" aria-label="Per-sample signed joint residuals (identified minus measured degrees) with ±RMS band and phase windows. Click or drag to scrub videos."></canvas>
+            </div>
+            <aside class="residual-hud" id="residual-hud" aria-live="polite">
+              <div class="hud-block">
+                <small>Residual now (°)</small>
+                <div class="hud-axes" id="hud-axes"></div>
+              </div>
+              <div class="hud-block hud-primary">
+                <small>Joint RMS now</small>
+                <strong id="hud-rms-now">—</strong>
+              </div>
+              <div class="hud-block hud-summary">
+                <div><span>Clip RMS</span><b id="hud-clip-rms">—</b></div>
+                <div><span>Clip max</span><b id="hud-clip-max">—</b></div>
+                <div><span>EE RMS</span><b id="hud-ee-rms">—</b></div>
+                <div><span>Phase</span><b id="hud-phase-now">—</b></div>
+              </div>
+            </aside>
+          </div>
+          <footer class="diag-foot residual-legend">
+            <span><i class="swatch-band"></i> ±Joint RMS</span>
+            <span><i class="swatch-contact"></i> contact</span>
+            <span><i class="swatch-split"></i> causal split</span>
+            <span><i class="swatch-lift"></i> physical lift</span>
+            <span class="diag-hint">Click or drag plot to scrub both videos</span>
+          </footer>
+        </article>
+      </section>
+
       <section class="readout" aria-live="polite">
         <article>
           <small>Registered start</small>

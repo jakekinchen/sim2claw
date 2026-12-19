@@ -38,7 +38,7 @@
   "entries": [
     {
       "id": "human_journal",
-      "paths": ["outputs/operations/journal.sqlite"],
+      "paths": [".sim2claw/operations/journal.sqlite", "outputs/operations/journal.sqlite"],
       "related_files": "Any SQLite journal, WAL or SHM sidecars for this database belong to the same live database",
       "class": "durable_user_data",
       "owner": "User and operations journal writer",
@@ -48,7 +48,7 @@
     },
     {
       "id": "search_index",
-      "paths": ["outputs/operations/index.sqlite"],
+      "paths": [".sim2claw/operations/index.sqlite", "outputs/operations/index.sqlite"],
       "related_files": "SQLite sidecars belong to the live index; this policy does not authorize their removal",
       "class": "explicitly_derived_cache",
       "owner": "Operations indexer",

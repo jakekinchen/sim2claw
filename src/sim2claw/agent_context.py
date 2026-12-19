@@ -141,12 +141,18 @@ def _historical_control_planes(
         required = {"path", "file_sha256", "packet_digest", "head", "terminal_authority"}
         if not required.issubset(closeout) or closeout.get("terminal_authority") is not True:
             raise AgentContextError(f"historical closeout for {name} is incomplete")
-        closeout_path = _repo_path(repo_root, closeout["path"], label=f"{name} closeout")
-        locally_verified = False
-        if closeout_path.is_file():
-            if sha256_file(closeout_path) != closeout["file_sha256"]:
-                raise AgentContextError(f"historical closeout for {name} has hash drift")
-            locally_verified = True
+        relative_closeout = Path(str(closeout["path"]))
+        verification = "missing"
+        if (relative_closeout.parts[:1] == ("outputs",)
+                and ".." not in relative_closeout.parts
+                and (repo_root / "outputs").is_symlink()):
+            verification = "offloaded_symlink"
+        else:
+            closeout_path = _repo_path(repo_root, relative_closeout, label=f"{name} closeout")
+            if closeout_path.is_file():
+                if sha256_file(closeout_path) != closeout["file_sha256"]:
+                    raise AgentContextError(f"historical closeout for {name} has hash drift")
+                verification = "verified"
         result.append(
             {
                 "name": name,
@@ -157,7 +163,8 @@ def _historical_control_planes(
                     "sha256": str(closeout["file_sha256"]),
                     "packet_digest": str(closeout["packet_digest"]),
                     "head": str(closeout["head"]),
-                    "locally_verified": locally_verified,
+                    "locally_verified": verification == "verified",
+                    "local_verification": verification,
                 },
             }
         )

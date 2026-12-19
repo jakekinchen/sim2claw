@@ -425,6 +425,14 @@ def _phase_segments(contract: dict[str, Any]) -> list[dict[str, Any]]:
     return segments
 
 
+def _local_outputs(repo_root: Path, pattern: str) -> list[Path]:
+    outputs = repo_root / "outputs"
+    root = repo_root.resolve()
+    if not outputs.resolve().is_relative_to(root):
+        return []
+    return sorted(p for p in outputs.glob(pattern) if p.resolve().is_relative_to(root))
+
+
 def _ranked_grasp_episodes(
     repo_root: Path,
     *,
@@ -489,6 +497,10 @@ def _ranked_grasp_episodes(
 
     allowed_asset_root = gallery_path.parent.resolve()
     static_root = (repo_root / "src/sim2claw/studio_web").resolve()
+    # Offloaded galleries can resolve outside the roots served by Studio.
+    served_root = static_root if publication_bundle else repo_root.resolve()
+    if not allowed_asset_root.is_relative_to(served_root):
+        return []
     task_id = str(gallery.get("task_id") or "pawn_bg_ranked_grasp_v3")
     proof_class = str(
         gallery.get("proof_class") or "retained_action_frozen_simulation_replay"
@@ -663,10 +675,8 @@ def _ranked_grasp_episodes(
         episodes.append(catalog_episode)
     if _include_generated_alternates:
         selected_task_id = str(gallery.get("task_id") or "pawn_bg_ranked_grasp_v3")
-        for alternate_path in sorted(
-            (repo_root / "outputs").glob(
-                "pawn_bg_ranked_grasp_gallery_*/gallery_manifest.json"
-            )
+        for alternate_path in _local_outputs(
+            repo_root, "pawn_bg_ranked_grasp_gallery_*/gallery_manifest.json"
         ):
             if alternate_path.resolve() == gallery_path.resolve():
                 continue
@@ -841,7 +851,7 @@ def _act_episodes(
     contracts: dict[str, dict[str, Any]],
 ) -> list[dict[str, Any]]:
     episodes: list[dict[str, Any]] = []
-    for receipt_path in sorted((repo_root / "outputs").glob("**/evaluation_receipt.json")):
+    for receipt_path in _local_outputs(repo_root, "**/evaluation_receipt.json"):
         receipt = _read_json(receipt_path)
         task_id = str(receipt.get("task_id") or receipt_path.parent.parent.name)
         contract = contracts.get(task_id, {})
@@ -929,7 +939,7 @@ def _act_episodes(
 
 def _grasp_episodes(repo_root: Path) -> list[dict[str, Any]]:
     episodes: list[dict[str, Any]] = []
-    for receipt_path in sorted((repo_root / "outputs").glob("**/grasp_probe_receipt.json")):
+    for receipt_path in _local_outputs(repo_root, "**/grasp_probe_receipt.json"):
         receipt = _read_json(receipt_path)
         artifact_paths: list[Path] = []
         for value in receipt.get("artifacts", {}).values():
@@ -1299,6 +1309,8 @@ def _physical_canary_episodes(repo_root: Path) -> list[dict[str, Any]]:
 
     episodes: list[dict[str, Any]] = []
     root = repo_root / "runs" / "physical_excitation"
+    if not root.resolve().is_relative_to(repo_root.resolve()):
+        return []
     for receipt_path in sorted(root.glob("**/execution-*/execution_receipt.json")):
         receipt = _read_json(receipt_path)
         if (
@@ -1500,6 +1512,8 @@ def _bidirectional_terminal_boundary_episodes(
     denominator = _as_mapping(receipt.get("denominator"))
     poster = _as_mapping(receipt.get("poster"))
     poster_path = repo_root / str(poster.get("path") or "")
+    if not poster_path.resolve().is_relative_to(repo_root.resolve()):
+        return []
     try:
         receipt_digest = hashlib.sha256(receipt_path.read_bytes()).hexdigest()
         poster_digest = hashlib.sha256(poster_path.read_bytes()).hexdigest()

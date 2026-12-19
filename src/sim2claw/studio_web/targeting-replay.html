@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f2f4f2">
+    <title>SO-101 Targeting Replay Companion — sim2claw</title>
+    <link rel="icon" type="image/svg+xml" href="/assets/branding/logo-mark.svg">
+    <link rel="stylesheet" href="/targeting-replay.css">
+  </head>
+  <body>
+    <div class="app-shell" id="app-shell" data-read-only="true">
+      <!-- Top Bar: Mode selector, Episode selector, Proof & Authority badges -->
+      <header class="top-bar">
+        <div class="brand-block">
+          <div class="brand-dot" aria-hidden="true"></div>
+          <div>
+            <h1>SO-101 Targeting Replay</h1>
+            <p class="subtitle">Sim2Claw Pendant Companion · Synchronized Intent, Primitives, Telemetry &amp; Video</p>
+          </div>
+        </div>
+
+        <nav class="mode-tabs" role="tablist" aria-label="Targeting interaction mode">
+          <button type="button" class="mode-tab is-active" data-mode="all" role="tab" aria-selected="true">All Modes</button>
+          <button type="button" class="mode-tab" data-mode="pose_matching" role="tab" aria-selected="false">1. Pose Matching</button>
+          <button type="button" class="mode-tab" data-mode="point_selection" role="tab" aria-selected="false">2. Point Selection</button>
+          <button type="button" class="mode-tab" data-mode="agent_chess_piece" role="tab" aria-selected="false">3. Agent Chess Piece</button>
+        </nav>
+
+        <div class="episode-picker-wrap">
+          <label class="sr-only" for="episode-select">Select Episode</label>
+          <select id="episode-select" aria-label="Select recorded or simulated targeting episode"></select>
+        </div>
+
+        <div class="authority-strip">
+          <span class="badge badge-readonly" id="badge-readonly" title="Strictly read-only companion server; no hardware or motion dispatch exists">READ-ONLY · NO DISPATCH</span>
+          <span class="badge badge-proof" id="badge-proof">—</span>
+          <span class="badge badge-intent" id="badge-intent">—</span>
+          <span class="badge badge-outcome" id="badge-outcome">—</span>
+        </div>
+      </header>
+
+      <!-- Episode Provenance & Gap Banner -->
+      <div class="provenance-strip" id="provenance-strip">
+        <span class="prov-title" id="episode-title">Loading targeting catalog…</span>
+        <span class="prov-note" id="provenance-note"></span>
+      </div>
+
+      <!-- Main Side-by-Side Synchronized Stage -->
+      <main class="stage-grid">
+        <!-- Left Stage: Physical / Decision-Time Camera + Synced Target/Candidate Canvas Overlay -->
+        <section class="panel camera-panel" aria-label="Physical and decision-time camera views">
+          <header class="panel-head">
+            <div class="panel-title-group">
+              <h2>Camera Observation</h2>
+              <span class="meta-chip" id="cam-sync-chip">Frame — · Skew —</span>
+            </div>
+            <div class="btn-group" role="group" aria-label="Camera selection">
+              <button type="button" class="mini-btn is-active" data-cam-view="logitech_overhead">Overhead</button>
+              <button type="button" class="mini-btn" data-cam-view="innomaker_833">Side 833</button>
+              <button type="button" class="mini-btn" data-cam-view="innomaker_312">Side 312</button>
+              <button type="button" class="mini-btn" data-cam-view="grid3">3-Up</button>
+            </div>
+          </header>
+
+          <div class="camera-viewport" id="camera-viewport">
+            <div class="camera-single-wrap" id="camera-single-wrap">
+              <video id="cam-video-main" playsinline muted preload="auto" hidden></video>
+              <img id="cam-img-main" alt="Decision-time camera observation" hidden>
+              <canvas id="cam-overlay-canvas" aria-label="Target and candidate visual overlay"></canvas>
+              <div class="cam-status-overlay" id="cam-missing-overlay" hidden>
+                <strong id="cam-missing-title">Camera Stream Unavailable</strong>
+                <span id="cam-missing-detail">No frame available at current clock timestamp.</span>
+              </div>
+              <div class="cam-hud-top-left" id="cam-hud-badge" hidden></div>
+              <div class="cam-hud-bottom" id="cam-hud-bottom"></div>
+            </div>
+
+            <div class="camera-grid3" id="camera-grid3" hidden>
+              <figure class="grid-tile" data-tile-cam="logitech_overhead">
+                <video data-grid-video="logitech_overhead" playsinline muted preload="auto" hidden></video>
+                <img data-grid-img="logitech_overhead" alt="Overhead camera" hidden>
+                <div class="grid-empty" data-grid-empty="logitech_overhead" hidden>Unavailable</div>
+                <figcaption><span>Overhead C922</span><span data-grid-meta="logitech_overhead">—</span></figcaption>
+              </figure>
+              <figure class="grid-tile" data-tile-cam="innomaker_833">
+                <video data-grid-video="innomaker_833" playsinline muted preload="auto" hidden></video>
+                <img data-grid-img="innomaker_833" alt="Side 833 camera" hidden>
+                <div class="grid-empty" data-grid-empty="innomaker_833" hidden>Unavailable</div>
+                <figcaption><span>Side 833 (Oriented)</span><span data-grid-meta="innomaker_833">—</span></figcaption>
+              </figure>
+              <figure class="grid-tile" data-tile-cam="innomaker_312">
+                <video data-grid-video="innomaker_312" playsinline muted preload="auto" hidden></video>
+                <img data-grid-img="innomaker_312" alt="Side 312 camera" hidden>
+                <div class="grid-empty" data-grid-empty="innomaker_312" hidden>Unavailable</div>
+                <figcaption><span>Side 312</span><span data-grid-meta="innomaker_312">—</span></figcaption>
+              </figure>
+            </div>
+          </div>
+        </section>
+
+        <!-- Right Stage: Sim2Claw Pendant 3D Twin (Measured Solid Arm vs Ghost Planned Target) -->
+        <section class="panel twin-panel" aria-label="Sim2Claw Pendant 3D digital twin">
+          <header class="panel-head">
+            <div class="panel-title-group">
+              <h2>Pendant 3D Twin</h2>
+              <span class="meta-chip" id="twin-pose-chip">TCP —</span>
+            </div>
+            <div class="twin-controls">
+              <label class="ghost-toggle" title="Toggle translucent ghost planned target (never an observation)">
+                <input type="checkbox" id="toggle-ghost" checked>
+                <span>Ghost Target</span>
+              </label>
+              <div class="btn-group" role="group" aria-label="3D camera preset">
+                <button type="button" class="mini-btn is-active" data-3d-preset="hero">Bench</button>
+                <button type="button" class="mini-btn" data-3d-preset="overhead">Top</button>
+                <button type="button" class="mini-btn" data-3d-preset="side">Side</button>
+                <button type="button" class="mini-btn" data-3d-preset="tcp">TCP</button>
+              </div>
+            </div>
+          </header>
+
+          <div class="twin-viewport" id="twin-viewport">
+            <canvas id="twin-canvas" aria-label="3D SO-101 robot arm replay"></canvas>
+            <div class="twin-legend">
+              <span class="legend-item"><i class="swatch swatch-solid"></i><span id="legend-solid-label">Solid · Measured Encoders (left arm)</span></span>
+              <span class="legend-item"><i class="swatch swatch-ghost"></i><span>Ghost · Desired/Planned (same left base)</span></span>
+              <span class="legend-item"><i class="swatch swatch-target"></i><span>Orange · Target</span></span>
+              <span class="legend-item muted" id="legend-props-note">Static right arm &amp; CAD pawns hidden (see camera)</span>
+            </div>
+            <div class="twin-no-motion-banner" id="twin-no-motion-banner" hidden>
+              <strong>No Measured Motion Telemetry</strong>
+              <span id="twin-no-motion-detail">Pre-arm refusal or audit record · Solid arm holds static rest/unobserved state (0 commands dispatched).</span>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <!-- Master Synchronized Transport Bar -->
+      <section class="transport-bar" aria-label="Synchronized playback controls">
+        <div class="transport-buttons">
+          <button type="button" class="ctrl-btn primary" id="play-btn" aria-label="Play or pause">Play</button>
+          <button type="button" class="ctrl-btn" id="step-back-btn" title="Step back 1 sample">−1</button>
+          <button type="button" class="ctrl-btn" id="step-fwd-btn" title="Step forward 1 sample">+1</button>
+          <button type="button" class="ctrl-btn" id="reset-btn" title="Return to 0.00 s">0s</button>
+        </div>
+
+        <div class="scrubber-wrap">
+          <div class="scrubber-track-meta">
+            <span id="clock-readout" class="mono">0.00 s / 0.00 s</span>
+            <span id="phase-readout" class="phase-pill">phase: —</span>
+            <span id="host-clock-readout" class="mono muted">host_s: —</span>
+            <span id="stop-state-readout" class="stop-pill">stop: —</span>
+          </div>
+          <div class="scrubber-input-wrap">
+            <input type="range" id="scrub-slider" min="0" max="1" step="0.01" value="0" aria-label="Master timeline scrubber">
+            <div class="scrubber-markers" id="scrubber-markers" aria-hidden="true"></div>
+          </div>
+        </div>
+
+        <div class="speed-group" role="group" aria-label="Playback speed">
+          <button type="button" class="mini-btn" data-speed="0.25">0.25×</button>
+          <button type="button" class="mini-btn" data-speed="0.5">0.5×</button>
+          <button type="button" class="mini-btn is-active" data-speed="1">1×</button>
+          <button type="button" class="mini-btn" data-speed="2">2×</button>
+        </div>
+      </section>
+
+      <!-- Bottom Three-Column Synchronized Inspector Deck -->
+      <section class="inspector-grid" aria-label="Target provenance, primitive calls, and telemetry metrics">
+        <!-- Card 1: Intent, Target Selection & Provenance -->
+        <article class="card" id="card-intent">
+          <header class="card-head">
+            <h3>Intent &amp; Target Provenance</h3>
+            <span class="meta-chip" id="target-mode-chip">—</span>
+          </header>
+          <div class="card-body" id="intent-body"></div>
+        </article>
+
+        <!-- Card 2: Public Primitive Calls & Receipts -->
+        <article class="card" id="card-primitives">
+          <header class="card-head">
+            <h3>Public Primitive Calls &amp; Receipts</h3>
+            <span class="meta-chip" id="primitive-count-chip">0 calls</span>
+          </header>
+          <div class="card-body" id="primitives-body"></div>
+        </article>
+
+        <!-- Card 3: Telemetry Plot, Separated Metrics & Source Hashes -->
+        <article class="card" id="card-telemetry">
+          <header class="card-head">
+            <h3>Telemetry, Error &amp; Evidence Scope</h3>
+            <span class="meta-chip" id="optical-status-chip">Optical: —</span>
+          </header>
+          <div class="card-body">
+            <div class="chart-wrap">
+              <canvas id="telemetry-chart" width="520" height="132" aria-label="Desired vs measured tracking error plot"></canvas>
+              <div class="chart-empty" id="chart-empty" hidden>No measured telemetry samples (missing channel — not plotted as 0.0)</div>
+            </div>
+            <div class="metrics-grid" id="metrics-body"></div>
+            <details class="hash-details">
+              <summary id="hashes-summary">Clock Alignment, Unknowns &amp; Source SHA-256 Hashes</summary>
+              <div id="hashes-body"></div>
+            </details>
+          </div>
+        </article>
+      </section>
+    </div>
+
+    <script type="module" src="/targeting-replay.js"></script>
+  </body>
+</html>

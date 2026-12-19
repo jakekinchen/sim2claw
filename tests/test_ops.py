@@ -549,9 +549,9 @@ def test_cache_cannot_be_reused_under_a_different_repository_root(ops_repo: Path
     other = tmp_path / "other"
     other.mkdir()
     _git(other, "init", "-q")
-    destination = other / "outputs/operations/index.sqlite"
+    destination = other / f"{core.OPERATIONS_DIR}/index.sqlite"
     destination.parent.mkdir(parents=True)
-    with sqlite3.connect(ops_repo / "outputs/operations/index.sqlite") as source:
+    with sqlite3.connect(ops_repo / f"{core.OPERATIONS_DIR}/index.sqlite") as source:
         with sqlite3.connect(destination) as target:
             source.backup(target)
     with pytest.raises(ValueError, match="different repository"):
@@ -582,7 +582,8 @@ def test_source_inspection_rejects_paths_outside_discovered_scope(ops_repo: Path
 def test_cache_location_cannot_follow_a_symlink(ops_repo: Path, tmp_path: Path) -> None:
     outside = tmp_path / "outside"
     outside.mkdir()
-    (ops_repo / "outputs/operations").symlink_to(outside, target_is_directory=True)
+    (ops_repo / core.OPERATIONS_DIR).parent.mkdir()
+    (ops_repo / core.OPERATIONS_DIR).symlink_to(outside, target_is_directory=True)
     with pytest.raises(ValueError, match="symlink"):
         core.scan(ops_repo)
     assert list(outside.iterdir()) == []
@@ -611,7 +612,7 @@ def test_architecture_reports_missing_components_without_inventing_them(ops_repo
 
 def test_deleted_cache_can_be_rebuilt_to_the_same_source_index(ops_repo: Path) -> None:
     first = core.scan(ops_repo)
-    shutil.rmtree(ops_repo / "outputs/operations")
+    shutil.rmtree(ops_repo / core.OPERATIONS_DIR)
     rebuilt = core.scan(ops_repo)
     assert rebuilt["sources"] == first["sources"]
     assert len(core.search(ops_repo, "needle")) == 2
@@ -620,7 +621,7 @@ def test_deleted_cache_can_be_rebuilt_to_the_same_source_index(ops_repo: Path) -
 def test_deleting_derived_index_preserves_human_notes(ops_repo: Path) -> None:
     core.scan(ops_repo)
     note = core.record_event(ops_repo, kind="feedback", message="Preserve this human intent")
-    directory = ops_repo / "outputs/operations"
+    directory = ops_repo / core.OPERATIONS_DIR
     for path in directory.glob("index.sqlite*"):
         path.unlink()
 
@@ -647,7 +648,11 @@ def test_concurrent_journal_appenders_preserve_every_note_with_unique_order(ops_
 
 def test_legacy_index_notes_migrate_once_without_duplicating_or_mutating_history(ops_repo: Path) -> None:
     core.scan(ops_repo)
-    legacy_path = ops_repo / "outputs/operations/index.sqlite"
+    legacy_path = ops_repo / f"{core.LEGACY_OPERATIONS_DIR}/index.sqlite"
+    legacy_path.parent.mkdir(parents=True)
+    with sqlite3.connect(ops_repo / f"{core.OPERATIONS_DIR}/index.sqlite") as source:
+        with sqlite3.connect(legacy_path) as target:
+            source.backup(target)
     legacy = (7, "2026-09-05T00:00:00+00:00", "note", "legacy intent", "OR156")
     with sqlite3.connect(legacy_path) as db:
         db.execute("INSERT INTO events(id,at,kind,message,subject) VALUES (?,?,?,?,?)", legacy)
@@ -666,13 +671,37 @@ def test_journal_rejects_foreign_root_and_symlink_destinations(ops_repo: Path, t
     core.record_event(ops_repo, kind="note", message="original repository")
     other = tmp_path / "other-journal-root"
     other.mkdir()
-    destination = other / "outputs/operations/journal.sqlite"
+    destination = other / f"{core.OPERATIONS_DIR}/journal.sqlite"
     destination.parent.mkdir(parents=True)
-    shutil.copy2(ops_repo / "outputs/operations/journal.sqlite", destination)
+    shutil.copy2(ops_repo / f"{core.OPERATIONS_DIR}/journal.sqlite", destination)
     with pytest.raises(ValueError, match="different repository"):
         core.events(other)
     destination.unlink()
-    destination.symlink_to(ops_repo / "outputs/operations/journal.sqlite")
+    destination.symlink_to(ops_repo / f"{core.OPERATIONS_DIR}/journal.sqlite")
     with pytest.raises(ValueError, match="symlink"):
         core.record_event(other, kind="note", message="foreign write")
     assert len(core.events(ops_repo)) == 1
+
+
+def test_offloaded_journal_defers_migration_without_losing_new_notes(
+    ops_repo: Path, tmp_path: Path,
+) -> None:
+    archived = core.record_event(ops_repo, kind="note", message="original annotation")
+    local = ops_repo / f"{core.OPERATIONS_DIR}/journal.sqlite"
+    archive = tmp_path / "archived-operations"
+    archive.mkdir()
+    local.rename(archive / "journal.sqlite")
+    legacy = ops_repo / core.LEGACY_OPERATIONS_DIR
+    legacy.symlink_to(archive, target_is_directory=True)
+
+    recent = core.record_event(ops_repo, kind="note", message="while archive was offloaded")
+    assert core.events(ops_repo) == [recent]
+    assert core.status(ops_repo)["legacy_journal_deferred"] is True
+
+    legacy.unlink()
+    shutil.copytree(archive, legacy)
+    observed = core.events(ops_repo)
+    assert {event["message"] for event in observed} == {archived["message"], recent["message"]}
+    assert len({event["id"] for event in observed}) == 2
+    assert core.events(ops_repo) == observed
+    assert core.status(ops_repo)["legacy_journal_deferred"] is False

@@ -162,11 +162,16 @@ class StudioLiveTest(unittest.TestCase):
             self.assertFalse(live["arm"]["physical_follower_torque_enabled"])
             self.assertFalse(live["authority"]["physical_authority"])
             self.assertTrue(live["simulator"]["active"])
+            public = service.snapshot()
+            self.assertFalse(public["active"])
+            self.assertTrue(public["has_live_sessions"])
+            self.assertNotIn(live["session_id"], str(public))
             gateway = FakeGateway.instances[0]
             self.assertFalse(gateway.configure_devices)
             self.assertEqual(gateway.open_calls, [False])
             service.end_session(live["session_id"])
             self.assertTrue(gateway.closed)
+            self.assertFalse(service.snapshot()["has_live_sessions"])
         finally:
             service.shutdown()
 
@@ -332,6 +337,328 @@ class StudioLiveTest(unittest.TestCase):
         finally:
             service.shutdown()
 
+    def test_follower_only_passive_readback_works_without_leader_arm(self) -> None:
+        class FollowerOnlyRecorder(FakeRecorder):
+            def preflight(self) -> dict[str, Any]:
+                return {
+                    "devices": {
+                        "leader": {"connected": False, "port": None},
+                        "follower": {"connected": True, "port": "/dev/follower-only"},
+                    },
+                    "calibrations": {
+                        "leader": {"present": False, "path": None, "sha256": None},
+                        "follower": {
+                            "present": True,
+                            "path": "/tmp/so101_follower.json",
+                            "sha256": "f9bcd248f93c859fac2fe51e672b514b1b87e1fc0049bebd0a77f68f8f3c3f50",
+                        },
+                    },
+                    "modes": {"physical_follower": {"ready": False}},
+                }
+
+        reads: list[tuple[str, str]] = []
+
+        def fake_passive_read(port: str, cal_path: Any) -> dict[str, Any]:
+            if reads:
+                raise ConnectionError("fixture lost readback")
+            reads.append((port, str(cal_path)))
+            return {
+                "startup_assessment": {"state": "goal_mismatch", "hardware_authority": False},
+                "schema_version": "sim2claw.live_arm_observation.v1",
+                "leader_degrees": None,
+                "follower_degrees": [-9.0, -105.0, 95.5, -103.0, 130.0, 0.5],
+                "physical_follower_torque_enabled": False,
+                "torque_bits": [0, 0, 0, 0, 0, 0],
+                "all_six_torque_off": True,
+                "register_writes_sent": 0,
+                "physical_motion_commanded": False,
+            }
+
+        service = LiveWorkspaceService(
+            FollowerOnlyRecorder(ready=False),
+            camera_discovery=_camera_inventory,
+            gateway_factory=FakeGateway,
+            passive_follower_reader=fake_passive_read,
+        )
+        service.mirror = FakeMirror()  # type: ignore[assignment]
+        try:
+            live = service.start_session()
+            self.assertEqual(FakeGateway.instances, [])
+            self.assertEqual(len(reads), 1)
+            self.assertEqual(live["arm"]["status"], "live")
+            self.assertTrue(live["arm"]["connected"])
+            self.assertTrue(live["arm"]["fresh"])
+            self.assertEqual(
+                live["arm"]["pose_source"], "physical_follower_passive_zero_write"
+            )
+            self.assertEqual(live["arm"]["register_writes_sent"], 0)
+            self.assertTrue(live["arm"]["all_six_torque_off"])
+            self.assertEqual(live["arm"]["follower_degrees"][1], -105.0)
+            self.assertEqual(live["arm"]["startup_assessment"]["state"], "goal_mismatch")
+            lost = service.snapshot(live["session_id"], sample=True)
+            self.assertFalse(lost["arm"]["fresh"])
+            self.assertIsNone(lost["arm"]["startup_assessment"])
+        finally:
+            service.shutdown()
+
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_pendant_camera_activity_and_encoder_age_are_bound_to_lease():
+    now = [10.]
+    service = LiveWorkspaceService(FakeRecorder(), clock=lambda:now[0],
+                                   camera_discovery=_camera_inventory, gateway_factory=FakeGateway)
+    service.mirror = FakeMirror()
+    try:
+        token = service.start_session()["session_id"]
+        service.stream_activity["different", "logitech-overhead"] = now[0]
+        assert not service.pendant_ready(token)
+        service.stream_activity[token, "logitech-overhead"] = now[0]
+        assert service.pendant_ready(token)
+        now[0] += .41
+        assert not service.pendant_ready(token)
+        service.active_arm_provider = lambda: ({"pending":True}, "arming")
+        assert not service.snapshot(token, sample=True)["arm"]["fresh"]
+        assert token not in service.encoder_activity
+        service.end_session(token)
+        assert not service.pendant_ready(token)
+    finally:
+        service.shutdown()
+
+
+def test_live_mirror_uses_only_passive_reads_even_with_both_adapters():
+    class BothAdapters(FakeRecorder):
+        def preflight(self):
+            data = super().preflight()
+            data["devices"]["follower"]["connected"] = True
+            data["calibrations"]["follower"].update(present=True, path="/fixture/calibration")
+            return data
+
+    calls = []
+
+    def paired(*args, **kwargs):
+        calls.append("paired")
+        raise AssertionError("Opening the paired controller can disable torque")
+
+    def passive(port, path):
+        calls.append("passive")
+        if len(calls) == 2:
+            raise ConnectionError("lost observer")
+        return dict(follower_degrees=[0.] * 6, register_writes_sent=0,
+                    calibration_sha256=("b" if len(calls) == 1 else "c") * 64,
+                    physical_follower_torque_enabled=False, all_six_torque_off=True)
+
+    service = LiveWorkspaceService(BothAdapters(), camera_discovery=_camera_inventory,
+                                   gateway_factory=paired, passive_follower_reader=passive)
+    service.mirror = FakeMirror()
+    try:
+        live = service.start_session()
+        assert calls == ["passive"]
+        assert live["arm"]["pose_source"] == "physical_follower_passive_zero_write"
+        assert live["arm"]["fresh"]
+        lost = service.snapshot(live["session_id"], sample=True)
+        assert not lost["arm"]["fresh"]
+        assert calls == ["passive", "passive"]
+        assert live["session_id"] not in service.encoder_activity
+        changed = service.snapshot(live["session_id"], sample=True)
+        assert not changed["arm"]["fresh"]
+        assert "calibration changed" in changed["arm"]["error"]
+        service.recorder.state.update(mode="physical_follower", status="starting")
+        waiting = service.snapshot(live["session_id"], sample=True)
+        assert not waiting["arm"]["fresh"]
+        assert calls == ["passive"] * 3
+    finally:
+        service.shutdown()
+
+
+def test_pendant_start_requires_this_sessions_current_passive_reading():
+    import pytest
+    from sim2claw.studio_live import LiveWorkspaceError, RECALIBRATED_FOLLOWER_PROFILE
+
+    service = LiveWorkspaceService(FakeRecorder(), clock=lambda: 10., camera_discovery=_camera_inventory)
+    try:
+        token = "operator"
+        service.leases[token] = 15.
+        service.encoder_activity[token] = 9.9
+        service.last_arm_sample_monotonic = 9.9
+        sample = dict(calibration_sha256=RECALIBRATED_FOLLOWER_PROFILE,
+                      all_six_torque_off=True, torque_bits=[0]*6,
+                      register_writes_sent=0, physical_motion_commanded=False,
+                      startup_assessment={"state": "exact_match"})
+        service.last_arm_sample = sample
+        with pytest.raises(LiveWorkspaceError, match="camera"):
+            service.pendant_start(token)
+        service.stream_activity[token, "logitech-overhead"] = 9.9
+        assert service.pendant_start(token) == (pytest.approx(.1), None)
+        for changes in (dict(startup_assessment=None), dict(calibration_sha256="other"),
+                        dict(startup_assessment={"state": "within_tolerance"}),
+                        dict(startup_assessment={"state": "goal_mismatch", "issue": "85 counts"}),
+                        dict(all_six_torque_off=False), dict(torque_bits=[1]*6),
+                        dict(register_writes_sent=1), dict(physical_motion_commanded=True)):
+            service.last_arm_sample = {**sample, **changes}
+            with pytest.raises(LiveWorkspaceError):
+                service.pendant_start(token)
+        service.last_arm_sample = sample
+        for stamp in (9.95, 9., 10.1):
+            service.encoder_activity[token] = stamp
+            with pytest.raises(LiveWorkspaceError, match="encoder"):
+                service.pendant_start(token)
+    finally:
+        service.shutdown()
+
+
+def test_park_alignment_requires_two_matching_reads_and_current_confirmation():
+    import pytest
+    from sim2claw.robot_bench import ParkAlignment
+    from sim2claw.studio_live import LiveWorkspaceError, RECALIBRATED_FOLLOWER_PROFILE
+
+    clock = [10.]
+    park = ParkAlignment((2087, 944, 3050, 1046, 1194, 2031), (2015, 994, 3044, 1048, 1279, 2081))
+    sample = dict(calibration_sha256=RECALIBRATED_FOLLOWER_PROFILE,
+                  all_six_torque_off=True, torque_bits=[0]*6,
+                  register_writes_sent=0, physical_motion_commanded=False,
+                  park_alignment=park, startup_assessment={"state":"goal_mismatch", "issue":"mismatch"})
+
+    class FollowerRecorder(FakeRecorder):
+        def preflight(self):
+            data = super().preflight()
+            data["devices"]["follower"]["connected"] = True
+            data["calibrations"]["follower"].update(
+                sha256=RECALIBRATED_FOLLOWER_PROFILE, present=True, path="/fixture/calibration")
+            return data
+
+    service = LiveWorkspaceService(FollowerRecorder(), clock=lambda: clock[0],
+                                   camera_discovery=_camera_inventory,
+                                   passive_follower_reader=lambda *_: sample.copy())
+    try:
+        first = service.start_session()
+        token = first["session_id"]
+        assert first["arm"]["park_alignment_id"] is None
+
+        def refresh():
+            clock[0] += .2
+            service.stream_activity[token, "logitech-overhead"] = clock[0]
+            return service.snapshot(token, sample=True)["arm"]["park_alignment_id"]
+
+        key = refresh()
+        assert key and key == refresh()
+        with pytest.raises(LiveWorkspaceError, match="mismatch"):
+            service.pendant_start(token)
+        with pytest.raises(LiveWorkspaceError, match="changed"):
+            service.pendant_start(token, "unrelated")
+        assert service.pendant_start(token, key) == (0, park)
+        sample["startup_assessment"] = {"state": "within_tolerance", "issue": None}
+        sample["park_alignment"] = ParkAlignment(park.raw, (park.raw[0]-1, *park.raw[1:]))
+        assert refresh() is None
+        with pytest.raises(LiveWorkspaceError):
+            service.pendant_start(token)
+        near = refresh()
+        assert near and service.pendant_start(token, near) == (0, sample["park_alignment"])
+        sample["startup_assessment"] = {"state": "goal_mismatch", "issue": "mismatch"}
+        sample["park_alignment"] = ParkAlignment(park.raw, (2016, *park.retained[1:]))
+        assert refresh() is None
+        with pytest.raises(LiveWorkspaceError, match="changed"):
+            service.pendant_start(token, key)
+        assert refresh() != key
+        sample["park_alignment"] = park
+        assert refresh() is None and refresh() != key
+        clock[0] += 1.1
+        assert refresh() is None
+        assert refresh()
+        other = service.start_session()
+        assert other["arm"]["park_alignment_id"] is None
+    finally:
+        service.shutdown()
+
+
+def test_dynamic_usb_and_innomaker_camera_discovery_and_streaming() -> None:
+    detected = [
+        {
+            "index": 0,
+            "name": "C922 Pro Stream Webcam",
+            "unique_id": "0x83100000ffff003",
+            "model_id": "UVC Camera VendorID_1133 ProductID_2140",
+        },
+        {
+            "index": 1,
+            "name": "Innomaker-U20CAM-1080p-S1",
+            "unique_id": "0x83300000ffff002",
+            "model_id": "UVC Camera VendorID_3141 ProductID_25446",
+        },
+        {
+            "index": 2,
+            "name": "Innomaker-U20CAM-1080p-S1",
+            "unique_id": "0x31200000ffff001",
+            "model_id": "UVC Camera VendorID_3141 ProductID_25446",
+        },
+        {
+            "index": 3,
+            "name": "Bench Sidecam Pro",
+            "unique_id": "0xdeadbeef00112233",
+            "model_id": "UVC Camera VendorID_9999 ProductID_1",
+        },
+        {
+            "index": 4,
+            "name": "Capture screen 0",
+            "unique_id": "screen-0",
+        },
+    ]
+
+    def inventory() -> dict[str, Any]:
+        return {
+            "schema_version": LIVE_CAMERA_SCHEMA,
+            "checked_at": "fixture",
+            "ffmpeg_path": "/fixture/ffmpeg",
+            "error": None,
+            "cameras": _camera_rows(detected),
+        }
+
+    rows = {row["id"]: row for row in inventory()["cameras"]}
+    assert rows["logitech-overhead"]["available"] is True
+    assert rows["logitech-overhead"]["device_index"] == 0
+    assert rows["logitech-overhead"]["unique_id"] == "0x83100000ffff003"
+    assert rows["d405-wrist"]["available"] is False
+    assert rows["logitech-workspace"]["available"] is False
+    assert rows["innomaker-833"]["available"] is True
+    assert rows["innomaker-833"]["device_index"] == 1
+    assert rows["innomaker-833"]["unique_id"] == "0x83300000ffff002"
+    assert rows["innomaker-833"]["legacy_preset"] is False
+    assert rows["innomaker-312"]["available"] is True
+    assert rows["innomaker-312"]["device_index"] == 2
+    assert rows["innomaker-312"]["unique_id"] == "0x31200000ffff001"
+    assert "usb-0xdeadbeef00112233" in rows
+    assert rows["usb-0xdeadbeef00112233"]["device_index"] == 3
+    assert all("screen" not in cid for cid in rows)
+
+    commands: list[list[str]] = []
+    clock = [10.0]
+
+    def popen(command: list[str], **_kwargs: Any) -> FakeProcess:
+        commands.append(command)
+        return FakeProcess()
+
+    service = LiveWorkspaceService(
+        FakeRecorder(),
+        camera_discovery=inventory,
+        gateway_factory=FakeGateway,
+        popen_factory=popen,  # type: ignore[arg-type]
+        clock=lambda: clock[0],
+    )
+    service.mirror = FakeMirror()  # type: ignore[assignment]
+    try:
+        live = service.start_session()
+        token = live["session_id"]
+        service.open_camera("innomaker-833", token)
+        service.open_camera("innomaker-312", token)
+        service.open_camera("usb-0xdeadbeef00112233", token)
+        assert commands[0][commands[0].index("-i") + 1] == "1:none"
+        assert "hflip,vflip" in commands[0][commands[0].index("-vf") + 1]
+        assert commands[1][commands[1].index("-i") + 1] == "2:none"
+        assert "hflip" not in commands[1][commands[1].index("-vf") + 1]
+        assert commands[2][commands[2].index("-i") + 1] == "3:none"
+        service.stream_activity[token, "innomaker-833"] = clock[0]
+        assert service.pendant_ready(token) is True
+    finally:
+        service.shutdown()

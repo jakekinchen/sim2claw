@@ -13,6 +13,7 @@ data/
 !configs/data/physical_teleop_episode_intake_*.json
 datasets/
 outputs/
+/.sim2claw/operations/
 output/
 .playwright-cli/
 runs/

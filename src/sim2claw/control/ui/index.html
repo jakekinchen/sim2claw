@@ -1,0 +1,747 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>SO-101 Control</title>
+<style>
+  :root{
+    --bg:#09090b;--surf:#18181b;--surf2:#202024;--bdr:#27272a;--bdr2:#3f3f46;
+    --txt:#fafafa;--mut:#a1a1aa;--dim:#71717a;
+    --green:#10b981;--amber:#f59e0b;--sky:#38bdf8;--red:#dc2626;--red2:#ef4444;
+    --mono:ui-monospace,SFMono-Regular,Menlo,Monaco,Consolas,monospace;
+  }
+  *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+  html,body{margin:0;padding:0;background:var(--bg);color:var(--txt);overflow-x:hidden;
+    font:15px/1.4 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif}
+  button,select{font:inherit;color:inherit;touch-action:manipulation;user-select:none;-webkit-user-select:none}
+  .topbar{position:sticky;top:0;z-index:20;background:rgba(9,9,11,.92);backdrop-filter:blur(12px);
+    -webkit-backdrop-filter:blur(12px);border-bottom:1px solid var(--bdr);padding:10px 14px}
+  .topbar-in{max-width:1280px;margin:0 auto;display:flex;flex-wrap:wrap;align-items:center;
+    justify-content:space-between;gap:10px}
+  .brand{display:flex;align-items:center;flex-wrap:wrap;gap:8px}
+  .brand h1{margin:0;font-size:17px;font-weight:700;letter-spacing:-.02em}
+  .pill{display:inline-flex;align-items:center;gap:5px;padding:3px 9px;border-radius:999px;
+    font:600 11px/1.3 var(--mono);letter-spacing:.03em;border:1px solid var(--bdr);background:var(--surf)}
+  .pill.live{color:var(--green);border-color:rgba(16,185,129,.4);background:rgba(16,185,129,.12)}
+  .pill.sim{color:var(--amber);border-color:rgba(245,158,11,.4);background:rgba(245,158,11,.12)}
+  .pill.awake{color:var(--green);border-color:rgba(16,185,129,.35)}
+  .pill.asleep{color:var(--mut)}
+  .pill.busy{color:var(--sky);border-color:rgba(56,189,248,.45);background:rgba(56,189,248,.12)}
+  .pill.hot{color:var(--amber);border-color:rgba(245,158,11,.45)}
+  .pill.crit{color:#fca5a5;border-color:rgba(239,68,68,.55);background:rgba(220,38,38,.18)}
+  .dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+  .top-btns{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+  .btn{display:inline-flex;align-items:center;justify-content:center;gap:6px;min-height:42px;
+    padding:8px 14px;border-radius:10px;border:1px solid var(--bdr2);background:var(--surf);
+    font-weight:600;font-size:14px;cursor:pointer;transition:background .12s,border-color .12s,transform .06s}
+  .btn:hover{background:var(--surf2)}
+  .btn:active{transform:scale(.97)}
+  .btn:disabled{opacity:.45;cursor:not-allowed;transform:none}
+  .btn.wake{border-color:rgba(16,185,129,.55);color:#6ee7b7;background:rgba(16,185,129,.12)}
+  .btn.wake:hover{background:rgba(16,185,129,.22)}
+  .btn.park{border-color:rgba(56,189,248,.4);color:#bae6fd;background:rgba(56,189,248,.1)}
+  .btn.park:hover{background:rgba(56,189,248,.18)}
+  .btn.estop{background:var(--red);border-color:var(--red2);color:#fff;font-weight:800;
+    letter-spacing:.04em;padding:8px 18px;box-shadow:0 0 18px rgba(220,38,38,.35)}
+  .btn.estop:hover{background:var(--red2)}
+  .btn.active{border-color:var(--sky);color:var(--sky);background:rgba(56,189,248,.14)}
+  .kbd{font:600 10px/1 var(--mono);opacity:.75;padding:2px 4px;border-radius:4px;background:rgba(0,0,0,.28)}
+  main{max-width:1280px;margin:0 auto;padding:14px;display:grid;gap:14px}
+  .panel{background:var(--surf);border:1px solid var(--bdr);border-radius:14px;padding:12px}
+  .quick-row{display:flex;flex-wrap:wrap;align-items:center;gap:8px}
+  .transfer-box{display:inline-flex;align-items:center;gap:6px;flex-wrap:wrap;margin-left:auto;
+    background:var(--bg);border:1px solid var(--bdr);border-radius:10px;padding:4px 6px}
+  .transfer-box label{font-size:12px;color:var(--mut);padding-left:4px}
+  .sq-sel{background:var(--surf);border:1px solid var(--bdr2);border-radius:8px;padding:6px 8px;
+    font:600 13px var(--mono);min-height:34px}
+  .btn.sm{min-height:34px;padding:5px 11px;font-size:13px;border-radius:8px}
+  .ctrl-strip{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:10px}
+  .seg{display:inline-flex;background:var(--bg);border:1px solid var(--bdr);border-radius:10px;padding:3px;gap:2px}
+  .seg button{min-height:36px;min-width:44px;padding:0 10px;border:0;border-radius:8px;background:transparent;
+    color:var(--mut);font:600 13px var(--mono);cursor:pointer}
+  .seg button.on{background:var(--surf2);color:var(--txt);box-shadow:inset 0 0 0 1px var(--bdr2)}
+  .joints{display:grid;grid-template-columns:1fr;gap:10px}
+  @media(min-width:640px){.joints{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  @media(min-width:1024px){.joints{grid-template-columns:repeat(3,minmax(0,1fr))}}
+  .jcard{background:var(--surf);border:1px solid var(--bdr);border-radius:14px;padding:12px;
+    display:grid;gap:9px;min-width:0}
+  .jhead{display:flex;align-items:baseline;justify-content:space-between;gap:8px}
+  .jname{display:flex;align-items:center;gap:7px;font-weight:600;font-size:14px}
+  .tled{width:8px;height:8px;border-radius:50%;background:#3f3f46;flex:none}
+  .tled.on{background:var(--green);box-shadow:0 0 8px rgba(16,185,129,.7)}
+  .jval{font:700 24px/1 var(--mono);font-variant-numeric:tabular-nums;letter-spacing:-.02em}
+  .jmeta{display:flex;justify-content:space-between;font:11px/1.2 var(--mono);color:var(--mut);
+    font-variant-numeric:tabular-nums}
+  .bar{height:6px;border-radius:999px;background:var(--bg);border:1px solid var(--bdr);overflow:hidden}
+  .bar-fill{height:100%;background:linear-gradient(90deg,#0284c7,var(--sky));border-radius:999px;transition:width .12s linear}
+  .jbtns{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+  .jog{min-height:54px;border-radius:11px;border:1px solid var(--bdr2);background:var(--surf2);
+    font:700 24px/1 var(--mono);cursor:pointer;display:grid;place-items:center;transition:background .08s}
+  .jog:hover{background:#2c2c32}
+  .jog.holding,.jog:active{background:#0284c7;border-color:var(--sky);color:#fff}
+  .feeds-panel{display:grid;gap:10px}
+  .feeds-head{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px}
+  .feeds-head h2{margin:0;font-size:14px;font-weight:700;letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
+  .feeds-grid{display:grid;grid-template-columns:1fr;gap:10px}
+  @media(min-width:720px){.feeds-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
+  .feed-card{background:var(--bg);border:1px solid var(--bdr);border-radius:12px;overflow:hidden;display:grid;min-width:0}
+  .feed-bar{padding:7px 10px;border-bottom:1px solid var(--bdr);display:flex;align-items:center;justify-content:space-between;gap:8px;
+    font:600 12px/1.2 var(--mono);color:var(--txt)}
+  .feed-label{display:inline-flex;align-items:center;gap:6px;font-size:13px;font-weight:700}
+  .feed-meta{display:inline-flex;align-items:center;gap:7px;color:var(--mut);font-size:11px;font-variant-numeric:tabular-nums}
+  .rec-badge{display:none;align-items:center;gap:4px;padding:2px 6px;border-radius:999px;font:700 10px/1.2 var(--mono);
+    color:#fecaca;background:rgba(220,38,38,.22);border:1px solid rgba(239,68,68,.55)}
+  .rec-badge.on{display:inline-flex}
+  .feed-stage{position:relative;aspect-ratio:16/9;background:#050507;display:grid;place-items:center;overflow:hidden}
+  .feed-stage img{width:100%;height:100%;object-fit:contain;display:none}
+  .feed-stage .cam-msg{padding:12px;text-align:center;font-size:13px;color:var(--dim)}
+  .xfer-bar{display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;
+    border-radius:9px;background:var(--bg);border:1px solid var(--bdr);font:12px/1.3 var(--mono);color:var(--mut)}
+  .xfer-bar strong{color:var(--txt)}
+  details.cams{background:var(--surf);border:1px solid var(--bdr);border-radius:14px;overflow:hidden}
+  details.cams summary{list-style:none;cursor:pointer;padding:12px 14px;display:flex;align-items:center;
+    justify-content:space-between;gap:8px;font-weight:600;user-select:none}
+  details.cams summary::-webkit-details-marker{display:none}
+  .cam-actions{display:flex;align-items:center;gap:6px}
+  .cam-grid{padding:0 12px 12px;display:grid;grid-template-columns:repeat(auto-fit,minmax(240px,1fr));gap:10px}
+  .cam-card{background:var(--bg);border:1px solid var(--bdr);border-radius:10px;overflow:hidden;display:grid}
+  .cam-head{padding:7px 10px;font:600 12px var(--mono);color:var(--mut);border-bottom:1px solid var(--bdr);
+    display:flex;justify-content:space-between}
+  .cam-view{position:relative;aspect-ratio:16/10;display:grid;place-items:center;background:#050507}
+  .cam-view img{width:100%;height:100%;object-fit:cover;display:none}
+  .cam-view .cam-msg{padding:12px;text-align:center;font-size:13px;color:var(--dim)}
+  .toast{position:fixed;left:50%;bottom:16px;transform:translateX(-50%);z-index:50;
+    background:#18181b;border:1px solid var(--bdr2);border-radius:10px;padding:9px 14px;
+    font:500 13px/1.3 var(--mono);box-shadow:0 10px 30px rgba(0,0,0,.55);opacity:0;
+    pointer-events:none;transition:opacity .18s;max-width:calc(100vw - 24px);text-align:center}
+  .toast.show{opacity:1}
+  .toast.err{border-color:rgba(239,68,68,.6);color:#fca5a5}
+  @media(max-width:639px){
+    .topbar{padding:8px 10px}
+    .top-btns{width:100%}
+    .top-btns .btn{flex:1;padding:8px 10px;font-size:13px}
+    .kbd{display:none}
+    .transfer-box{margin-left:0;width:100%;justify-content:space-between}
+    main{padding:10px;gap:10px}
+  }
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="topbar-in">
+    <div class="brand">
+      <h1>SO-101 Control</h1>
+      <span id="mode-pill" class="pill">--</span>
+      <span id="torque-pill" class="pill asleep"><span class="dot"></span><span id="torque-txt">Asleep</span></span>
+      <span id="temp-pill" class="pill">--°C</span>
+    </div>
+    <div class="top-btns">
+      <button id="btn-wake" class="btn wake">WAKE</button>
+      <button id="btn-park" class="btn park">PARK &amp; SLEEP</button>
+      <button id="btn-estop" class="btn estop">E-STOP <span class="kbd">ESC</span></button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <section class="panel quick-row">
+    <button id="btn-elbow-30" class="btn park">Elbow 30° &amp; Return</button>
+    <button id="btn-wrist" class="btn">Wrist +20°</button>
+    <button id="btn-unfold" class="btn">Unfold / Ready</button>
+    <button id="btn-c1c2" class="btn">C1 → C2 Transfer</button>
+    <div class="transfer-box">
+      <label for="sq-from">From</label>
+      <select id="sq-from" class="sq-sel"></select>
+      <span style="color:var(--mut)">→</span>
+      <label for="sq-to" style="padding-left:0">To</label>
+      <select id="sq-to" class="sq-sel"></select>
+      <button id="btn-run-sq" class="btn sm">Run</button>
+    </div>
+  </section>
+
+  <section id="live-feeds" class="panel feeds-panel" aria-label="Live camera feeds">
+    <div class="feeds-head">
+      <h2>
+        Live Cameras
+        <span id="feeds-pill" class="pill asleep"><span class="dot"></span><span id="feeds-status">Idle</span></span>
+      </h2>
+      <div class="cam-actions">
+        <button id="btn-feeds-toggle" class="btn sm" type="button" aria-pressed="false">Live Feeds: OFF</button>
+      </div>
+    </div>
+    <div class="feeds-grid">
+      <article class="feed-card" data-feed="logitech_overhead">
+        <div class="feed-bar">
+          <span class="feed-label"><span class="tled" id="led-overhead"></span>Overhead</span>
+          <span class="feed-meta">
+            <span class="rec-badge" id="rec-overhead"><span class="dot"></span>REC</span>
+            <span id="seq-overhead">#--</span>
+            <span id="ts-overhead">--:--:--</span>
+          </span>
+        </div>
+        <div class="feed-stage">
+          <img id="img-overhead" alt="Overhead camera feed">
+          <div id="msg-overhead" class="cam-msg">Preview off — click Live Feeds: ON</div>
+        </div>
+      </article>
+      <article class="feed-card" data-feed="innomaker_312">
+        <div class="feed-bar">
+          <span class="feed-label"><span class="tled" id="led-wrist"></span>Wrist</span>
+          <span class="feed-meta">
+            <span class="rec-badge" id="rec-wrist"><span class="dot"></span>REC</span>
+            <span id="seq-wrist">#--</span>
+            <span id="ts-wrist">--:--:--</span>
+          </span>
+        </div>
+        <div class="feed-stage">
+          <img id="img-wrist" alt="Wrist camera feed">
+          <div id="msg-wrist" class="cam-msg">Preview off — click Live Feeds: ON</div>
+        </div>
+      </article>
+    </div>
+    <div id="transfer-telemetry" class="xfer-bar">
+      <span>Transfer: <strong id="xfer-state">Idle</strong></span>
+      <span id="xfer-detail">Cameras idle — direct transfer ready</span>
+    </div>
+  </section>
+
+  <section class="panel ctrl-strip">
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <span style="font-size:12px;color:var(--mut);font-weight:600">STEP</span>
+      <div id="step-seg" class="seg" role="group" aria-label="Step size">
+        <button data-step="1">1°</button>
+        <button data-step="5" class="on">5°</button>
+        <button data-step="10">10°</button>
+        <button data-step="20">20°</button>
+        <button data-step="30">30°</button>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+      <button id="btn-single" class="btn sm" aria-pressed="false">Single-Joint Only: OFF</button>
+      <button id="btn-vision-assist" class="btn sm" aria-pressed="false">Vision Assist: OFF</button>
+    </div>
+  </section>
+
+  <section id="joints-grid" class="joints"></section>
+
+  <details id="cam-drawer" class="cams">
+    <summary>
+      <span>Cameras <span id="cam-count" class="pill" style="margin-left:6px">0</span></span>
+      <span class="cam-actions">
+        <button id="btn-cam-refresh" class="btn sm" type="button">Refresh</button>
+        <button id="btn-cam-live" class="btn sm" type="button">1 Hz: OFF</button>
+      </span>
+    </summary>
+    <div id="cam-grid" class="cam-grid">
+      <div class="cam-msg" style="padding:14px;color:var(--dim)">No cameras detected</div>
+    </div>
+  </details>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+
+<script>
+(() => {
+  const JOINTS = [
+    {id:"shoulder_pan",  label:"Shoulder Pan",  unit:"°", min:-110, max:110},
+    {id:"shoulder_lift", label:"Shoulder Lift", unit:"°", min:-110, max:110},
+    {id:"elbow_flex",    label:"Elbow Flex",    unit:"°", min:-110, max:110},
+    {id:"wrist_flex",    label:"Wrist Flex",    unit:"°", min:-110, max:110},
+    {id:"wrist_roll",    label:"Wrist Roll",    unit:"°", min:-160, max:160},
+    {id:"gripper",       label:"Gripper",       unit:"%", min:0,    max:100},
+  ];
+  const FILES = ["A","B","C","D","E","F","G","H"];
+  let stepSize = 5, singleOnly = false, visionAssist = false, holdToken = 0, sweepToken = 0, elbowSweepRunning = false, camLive = false, camTimer = null;
+  let knownCams = [], camUrls = {}, lastTransferDone = null, toastTimer = null;
+  let feedsActive = false, feedLoopToken = 0;
+  const PRIMARY_FEEDS = [
+    {id:"logitech_overhead", key:"overhead", label:"Overhead"},
+    {id:"innomaker_312",     key:"wrist",    label:"Wrist"},
+  ];
+  const feedUrls = {}, feedLastSeq = {};
+
+  const $ = (id) => document.getElementById(id);
+  const delay = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  function toast(msg, isErr = false) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.className = "toast show" + (isErr ? " err" : "");
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  async function api(path, body = null) {
+    const opts = body === null
+      ? {method:"GET", cache:"no-store"}
+      : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
+    const res = await fetch(path, opts);
+    if (res.status === 401) { location.href = "/login?next=" + encodeURIComponent(location.pathname); return null; }
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || `HTTP ${res.status}`);
+    return data;
+  }
+
+  // Populate A1..H8 selects
+  const sqFrom = $("sq-from"), sqTo = $("sq-to");
+  for (const f of FILES) for (let r = 1; r <= 8; r++) {
+    const sq = f + r;
+    sqFrom.add(new Option(sq, sq));
+    sqTo.add(new Option(sq, sq));
+  }
+  sqFrom.value = "C1"; sqTo.value = "C2";
+
+  // Build joint cards
+  const grid = $("joints-grid");
+  const cards = {};
+  for (const j of JOINTS) {
+    const el = document.createElement("article");
+    el.className = "jcard";
+    el.innerHTML = `
+      <div class="jhead">
+        <div class="jname"><span class="tled"></span>${j.label}</div>
+        <div class="jval">--${j.unit}</div>
+      </div>
+      <div class="bar"><div class="bar-fill" style="width:50%"></div></div>
+      <div class="jmeta"><span class="m-raw">raw --</span><span class="m-tl">--°C · --%</span></div>
+      <div class="jbtns">
+        <button class="jog" data-dir="-1" aria-label="${j.label} minus">−</button>
+        <button class="jog" data-dir="1" aria-label="${j.label} plus">+</button>
+      </div>`;
+    grid.appendChild(el);
+    const [bMinus, bPlus] = el.querySelectorAll(".jog");
+    cards[j.id] = {
+      spec: j,
+      led: el.querySelector(".tled"),
+      val: el.querySelector(".jval"),
+      fill: el.querySelector(".bar-fill"),
+      raw: el.querySelector(".m-raw"),
+      tl: el.querySelector(".m-tl"),
+    };
+    for (const btn of [bMinus, bPlus]) {
+      const dir = Number(btn.dataset.dir);
+      const stop = () => { holdToken++; btn.classList.remove("holding"); };
+      btn.addEventListener("pointerdown", (e) => {
+        e.preventDefault();
+        btn.setPointerCapture?.(e.pointerId);
+        const token = ++holdToken;
+        btn.classList.add("holding");
+        (async () => {
+          const ok = await sendStep(j.id, dir * stepSize, 0.28);
+          if (!ok || holdToken !== token) return;
+          await delay(140);
+          while (holdToken === token) {
+            const cont = await sendStep(j.id, dir * stepSize, 0.25);
+            if (!cont || holdToken !== token) break;
+            await delay(35);
+          }
+        })();
+      });
+      btn.addEventListener("pointerup", stop);
+      btn.addEventListener("pointercancel", stop);
+      btn.addEventListener("lostpointercapture", stop);
+    }
+  }
+  window.addEventListener("blur", () => { holdToken++; });
+
+  async function sendStep(joint, delta, duration_s) {
+    try {
+      const res = await api("/api/step", {joint, delta, duration_s, single_joint_only: singleOnly});
+      if (res && res.arm) renderArm(res.arm);
+      return true;
+    } catch (err) {
+      toast(err.message, true);
+      return false;
+    }
+  }
+
+  async function triggerAction(path, body, okMsg) {
+    sweepToken++;
+    try {
+      const res = await api(path, body || {});
+      if (res && res.arm) renderArm(res.arm);
+      if (res && res.wrist_toggle) renderWrist(res.wrist_toggle);
+      if (okMsg) toast(okMsg);
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  async function runElbow30AndReturn() {
+    if (elbowSweepRunning) return;
+    const btn = $("btn-elbow-30");
+    elbowSweepRunning = true;
+    const myToken = ++sweepToken;
+    btn.disabled = true;
+    btn.classList.add("active");
+    const aborted = (res) => sweepToken !== myToken || Boolean(res?.arm?.estop_triggered);
+    try {
+      const st = await api("/api/status");
+      if (aborted(st)) return;
+      const startDeg = st?.arm?.positions?.elbow_flex;
+      if (typeof startDeg !== "number") throw new Error("Elbow position unavailable");
+      const lim = st?.arm?.limits?.elbow_flex;
+      const lo = Array.isArray(lim) ? lim[0] : (typeof lim?.min === "number" ? lim.min : -95);
+      const delta = (startDeg - 30 >= lo + 2) ? -30 : 30;
+      const raisedDeg = startDeg + delta;
+
+      btn.textContent = "Waking…";
+      const woke = await api("/api/wake", {torque_ramp_s: 0.4});
+      if (woke?.arm) renderArm(woke.arm);
+      if (aborted(woke)) return;
+
+      btn.textContent = "Lifting 30°…";
+      const up = await api("/api/move", {targets: {elbow_flex: raisedDeg}, duration_s: 2.5, hold: true});
+      if (up?.arm) renderArm(up.arm);
+      if (aborted(up)) return;
+
+      btn.textContent = "Holding 30°…";
+      for (let i = 0; i < 15; i++) {
+        await delay(100);
+        if (sweepToken !== myToken) return;
+      }
+
+      btn.textContent = "Returning…";
+      const back = await api("/api/move", {targets: {elbow_flex: startDeg}, duration_s: 2.5, hold: true});
+      if (back?.arm) renderArm(back.arm);
+      if (aborted(back)) return;
+
+      btn.textContent = "Sleeping…";
+      const sl = await api("/api/sleep", {soft_ramp_s: 1.0, use_damping: true});
+      if (sl?.arm) renderArm(sl.arm);
+      if (!aborted(sl)) toast("Elbow 30° lift & return complete — asleep");
+    } catch (err) {
+      if (sweepToken === myToken) toast("Elbow 30° failed: " + err.message, true);
+    } finally {
+      btn.textContent = "Elbow 30° & Return";
+      btn.classList.remove("active");
+      btn.disabled = false;
+      elbowSweepRunning = false;
+    }
+  }
+
+  async function doEstop() {
+    holdToken++;
+    sweepToken++;
+    try {
+      const res = await api("/api/estop", {});
+      if (res && res.arm) renderArm(res.arm);
+      if (res && res.wrist_toggle) renderWrist(res.wrist_toggle);
+      toast("E-STOP — torque disabled", true);
+    } catch (err) {
+      toast("E-STOP failed: " + err.message, true);
+    }
+  }
+
+  $("btn-wake").onclick = () => triggerAction("/api/wake", {}, "Arm awake");
+  $("btn-park").onclick = () => triggerAction("/api/park", {}, "Parked & asleep");
+  $("btn-estop").onclick = doEstop;
+  $("btn-elbow-30").onclick = runElbow30AndReturn;
+  $("btn-wrist").onclick = () => triggerAction("/api/wrist_toggle", {angle_deg: 20, duration_s: 0.7});
+  $("btn-unfold").onclick = () => triggerAction("/api/unfold", {}, "Unfolded to ready pose");
+  $("btn-c1c2").onclick = () => triggerAction("/api/transfer", {from_sq:"C1", to_sq:"C2", observed: visionAssist}, "Transfer C1 → C2 started");
+  $("btn-run-sq").onclick = () => triggerAction(
+    "/api/transfer", {from_sq: sqFrom.value, to_sq: sqTo.value, observed: visionAssist}, `Transfer ${sqFrom.value} → ${sqTo.value} started`
+  );
+  window.addEventListener("keydown", (e) => { if (e.key === "Escape") { e.preventDefault(); doEstop(); } });
+
+  $("step-seg").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-step]");
+    if (!b) return;
+    stepSize = Number(b.dataset.step);
+    for (const x of $("step-seg").children) x.classList.toggle("on", x === b);
+  });
+
+  $("btn-single").onclick = () => {
+    singleOnly = !singleOnly;
+    $("btn-single").textContent = `Single-Joint Only: ${singleOnly ? "ON" : "OFF"}`;
+    $("btn-single").classList.toggle("active", singleOnly);
+    $("btn-single").setAttribute("aria-pressed", String(singleOnly));
+  };
+
+  $("btn-vision-assist").onclick = () => {
+    visionAssist = !visionAssist;
+    $("btn-vision-assist").textContent = `Vision Assist: ${visionAssist ? "ON" : "OFF"}`;
+    $("btn-vision-assist").classList.toggle("active", visionAssist);
+    $("btn-vision-assist").setAttribute("aria-pressed", String(visionAssist));
+  };
+
+  function renderWrist(wt) {
+    if (!wt) return;
+    const turned = wt.state === "turned";
+    const btn = $("btn-wrist");
+    btn.classList.toggle("active", turned);
+    btn.textContent = turned ? "Return Wrist to Rest" : `Wrist +${Math.round(wt.angle_deg ?? 20)}°`;
+  }
+
+  function extractArmFields(arm) {
+    const pos = arm.positions || {};
+    const raw = arm.raw || arm.raw_positions || {};
+    const trq = arm.torque_enabled || arm.torque || {};
+    const tmp = arm.temperature_c || arm.temperatures || {};
+    const lod = arm.load || arm.loads || {};
+    const lim = arm.limits || {};
+    return {pos, raw, trq, tmp, lod, lim};
+  }
+
+  function renderArm(arm, busyOverride = false) {
+    if (!arm) return;
+    const isSim = arm.mode === "sim" || Boolean(arm.sim);
+    const mp = $("mode-pill");
+    mp.textContent = isSim ? "SIM" : "LIVE";
+    mp.className = "pill " + (isSim ? "sim" : "live");
+
+    const {pos, raw, trq, tmp, lod, lim} = extractArmFields(arm);
+    const isEstop = Boolean(arm.estop_triggered);
+    const anyTorque = Boolean(arm.awake) || Object.values(trq).some((v) => v === 1 || v === true);
+    const isBusy = Boolean(busyOverride || arm.busy);
+    const tp = $("torque-pill");
+    if (isEstop) {
+      tp.className = "pill crit";
+      $("torque-txt").textContent = "E-STOP";
+    } else {
+      tp.className = "pill " + (isBusy ? "busy" : anyTorque ? "awake" : "asleep");
+      $("torque-txt").textContent = isBusy ? (arm.active_action || "Moving") : anyTorque ? "Awake" : "Asleep";
+    }
+
+    let maxT = null;
+    for (const j of JOINTS) {
+      const c = cards[j.id];
+      const p = pos[j.id];
+      const r = raw[j.id];
+      const t = tmp[j.id];
+      const l = lod[j.id];
+      const on = trq[j.id] === 1 || trq[j.id] === true;
+      c.led.classList.toggle("on", on);
+      c.val.textContent = typeof p === "number" ? `${p.toFixed(1)}${j.unit}` : `--${j.unit}`;
+      c.raw.textContent = typeof r === "number" ? `raw ${Math.round(r)}` : "raw --";
+      const tTxt = typeof t === "number" ? `${Math.round(t)}°C` : "--°C";
+      const lTxt = typeof l === "number" ? `${Math.round(Math.abs(l))}%` : "--%";
+      c.tl.textContent = `${tTxt} · ${lTxt}`;
+      if (typeof t === "number") maxT = maxT === null ? t : Math.max(maxT, t);
+      const jl = lim[j.id];
+      const lo = Array.isArray(jl) ? jl[0] : (jl && typeof jl.min === "number" ? jl.min : j.min);
+      const hi = Array.isArray(jl) ? jl[1] : (jl && typeof jl.max === "number" ? jl.max : j.max);
+      if (typeof p === "number" && hi > lo) {
+        const pct = Math.max(0, Math.min(100, ((p - lo) / (hi - lo)) * 100));
+        c.fill.style.width = pct.toFixed(1) + "%";
+      }
+    }
+    const tempEl = $("temp-pill");
+    tempEl.textContent = maxT === null ? "--°C" : `${Math.round(maxT)}°C`;
+    tempEl.className = "pill" + (maxT >= 65 ? " crit" : maxT >= 50 ? " hot" : "");
+  }
+
+  async function fetchFeedOnce(feed) {
+    const img = $(`img-${feed.key}`);
+    const msg = $(`msg-${feed.key}`);
+    const seqEl = $(`seq-${feed.key}`);
+    const tsEl = $(`ts-${feed.key}`);
+    const led = $(`led-${feed.key}`);
+    if (!img) return;
+    try {
+      const res = await fetch(`/api/camera/${encodeURIComponent(feed.id)}.jpg?t=${Date.now()}`, {cache:"no-store"});
+      if (res.status === 200) {
+        const seq = res.headers.get("X-Frame-Seq");
+        const wall = res.headers.get("X-Frame-Wall");
+        const isSame = seq && feedLastSeq[feed.key] === seq;
+        if (!isSame) {
+          const blob = await res.blob();
+          const url = URL.createObjectURL(blob);
+          const prev = feedUrls[feed.key];
+          feedUrls[feed.key] = url;
+          img.src = url;
+          img.style.display = "block";
+          msg.style.display = "none";
+          if (prev) setTimeout(() => URL.revokeObjectURL(prev), 250);
+          if (seq) feedLastSeq[feed.key] = seq;
+        }
+        led.classList.add("on");
+        seqEl.textContent = seq ? `#${seq}` : "live";
+        const dt = wall ? new Date(Number(wall) * 1000) : new Date();
+        tsEl.textContent = dt.toLocaleTimeString([], {hour12:false});
+        return;
+      }
+      if (!feedUrls[feed.key]) {
+        led.classList.remove("on");
+        msg.textContent = `${feed.label} camera unavailable`;
+        msg.style.display = "block";
+      }
+    } catch (_) {
+      if (!feedUrls[feed.key]) {
+        led.classList.remove("on");
+        msg.textContent = `${feed.label} reconnecting…`;
+        msg.style.display = "block";
+      }
+    }
+  }
+
+  async function runFeedLoop(feed, token) {
+    while (feedsActive && feedLoopToken === token) {
+      const t0 = performance.now();
+      if (document.visibilityState !== "hidden") {
+        await fetchFeedOnce(feed);
+      }
+      const elapsed = performance.now() - t0;
+      await delay(Math.max(250, 1000 - elapsed));
+    }
+  }
+
+  $("btn-feeds-toggle").onclick = () => {
+    feedsActive = !feedsActive;
+    feedLoopToken++;
+    const btn = $("btn-feeds-toggle");
+    btn.textContent = `Live Feeds: ${feedsActive ? "ON" : "OFF"}`;
+    btn.classList.toggle("active", feedsActive);
+    btn.setAttribute("aria-pressed", String(feedsActive));
+    if (feedsActive) {
+      const tok = feedLoopToken;
+      for (const f of PRIMARY_FEEDS) runFeedLoop(f, tok);
+    } else {
+      for (const f of PRIMARY_FEEDS) {
+        $(`led-${f.key}`)?.classList.remove("on");
+      }
+    }
+  };
+
+  function updateFeedStatuses(st) {
+    const streams = st.camera_streams || {};
+    const anyShared = Object.keys(streams).length > 0;
+    const pill = $("feeds-pill");
+    const statusTxt = $("feeds-status");
+    const ovSt = streams.logitech_overhead;
+    const wrSt = streams.innomaker_312;
+    if (anyShared) {
+      const bothUp = Boolean(ovSt?.running && wrSt?.running);
+      pill.className = "pill " + (bothUp ? "live" : "sim");
+      const ovFps = ovSt?.fps ? `${ovSt.fps.toFixed(0)} fps` : "--";
+      const wrFps = wrSt?.fps ? `${wrSt.fps.toFixed(0)} fps` : "--";
+      statusTxt.textContent = `Shared · Ov ${ovFps} · Wr ${wrFps}`;
+    } else {
+      pill.className = "pill asleep";
+      statusTxt.textContent = st.arm?.mode === "sim" ? "SIM (Idle)" : "Idle";
+    }
+    const recOv = $("rec-overhead");
+    const recWr = $("rec-wrist");
+    if (recOv) recOv.classList.toggle("on", Boolean(ovSt?.recording || (st.transfer?.running && st.transfer?.record_video)));
+    if (recWr) recWr.classList.toggle("on", Boolean(wrSt?.recording || (st.transfer?.running && st.transfer?.record_video)));
+
+    const xState = $("xfer-state");
+    const xDetail = $("xfer-detail");
+    if (!xState || !xDetail) return;
+    if (st.transfer?.running) {
+      xState.textContent = `Running ${st.transfer.from_sq} → ${st.transfer.to_sq}`;
+      xDetail.textContent = st.transfer.observed ? "Vision Assist active during transfer" : "Direct transfer running";
+    } else if (st.last_transfer) {
+      const lt = st.last_transfer;
+      const ok = Boolean(lt.ok);
+      xState.textContent = ok
+        ? `Done ${lt.from_sq} → ${lt.to_sq}`
+        : `Aborted (${lt.stage || "error"}): ${lt.error || "failed"}`;
+      const parts = [];
+      const wa = lt.wrist_alignment;
+      if (wa && typeof wa.applied_df_mm === "number") {
+        parts.push(`Align (${wa.applied_df_mm >= 0 ? "+" : ""}${wa.applied_df_mm.toFixed(1)}, ${wa.applied_dr_mm >= 0 ? "+" : ""}${wa.applied_dr_mm.toFixed(1)}) mm`);
+      }
+      const rc = lt.release_compensation_mm;
+      if (rc && rc.applied) {
+        parts.push(`Comp (${rc.df_mm >= 0 ? "+" : ""}${rc.df_mm.toFixed(1)}, ${rc.dr_mm >= 0 ? "+" : ""}${rc.dr_mm.toFixed(1)}) mm`);
+      }
+      const pv = lt.post_release_verification;
+      if (pv && typeof pv.to_error_mm === "number") {
+        parts.push(`Overhead err ${pv.to_error_mm.toFixed(2)} ± ${(pv.to_uncertainty_mm ?? 0).toFixed(2)} mm`);
+      }
+      xDetail.textContent = parts.length ? parts.join(" · ") : (lt.error || "Ready");
+    } else {
+      xState.textContent = "Idle";
+      xDetail.textContent = anyShared ? "Overhead + Wrist shared stream active" : "Cameras idle — direct transfer ready";
+    }
+  }
+
+  function syncCameras(cams) {
+    if (!Array.isArray(cams)) return;
+    $("cam-count").textContent = String(cams.length);
+    const ids = cams.map((c) => c.id || c.camera_id || c.name).join("|");
+    if (ids === knownCams.map((c) => c.id).join("|")) return;
+    knownCams = cams.map((c) => ({id: c.id || c.camera_id || c.name, label: c.label || c.name || c.id}));
+    const cg = $("cam-grid");
+    if (!knownCams.length) {
+      cg.innerHTML = `<div class="cam-msg" style="padding:14px;color:var(--dim)">No cameras detected</div>`;
+      return;
+    }
+    cg.innerHTML = knownCams.map((c) => `
+      <div class="cam-card" data-cam="${c.id}">
+        <div class="cam-head"><span>${c.label}</span><span class="cam-ts">--</span></div>
+        <div class="cam-view"><img><div class="cam-msg">Click Refresh to load</div></div>
+      </div>`).join("");
+    if ($("cam-drawer").open) refreshCameras();
+  }
+
+  async function refreshCameras() {
+    for (const c of knownCams) {
+      const card = document.querySelector(`.cam-card[data-cam="${CSS.escape(c.id)}"]`);
+      if (!card) continue;
+      const img = card.querySelector("img"), msg = card.querySelector(".cam-msg"), ts = card.querySelector(".cam-ts");
+      try {
+        const res = await fetch(`/api/camera/${encodeURIComponent(c.id)}.jpg?t=${Date.now()}`, {cache:"no-store"});
+        if (res.status === 200) {
+          const blob = await res.blob();
+          if (camUrls[c.id]) URL.revokeObjectURL(camUrls[c.id]);
+          camUrls[c.id] = URL.createObjectURL(blob);
+          img.src = camUrls[c.id];
+          img.style.display = "block";
+          msg.style.display = "none";
+          ts.textContent = new Date().toLocaleTimeString([], {hour12:false});
+          continue;
+        }
+      } catch (_) {}
+      img.style.display = "none";
+      msg.textContent = "Camera in use by Workbench";
+      msg.style.display = "block";
+    }
+  }
+
+  $("btn-cam-refresh").onclick = (e) => { e.preventDefault(); e.stopPropagation(); $("cam-drawer").open = true; refreshCameras(); };
+  $("btn-cam-live").onclick = (e) => {
+    e.preventDefault(); e.stopPropagation();
+    camLive = !camLive;
+    $("btn-cam-live").textContent = `1 Hz: ${camLive ? "ON" : "OFF"}`;
+    $("btn-cam-live").classList.toggle("active", camLive);
+    clearInterval(camTimer);
+    if (camLive) { $("cam-drawer").open = true; refreshCameras(); camTimer = setInterval(refreshCameras, 1000); }
+  };
+  $("cam-drawer").addEventListener("toggle", () => {
+    if ($("cam-drawer").open) {
+      if (knownCams.length) refreshCameras();
+    } else if (camLive) {
+      camLive = false;
+      clearInterval(camTimer);
+      $("btn-cam-live").textContent = "1 Hz: OFF";
+      $("btn-cam-live").classList.remove("active");
+    }
+  });
+
+  async function poll() {
+    try {
+      const st = await api("/api/status");
+      if (st) {
+        renderArm(st.arm, st.busy || st.transfer?.running);
+        renderWrist(st.wrist_toggle);
+        syncCameras(st.cameras);
+        updateFeedStatuses(st);
+        if (st.transfer?.finished_at && st.transfer.finished_at !== lastTransferDone) {
+          lastTransferDone = st.transfer.finished_at;
+          toast(st.transfer.error
+            ? `Transfer failed: ${st.transfer.error}`
+            : `Transfer ${st.transfer.from_sq} → ${st.transfer.to_sq} complete`, Boolean(st.transfer.error));
+        }
+      }
+    } catch (_) {}
+    setTimeout(poll, 250);
+  }
+  poll();
+})();
+</script>
+</body>
+</html>

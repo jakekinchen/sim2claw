@@ -57,7 +57,7 @@ def main() -> int:
     baseline = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(baseline)
 
-    index = root / "outputs/operations/index.sqlite"
+    index = core._safe_path(root, f"{core.OPERATIONS_DIR}/index.sqlite")
 
     @contextmanager
     def readonly(_root: Path):

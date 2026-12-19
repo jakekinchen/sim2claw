@@ -15,7 +15,7 @@ import subprocess
 import time
 import zlib
 from collections import Counter
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator
@@ -28,6 +28,8 @@ TEXT_SUFFIXES = {".md", ".json", ".jsonl", ".log", ".txt", ".stdout", ".stderr",
 ROOTS = ("docs", "configs/decisions", "outputs", "runs", ".factory", ".inspect_ai", "output", "artifacts", "tmp")
 EXCLUDED_DIRS = {".git", ".venv", "__pycache__", "node_modules", "sealed", "heldout", "held-out"}
 GENERATED = {"outputs/operations", "outputs/operations-audit", "docs/operations"}
+OPERATIONS_DIR = ".sim2claw/operations"
+LEGACY_OPERATIONS_DIR = "outputs/operations"
 
 
 def _utc() -> str:
@@ -60,9 +62,9 @@ def _git(root: Path, *args: str) -> str:
 @contextmanager
 def _db(root: Path) -> Iterator[sqlite3.Connection]:
     root = root.resolve()
-    directory = _safe_path(root, "outputs/operations")
+    directory = _safe_path(root, OPERATIONS_DIR)
     directory.mkdir(parents=True, exist_ok=True)
-    path = _safe_path(root, "outputs/operations/index.sqlite")
+    path = _safe_path(root, f"{OPERATIONS_DIR}/index.sqlite")
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
     try:
@@ -104,9 +106,9 @@ def _journal(root: Path) -> Iterator[sqlite3.Connection]:
     cannot duplicate notes. A journal is user data and must not be cache-pruned.
     """
     root = root.resolve()
-    directory = _safe_path(root, "outputs/operations")
+    directory = _safe_path(root, OPERATIONS_DIR)
     directory.mkdir(parents=True, exist_ok=True)
-    path = _safe_path(root, "outputs/operations/journal.sqlite")
+    path = _safe_path(root, f"{OPERATIONS_DIR}/journal.sqlite")
     db = sqlite3.connect(path, timeout=30)
     db.row_factory = sqlite3.Row
     try:
@@ -123,22 +125,7 @@ def _journal(root: Path) -> Iterator[sqlite3.Connection]:
         if identity and identity[0] != str(root):
             raise ValueError("journal belongs to a different repository; preserve it in its original root")
         db.execute("INSERT OR IGNORE INTO metadata VALUES ('root', ?)", (str(root),))
-        migrated = db.execute("SELECT value FROM metadata WHERE key='legacy_index_migration'").fetchone()
-        if migrated is None:
-            legacy_path = _safe_path(root, "outputs/operations/index.sqlite")
-            if legacy_path.exists():
-                legacy = sqlite3.connect(legacy_path.as_uri() + "?mode=ro", uri=True, timeout=30)
-                try:
-                    legacy_identity = legacy.execute("SELECT value FROM metadata WHERE key='root'").fetchone()
-                    if legacy_identity is None or legacy_identity[0] != str(root):
-                        raise ValueError("legacy index belongs to a different repository; annotation migration refused")
-                    has_events = legacy.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'").fetchone()
-                    if has_events:
-                        rows = legacy.execute("SELECT id,at,kind,message,subject FROM events ORDER BY id").fetchall()
-                        db.executemany("INSERT INTO events(id,at,kind,message,subject) VALUES (?,?,?,?,?)", rows)
-                finally:
-                    legacy.close()
-            db.execute("INSERT INTO metadata VALUES ('legacy_index_migration', ?)", (_utc(),))
+        _migrate_annotations(root, db)
         db.commit()
         yield db
     except BaseException:
@@ -146,6 +133,36 @@ def _journal(root: Path) -> Iterator[sqlite3.Connection]:
         raise
     finally:
         db.close()
+
+
+def _migrate_annotations(root: Path, db: sqlite3.Connection) -> None:
+    if db.execute("SELECT 1 FROM metadata WHERE key='legacy_storage_migration'").fetchone():
+        return
+    try:
+        legacy_path = _safe_path(root, f"{LEGACY_OPERATIONS_DIR}/journal.sqlite")
+        if not legacy_path.exists():
+            legacy_path = _safe_path(root, f"{LEGACY_OPERATIONS_DIR}/index.sqlite")
+    except ValueError:
+        # Leave an offloaded archive alone. Retry if it becomes a local path.
+        return
+    if legacy_path.exists():
+        with closing(sqlite3.connect(legacy_path.as_uri() + "?mode=ro", uri=True, timeout=30)) as legacy:
+            identity = legacy.execute("SELECT value FROM metadata WHERE key='root'").fetchone()
+            if identity is None or identity[0] != str(root):
+                raise ValueError("legacy operations storage belongs to a different repository; annotation migration refused")
+            has_events = legacy.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='events'"
+            ).fetchone()
+            if has_events:
+                rows = legacy.execute("SELECT id,at,kind,message,subject FROM events ORDER BY id").fetchall()
+                if db.execute("SELECT 1 FROM events LIMIT 1").fetchone():
+                    db.executemany(
+                        "INSERT INTO events(at,kind,message,subject) VALUES (?,?,?,?)",
+                        [row[1:] for row in rows],
+                    )
+                else:
+                    db.executemany("INSERT INTO events(id,at,kind,message,subject) VALUES (?,?,?,?,?)", rows)
+    db.execute("INSERT INTO metadata VALUES ('legacy_storage_migration', ?)", (_utc(),))
 
 
 def _kind(path: str) -> str:
@@ -397,6 +414,9 @@ def status(root: Path) -> dict[str, Any]:
         coverage = json.loads(row[0]) if row else {"status": "not_indexed", "total": 0, "indexed": 0}
     with _journal(root) as db:
         event_count = db.execute("SELECT count(*) FROM events").fetchone()[0]
+        legacy_journal_deferred = db.execute(
+            "SELECT 1 FROM metadata WHERE key='legacy_storage_migration'"
+        ).fetchone() is None
     try:
         from ..agent_context import compile_agent_context
         authority = compile_agent_context(root, role="manager")
@@ -404,6 +424,7 @@ def status(root: Path) -> dict[str, Any]:
         authority = {"status": "unavailable", "execution_admitted": False, "error": str(error)}
     return {"schema_version": SCHEMA, "observed_at": _utc(), "root": str(root), "coverage": coverage,
             "authority": authority, "event_count": event_count,
+            "legacy_journal_deferred": legacy_journal_deferred,
             "operations_authority": "inspect_and_annotate_only", "index_semantics": "historical source text; scan refreshes index; retrieved spans are hash-checked on read"}
 
 

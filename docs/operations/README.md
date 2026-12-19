@@ -141,18 +141,20 @@ on a source line and returns bounded excerpts. It does not infer synonyms or
 causal equivalence. A brief can use individual meaningful terms when the joint
 query has no hits; its exact included sources are inspectable.
 
-`outputs/operations/index.sqlite` is a derived cache. Source bytes are compressed;
+`.sim2claw/operations/index.sqlite` is a derived cache. Source bytes are compressed;
 an explicit rescan hashes content even when file length and timestamps appear
 unchanged. Deleting a source removes its searchable spans on the next scan and
 retains a coverage tombstone. The index is bound to its repository's absolute
 root and must be rebuilt after relocation. Concurrent scans are serialized by
 SQLite transactions; this is not a distributed database.
 
-**`outputs/operations/journal.sqlite` is user data. Preserve it.** It is separate
+**`.sim2claw/operations/journal.sqlite` is user data. Preserve it.** It is separate
 from the disposable index, serializes concurrent appends, and survives index
 deletion/rebuild. Do not delete the whole operations directory when resetting
-the cache. Generated reports and scan receipts live in the same ignored output
-directory; none is added to Git.
+the cache. The first open imports annotations from local legacy operations
+storage under `outputs/` and preserves the original files. Symlinked archives
+are skipped until they are available as local paths. Generated reports and
+scan receipts still use the ignored output directory.
 
 The report is a saved, offline snapshot. It searches paths, metadata and the
 first 600 characters of each source; the CLI searches the broader index and

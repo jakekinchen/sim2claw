@@ -52,6 +52,7 @@ class ThreeReplayViewer {
     this.lastWallTime = performance.now();
     this.onTime = null;
     this.onPlayState = null;
+    this.onSpatialFrame = null;
     this.cameraHome = null;
     this.portraitInspection = null;
     this.renderWidth = 0;
@@ -351,6 +352,17 @@ class ThreeReplayViewer {
       group.quaternion.copy(firstQuaternion).slerp(secondQuaternion, alpha);
     });
     this.updateContacts(alpha < 0.5 ? first.c : second.c);
+    this.onSpatialFrame?.({
+      trace: this.trace,
+      manifest: this.manifest,
+      frameIndex: low,
+      alpha,
+      first,
+      second,
+      contacts: alpha < 0.5 ? first.c : second.c,
+      current: this.currentTime,
+      duration,
+    });
     this.onTime?.({
       current: this.currentTime,
       duration,

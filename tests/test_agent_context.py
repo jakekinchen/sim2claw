@@ -181,6 +181,7 @@ def test_compiler_rejects_shadow_control_plane_and_queue_hash_drift(
     with pytest.raises(AgentContextError, match="not explicitly archived"):
         compile_agent_context(root, role="manager")
 
+
     state["autonomous_dev_loop"][
         "operational_scope"
     ] = "historical_closed_by_terminal_packet"
@@ -190,6 +191,32 @@ def test_compiler_rejects_shadow_control_plane_and_queue_hash_drift(
     )
     with pytest.raises(AgentContextError, match="queue binding hash drift"):
         compile_agent_context(root, role="manager")
+
+
+def test_offloaded_outputs_preserve_local_preflight_and_evidence_search(tmp_path: Path) -> None:
+    from sim2claw.ops import core
+
+    repository = tmp_path / "repository"
+    repository.mkdir()
+    root = _repo(repository)
+    archive = tmp_path / "archive"
+    closeout = archive / "dev-loop/final/merge-readiness-packet.json"
+    closeout.parent.mkdir(parents=True)
+    closeout.write_text('{"evidence":"external_marker"}', encoding="utf-8")
+    (root / "outputs").symlink_to(archive, target_is_directory=True)
+    (root / "docs/activation.md").write_text("activation_readback marker", encoding="utf-8")
+
+    packet = compile_agent_context(root, role="executor")
+    terminal = packet["historical_control_planes"][0]["terminal_packet"]
+    assert terminal["local_verification"] == "offloaded_symlink"
+    assert terminal["locally_verified"] is False
+    assert packet["execution_admitted"] is False
+    assert check_agent_workspace(root)["status"] == "pass"
+    brief = core.brief(root, "activation_readback", refresh=True)
+    assert any(row["path"] == "docs/activation.md" for row in brief["sources"])
+    assert core.search(root, "external_marker") == []
+    assert core.status(root)["legacy_journal_deferred"] is True
+    assert not (archive / "operations").exists()
 
 
 def test_compiler_rejects_goal_drift_widened_authority_and_active_unscoped_write(

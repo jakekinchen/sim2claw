@@ -6,12 +6,14 @@ outputs are diagnostic evidence only and are not admitted as ACT training data.
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import re
 import signal
 import shutil
 import subprocess
+import sys
 import time
 from collections.abc import Callable
 from datetime import UTC, datetime
@@ -77,6 +79,89 @@ def discover_avfoundation_camera(
     }
 
 
+def list_avfoundation_device_identities() -> list[dict[str, str]]:
+    """Query macOS AVFoundation video device identities in AVFoundation order.
+
+    Matches the exact ``[AVCaptureDevice devicesWithMediaType:AVMediaTypeVideo]``
+    ordering used by ffmpeg's avfoundation input device so duplicate UVC camera
+    names (such as two InnoMaker cameras) bind stably by hardware ``uniqueID``.
+    """
+
+    if sys.platform != "darwin":
+        return []
+    try:
+        objc = ctypes.cdll.LoadLibrary("/usr/lib/libobjc.A.dylib")
+        ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/Foundation.framework/Foundation"
+        )
+        ctypes.cdll.LoadLibrary(
+            "/System/Library/Frameworks/AVFoundation.framework/AVFoundation"
+        )
+
+        objc.objc_getClass.argtypes = [ctypes.c_char_p]
+        objc.objc_getClass.restype = ctypes.c_void_p
+        objc.sel_registerName.argtypes = [ctypes.c_char_p]
+        objc.sel_registerName.restype = ctypes.c_void_p
+
+        msg_ptr_0 = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p)(
+            ("objc_msgSend", objc)
+        )
+        msg_ptr_cstr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p
+        )(("objc_msgSend", objc))
+        msg_ptr_ptr = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", objc))
+        msg_ptr_ulong = ctypes.CFUNCTYPE(
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_ulong
+        )(("objc_msgSend", objc))
+        msg_ulong_0 = ctypes.CFUNCTYPE(
+            ctypes.c_ulong, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", objc))
+        msg_cstr_0 = ctypes.CFUNCTYPE(
+            ctypes.c_char_p, ctypes.c_void_p, ctypes.c_void_p
+        )(("objc_msgSend", objc))
+
+        sel = lambda name: objc.sel_registerName(name.encode("ascii"))
+
+        def to_py(ns_str: int | None) -> str:
+            if not ns_str:
+                return ""
+            raw = msg_cstr_0(ns_str, sel("UTF8String"))
+            return raw.decode("utf-8", errors="replace") if raw else ""
+
+        pool_cls = objc.objc_getClass(b"NSAutoreleasePool")
+        pool = msg_ptr_0(msg_ptr_0(pool_cls, sel("alloc")), sel("init"))
+        try:
+            ns_string_cls = objc.objc_getClass(b"NSString")
+            media_type = msg_ptr_cstr(
+                ns_string_cls, sel("stringWithUTF8String:"), b"vide"
+            )
+            av_device_cls = objc.objc_getClass(b"AVCaptureDevice")
+            devices = msg_ptr_ptr(
+                av_device_cls, sel("devicesWithMediaType:"), media_type
+            )
+            count = msg_ulong_0(devices, sel("count")) if devices else 0
+            identities: list[dict[str, str]] = []
+            for idx in range(count):
+                dev = msg_ptr_ulong(devices, sel("objectAtIndex:"), idx)
+                if not dev:
+                    continue
+                identities.append(
+                    {
+                        "name": to_py(msg_ptr_0(dev, sel("localizedName"))),
+                        "unique_id": to_py(msg_ptr_0(dev, sel("uniqueID"))),
+                        "model_id": to_py(msg_ptr_0(dev, sel("modelID"))),
+                    }
+                )
+            return identities
+        finally:
+            if pool:
+                msg_ptr_0(pool, sel("drain"))
+    except Exception:
+        return []
+
+
 def list_avfoundation_cameras(
     *,
     ffmpeg_path: str | None = None,
@@ -122,6 +207,24 @@ def list_avfoundation_cameras(
         match = DEVICE_PATTERN.search(raw_line)
         if match:
             cameras.append({"index": int(match.group(1)), "name": match.group(2)})
+
+    identities = list_avfoundation_device_identities()
+    physical = [
+        cam
+        for cam in cameras
+        if not str(cam.get("name") or "").casefold().startswith("capture screen")
+    ]
+    if identities and len(identities) <= len(physical):
+        if all(
+            physical[i]["name"] == identities[i]["name"]
+            for i in range(len(identities))
+        ):
+            for i, identity in enumerate(identities):
+                if identity["unique_id"]:
+                    physical[i]["unique_id"] = identity["unique_id"]
+                if identity["model_id"]:
+                    physical[i]["model_id"] = identity["model_id"]
+
     return {
         "ffmpeg_path": ffmpeg,
         "cameras": cameras,

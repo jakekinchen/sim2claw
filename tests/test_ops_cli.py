@@ -122,6 +122,7 @@ def test_report_output_is_confined_to_ignored_operations_html(cli_repo: Path, ca
 
 def test_report_refuses_tracked_or_symlinked_destination(cli_repo: Path, tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
     target = cli_repo / "outputs/operations/tracked.html"
+    target.parent.mkdir(parents=True, exist_ok=True)
     target.write_text("preserve", encoding="utf-8")
     subprocess.run(["git", "-C", str(cli_repo), "add", "-f", "outputs/operations/tracked.html"], check=True)
     assert cli.main(["--root", str(cli_repo), "--json", "report", "--output", "outputs/operations/tracked.html"]) == 1

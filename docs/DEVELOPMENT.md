@@ -49,7 +49,7 @@ installation fails visibly instead of compiling an unreviewed source package.
 The generated `outputs/operations-dev/venv/` and `requirements.txt` can be rebuilt
 after checking that no active process owns them. Preserve any other receipts or
 unrecognized files placed there. This location is separate from the durable
-feedback journal at `outputs/operations/journal.sqlite`; do not delete the whole
+feedback journal at `.sim2claw/operations/journal.sqlite`; do not delete the whole
 `outputs/` tree.
 
 An already synced project environment can use the same check without installing

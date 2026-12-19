@@ -25,8 +25,8 @@ rules before interpreting a directory name:
 
 | Home | Meaning | Retention |
 | --- | --- | --- |
-| `outputs/operations/journal.sqlite` and its SQLite sidecars | Durable human annotations | Preserve; rebuilding the index cannot recover these notes |
-| `outputs/operations/index.sqlite` and its SQLite sidecars | Derived search index bound to the repository root | Rebuildable from admitted sources after the owner confirms it is idle; no reset is authorized here |
+| `.sim2claw/operations/journal.sqlite`, its legacy copy under `outputs/operations/` and SQLite sidecars | Durable human annotations | Preserve; rebuilding the index cannot recover these notes |
+| `.sim2claw/operations/index.sqlite`, its legacy copy under `outputs/operations/` and SQLite sidecars | Derived search index bound to the repository root | Rebuildable from admitted sources after the owner confirms it is idle |
 | `outputs/operations/report.html` | Saved view of the indexed evidence | Preserve until the owner checks its handoff value; regeneration produces a current view, not necessarily the same historical snapshot |
 | `outputs/operations-audit/` | Review and verification receipts | Preserve exact referenced bytes and paths |
 | `dist/` | Built Python distributions | Ignored at the repository root; preserve existing release snapshots until their release references are resolved |
