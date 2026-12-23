@@ -537,3 +537,106 @@ else:
         assert "--flip-180" in json.loads(args_file.read_text(encoding="utf-8"))
     finally:
         s.stop()
+
+
+def test_side_curved_edge_preserves_sharp_seam_veto() -> None:
+    y, x = np.indices((720, 1280))
+    board = np.where(y > 220 + 12 * ((x - 640) / 640) ** 2, 142, 80).astype(np.uint8)
+    optical = cv2.GaussianBlur(board, (0, 0), 2)
+    clean = cv2.imencode(".jpg", optical)[1].tobytes()
+    assert is_torn_uvc_frame(clean, camera_id="innomaker_312")
+    assert not is_torn_uvc_frame(clean, camera_id="innomaker_833")
+    for row in (100, 220, 420):
+        torn = optical.copy()
+        torn[row:, :800] += 64
+        jpeg = cv2.imencode(".jpg", torn)[1].tobytes()
+        assert is_torn_uvc_frame(jpeg, camera_id="innomaker_833")
+
+
+def test_tear_detector_distinguishes_optical_and_checkerboard_edges_from_torn_seams() -> None:
+    # 1. Clean interior checkerboard rows spanning vertically with quiet outer left/right margins
+    # (every horizontal edge has aligned vertical tile edges above and below -> non-torn).
+    board = np.full((720, 1280), 95, dtype=np.uint8)
+    tile = 96
+    for r in range(8):
+        for c in range(6):
+            y0, y1 = r * tile, min(720, (r + 1) * tile)
+            x0, x1 = 352 + c * tile, 352 + (c + 1) * tile
+            board[y0:y1, x0:x1] = 195 if (r + c) % 2 == 0 else 55
+    clean_board_jpg = cv2.imencode(".jpg", board, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+    assert is_torn_uvc_frame(clean_board_jpg) is False
+    assert is_torn_uvc_frame(clean_board_jpg, camera_id="innomaker_833") is False
+
+    # 2. Horizontally shifted UVC wrap across a checkerboard row breaks vertical edge alignment -> torn.
+    shifted = board.copy()
+    shifted[384:, :] = np.roll(shifted[384:, :], 48, axis=1)
+    shifted_jpg = cv2.imencode(".jpg", shifted, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+    assert is_torn_uvc_frame(shifted_jpg) is True
+    assert is_torn_uvc_frame(shifted_jpg, camera_id="innomaker_833") is True
+
+    # 3. Clean smooth optical ramp across a board boundary -> non-torn.
+    ramp = np.full((720, 1280), 20, dtype=np.uint8)
+    ramp[:, 260:] = 114
+    ramp[540, 260:] = 108
+    ramp[541, 260:] = 102
+    ramp[542, 260:] = 96
+    ramp[543:, 260:] = 90
+    ramp_jpg = cv2.imencode(".jpg", ramp, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+    assert is_torn_uvc_frame(ramp_jpg) is False
+    assert is_torn_uvc_frame(ramp_jpg, camera_id="innomaker_833") is False
+
+    # 4. Partial-width (~33%) sharp native 1-row UVC tear -> torn for both default and side view.
+    partial_torn = ramp.copy()
+    partial_torn[:248, :425] = np.clip(partial_torn[:248, :425].astype(np.int16) + 75, 0, 255).astype(np.uint8)
+    partial_torn_jpg = cv2.imencode(".jpg", partial_torn, [cv2.IMWRITE_JPEG_QUALITY, 90])[1].tobytes()
+    assert is_torn_uvc_frame(partial_torn_jpg) is True
+    assert is_torn_uvc_frame(partial_torn_jpg, camera_id="innomaker_833") is True
+
+
+def test_swift_stream_passes_camera_id_for_side_view_tear_filtering(tmp_path: Path) -> None:
+    cfg_path = _write_fake_camera_config(tmp_path / "cameras.json")
+    y, x = np.indices((720, 1280))
+    board = np.where(y > 220 + 12 * ((x - 640) / 640) ** 2, 142, 80).astype(np.uint8)
+    optical = cv2.GaussianBlur(board, (0, 0), 2)
+    side_clean = cv2.imencode(".jpg", optical)[1].tobytes()
+    side_torn_img = optical.copy()
+    side_torn_img[220:, :800] += 64
+    side_torn = cv2.imencode(".jpg", side_torn_img)[1].tobytes()
+
+    clean_file = tmp_path / "side_clean.jpg"
+    torn_file = tmp_path / "side_torn.jpg"
+    clean_file.write_bytes(side_clean)
+    torn_file.write_bytes(side_torn)
+
+    fake_bin = _write_executable_py(
+        tmp_path / "fake_side_swift.py",
+        f"""
+import struct, sys, time
+from pathlib import Path
+
+hdr = struct.Struct("<4sIQdddIII")
+clean = Path({str(clean_file)!r}).read_bytes()
+torn = Path({str(torn_file)!r}).read_bytes()
+for seq, jpg in ((1, torn), (2, clean), (3, torn), (4, clean)):
+    now_m = time.monotonic()
+    sys.stdout.buffer.write(hdr.pack(b"S2CF", 1, seq, now_m - 0.02, now_m, time.time(), 1280, 720, len(jpg)) + jpg)
+    sys.stdout.buffer.flush()
+    time.sleep(0.03)
+sys.stdin.buffer.read()
+""",
+    )
+    stream = SharedCameraStream(
+        "innomaker_833",
+        backend="avfoundation_swift",
+        config_path=cfg_path,
+        swift_binary_path=fake_bin,
+    )
+    try:
+        assert stream.start(wait_first_s=3.0) is True
+        frame = stream.wait_for_fresh_frame(after_seq=1, timeout_s=3.0)
+        assert frame is not None
+        assert frame.jpeg == side_clean
+        st = stream.status()
+        assert st["torn_dropped"] >= 1
+    finally:
+        stream.stop()

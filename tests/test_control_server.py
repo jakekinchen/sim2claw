@@ -956,3 +956,31 @@ def test_shadow_release_xy_requires_observed_wrist_and_preserves_measurement(liv
         time.sleep(0.02)
     assert len(seen) == 1
     assert seen[0]["shadow_release_xy"] and seen[0]["use_wrist"] and seen[0]["compensate_in_hand"]
+
+
+def test_camera_snapshot_never_reuses_expired_frame(live_control_server, monkeypatch):
+    from sim2claw.control.cameras import SharedCameraStream
+
+    base, srv, _ = live_control_server
+    stream = SharedCameraStream("innomaker_833", manual_push=True)
+    stream.start()
+    monkeypatch.setattr(srv, "get_or_start_camera_stream", lambda _: (stream, False))
+    path = "/api/camera/innomaker_833.jpg"
+    try:
+        # Expired by receive time: fallback wait must not return the stale cached frame.
+        stream.push_frame(b"stale", t_recv_mono=time.monotonic() - 60)
+        assert _http(base, path)[0] == 204
+        # Recently received but buffered with an expired exposure timestamp -> 204.
+        stream.push_frame(b"buffered", t_exposure_mono=time.monotonic() - 60)
+        assert _http(base, path)[0] == 204
+        # Invalid future exposure timestamp (negative age) -> 204.
+        stream.push_frame(b"future", t_exposure_mono=time.monotonic() + 5.0)
+        assert _http(base, path)[0] == 204
+        # Valid fresh frame -> 200 with exact bytes.
+        stream.push_frame(b"fresh")
+        code, headers, body = _http(base, path)
+        assert code == 200
+        assert body == b"fresh"
+        assert headers["x-camera-id"] == "innomaker_833"
+    finally:
+        stream.stop()
