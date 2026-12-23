@@ -191,11 +191,151 @@ def camera_role_label(camera_id: str) -> str:
     return str(camera_id)
 
 
-def is_torn_uvc_frame(jpeg: bytes) -> bool:
+def _has_tear_candidate(gray_quarter: np.ndarray) -> bool:
+    """Fast 1/4-res screen for near-threshold seams needing native confirmation."""
+    diff = np.diff(gray_quarter.astype(np.float32), axis=0)
+    magnitude = np.abs(diff)
+    rows = magnitude.mean(axis=1)
+    threshold = max(12.0, 4.0 * max(float(np.median(rows)), 0.5))
+    for y in np.flatnonzero(rows > threshold):
+        if (magnitude[y] > 18.0).mean() > 0.25:
+            return True
+    return False
+
+
+def _is_checkerboard_row_jump(row_diff: np.ndarray, edge: np.ndarray) -> bool:
+    """Return True when a horizontal jump matches an alternating board edge with quiet margins."""
+    margin = max(1, len(edge) // 4)
+    if min(edge[:margin].mean(), edge[-margin:].mean()) < 0.08:
+        width = max(4, len(edge) // 32)
+        kernel = np.ones(width, dtype=np.int32)
+        up = np.convolve(row_diff > 18, kernel, mode="valid") >= width * 0.8
+        down = np.convolve(row_diff < -18, kernel, mode="valid") >= width * 0.8
+        signs = up[up | down]
+        if np.count_nonzero(signs[1:] != signs[:-1]) >= 3:
+            return True
+    return False
+
+
+def _has_native_single_row_tear(
+    rows_quarter: np.ndarray,
+    mag_quarter: np.ndarray,
+    full_gray: np.ndarray,
+) -> bool:
+    """Confirm sharp native 1-row UVC tears near the 1/4-res column-fraction boundary."""
+    cand_thresh = max(12.0, 4.0 * max(float(np.median(rows_quarter)), 0.5))
+    cand_ys = [
+        int(y)
+        for y in np.flatnonzero(rows_quarter > cand_thresh)
+        if (mag_quarter[y] > 18.0).mean() > 0.25
+    ]
+    if not cand_ys:
+        return False
+    ndiff = np.diff(full_gray.astype(np.int16), axis=0)
+    nmag = np.abs(ndiff)
+    nrows = nmag.mean(axis=1)
+    nmed = max(float(np.median(nrows)), 0.5)
+    for q_y in cand_ys:
+        y0 = max(0, 4 * q_y - 2)
+        y1 = min(len(nrows), 4 * q_y + 8)
+        if y1 <= y0:
+            continue
+        ny = y0 + int(np.argmax(nrows[y0:y1]))
+        if nrows[ny] >= 14.0 and (nrows[ny] / nmed) >= 6.0:
+            edge = nmag[ny] > 18
+            if edge.mean() >= 0.22:
+                adj_max = max(
+                    float(nrows[ny - 1]) if ny > 0 else 0.0,
+                    float(nrows[ny + 1]) if ny + 1 < len(nrows) else 0.0,
+                )
+                is_single_row_impulse = nrows[ny] >= 3.0 * max(adj_max, 0.5)
+                is_checker = _is_checkerboard_row_jump(ndiff[ny], edge)
+                if is_single_row_impulse and is_checker:
+                    # On a true (even synthetic razor-sharp) checkerboard row, vertical
+                    # tile edges stay aligned above and below the row (~1.0); a horizontally
+                    # shifted UVC tear breaks vertical edge alignment (~0.14 on s920).
+                    a_prof = np.abs(np.diff(full_gray[max(0, ny - 3) : ny].mean(axis=0).astype(np.float64)))
+                    b_prof = np.abs(np.diff(full_gray[ny + 1 : min(full_gray.shape[0], ny + 4)].mean(axis=0).astype(np.float64)))
+                    if a_prof.std() > 1e-6 and b_prof.std() > 1e-6:
+                        corr = float(np.corrcoef(a_prof, b_prof)[0, 1])
+                        if corr >= 0.70:
+                            continue
+                margin = max(1, len(edge) // 4)
+                full_width_jump = min(float(edge[:margin].mean()), float(edge[-margin:].mean())) >= 0.08
+                if is_single_row_impulse or (full_width_jump and not is_checker):
+                    return True
+    return False
+
+
+def _has_horizontal_tear(
+    gray_quarter: np.ndarray,
+    *,
+    full_gray: np.ndarray | None = None,
+    side_view: bool = False,
+) -> bool:
+    """Use the same seam test on JPEG previews and decoded wrist frames."""
+    diff = np.diff(gray_quarter.astype(np.float32), axis=0)
+    magnitude = np.abs(diff)
+    rows = magnitude.mean(axis=1)
+    threshold = max(15.0, 4.5 * max(float(np.median(rows)), 0.5))
+    for y in np.flatnonzero(rows > threshold):
+        edge = magnitude[y] > 18.0
+        if edge.mean() <= 0.35:
+            continue
+        # In close-up the soft lower pad boundary spans the board edge.
+        # Exclude a broad optical ramp only when no native row contains
+        # a significant jump, including the adjacent JPEG sampling rows.
+        if full_gray is not None and 2 <= y < len(rows) - 2:
+            band = full_gray[4 * y - 2 : 4 * y + 8].astype(np.int16)
+            steps = np.abs(np.diff(band, axis=0))
+            if (
+                steps.mean(axis=1).max() < 8
+                and (steps > 18).mean(axis=1).max() < 0.06
+                and (steps > 10).mean(axis=1).max() < 0.25
+                and steps.mean(axis=1).max() < 0.42 * rows[y]
+            ):
+                continue
+            # Oblique side view: curved board edges span several scanlines.
+            # Require diffuse contrast in native pixels, keeping any sharp
+            # seam or adjacent strong jump. The native tear check still runs.
+            if side_view and steps.mean(axis=1).max() < 14 and (steps > 18).mean(axis=1).max() < 0.22:
+                concentrated = (steps > 18) & (2 * steps > steps.sum(axis=0))
+                if concentrated.mean(axis=1).max() < 0.12:
+                    continue
+        # A board row near horizontal can produce a stronger peak than a
+        # real seam. Look for several sustained *opposite* contrast changes
+        # and a quiet outer quarter. Keep full-width and one-way jumps.
+        margin = max(1, len(edge) // 4)
+        if min(edge[:margin].mean(), edge[-margin:].mean()) < 0.08:
+            width = max(4, len(edge) // 32)
+            kernel = np.ones(width, dtype=np.int32)
+            up = np.convolve(diff[y] > 18, kernel, mode="valid") >= width * 0.8
+            down = np.convolve(diff[y] < -18, kernel, mode="valid") >= width * 0.8
+            signs = up[up | down]
+            changes = np.count_nonzero(signs[1:] != signs[:-1])
+            if changes >= 3:
+                continue
+            # A partly covered checker row can leave three alternating
+            # runs. Sampling every fourth row makes a smooth optical edge
+            # look instantaneous. Confirm at native resolution. One-way
+            # jumps, full-width seams and other suspect rows still veto.
+            if changes == 2 and full_gray is not None:
+                strip = full_gray[4 * y : 4 * y + 5].astype(np.int16)
+                steps = np.abs(np.diff(strip, axis=0))
+                if steps.mean(axis=1).max() < 9 and (steps > 18).mean(axis=1).max() < 0.2:
+                    continue
+        return True
+    if full_gray is not None and _has_native_single_row_tear(rows, magnitude, full_gray):
+        return True
+    return False
+
+
+def is_torn_uvc_frame(jpeg: bytes, *, camera_id: str | None = None) -> bool:
     """Fast (~0.3 ms) detector for vertically wrapped / torn UVC frames.
 
     Decodes at 1/4 grayscale resolution and flags frames that have a sharp full-width
-    horizontal seam (mean row diff > 15, peak/median > 4.5, and > 35% of columns jumping > 18).
+    horizontal seam (mean row diff > 15, peak/median > 4.5, and > 35% of columns jumping > 18),
+    confirming near-threshold candidates against native 1-row discontinuities.
     """
     if not jpeg:
         return False
@@ -203,13 +343,17 @@ def is_torn_uvc_frame(jpeg: bytes) -> bool:
         g = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_REDUCED_GRAYSCALE_4)
         if g is None or g.ndim != 2 or g.shape[0] < 60:
             return False
-        gf = g.astype(np.float32)
-        rd = np.abs(np.diff(gf, axis=0)).mean(axis=1)
-        med = float(np.median(rd))
-        peak = float(rd.max())
-        py = int(np.argmax(rd))
-        col_frac = float((np.abs(gf[py + 1] - gf[py]) > 18.0).mean())
-        return bool(peak > 15.0 and (peak / max(med, 0.5)) > 4.5 and col_frac > 0.35)
+        if not _has_horizontal_tear(g) and not _has_tear_candidate(g):
+            return False
+        # A reduced JPEG row averages four native rows. Resolve suspected
+        # checkerboard edges and near-threshold seams at native resolution.
+        native = cv2.imdecode(np.frombuffer(jpeg, dtype=np.uint8), cv2.IMREAD_GRAYSCALE)
+        if native is None or native.shape != (4 * g.shape[0], 4 * g.shape[1]):
+            return True
+        side = camera_id == "innomaker_833"
+        return _has_horizontal_tear(g, full_gray=native, side_view=side) or _has_horizontal_tear(
+            native[::4, ::4], full_gray=native, side_view=side
+        )
     except Exception:
         return False
 
@@ -900,7 +1044,7 @@ class SharedCameraStream:
                         continue
                     last_pts_s = pts_s
                     got_any = True
-                    if self._reject_torn_frames and is_torn_uvc_frame(jpg):
+                    if self._reject_torn_frames and is_torn_uvc_frame(jpg, camera_id=self.camera_id):
                         with self._lock:
                             self._torn_dropped += 1
                         continue
@@ -1052,7 +1196,7 @@ class SharedCameraStream:
                             del buf[: e + 2]
                             got_any = True
                             backoff = 0.2
-                            if self._reject_torn_frames and is_torn_uvc_frame(jpg):
+                            if self._reject_torn_frames and is_torn_uvc_frame(jpg, camera_id=self.camera_id):
                                 with self._lock:
                                     self._torn_dropped += 1
                                 continue

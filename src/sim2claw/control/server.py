@@ -835,9 +835,15 @@ class ControlHandler(BaseHTTPRequestHandler):
                     return self._json(400, {"error": "Invalid camera id"})
                 stream, started_now = self.server.get_or_start_camera_stream(cam_id)
                 if stream is not None:
-                    frame = stream.latest_frame(max_age_s=6.0)
+                    max_age = 6.0
+                    frame = stream.latest_frame(max_age_s=max_age)
                     if frame is None and stream.is_running:
-                        frame = stream.wait_for_fresh_frame(timeout_s=2.5 if started_now else 0.6)
+                        frame = stream.wait_for_fresh_frame(
+                            after_mono=time.monotonic() - max_age,
+                            timeout_s=2.5 if started_now else 0.6,
+                        )
+                    if frame is not None and not 0 <= time.monotonic() - frame.t_exposure_mono <= max_age:
+                        frame = None
                     self.server.touch_camera_stream(cam_id)
                     if frame is None:
                         self.send_response(204)
