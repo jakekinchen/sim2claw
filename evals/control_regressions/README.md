@@ -29,14 +29,14 @@ Exit code 3 means a commit was missing. The pytest version skips those cases.
 | Wrist recovery | Shaded lower pad makes a held pawn read as empty | `b6eaf977` | None found | **Open** |
 | Dim sample | Overhead jaw tip lost in a dim frame | `1459db97` | `531cc796` (unmerged branch) | This detector is not on main |
 | Dim sample | Dim, empty gripper reads as a held pawn | `b6eaf977` | None found | **Open** |
-| Interrupted vote | One frame decides when the two-frame vote runs out of attempts | `b6eaf977` | None found | **Open** |
+| Interrupted vote | One frame decides when the two-frame vote runs out of attempts | `b6eaf977` | The December 24 controller sync | Corrected |
 | False success | Session passed although the elbow drifted 66 counts after release | `1459db97` | `531cc796`, on main since `b6eaf977` | Corrected |
 | False success | Snapshot endpoint returned 200 with a minute-old image | `b6eaf977` | `5cb4fb24` | Corrected |
 
 `b6eaf977` is a snapshot commit, so it marks where the code first appears in
 this repository. The defect may be older.
 
-The three open cases are strict expected failures. Fixing one makes its test
+The two open cases are strict expected failures. Fixing one makes its test
 fail until its `worktree` entry in `cases.json` says `"meets_contract": true`.
 A separate test fails if an open case breaks in a new way.
 
@@ -57,8 +57,10 @@ transfer or a robot, and say nothing about how often a failure happens.
   session where the history gives one. Those recordings are not in Git and were
   not checked.
 - **Contracts for the open cases are a judgment.** They allow "abstain" and only
-  forbid a confident wrong answer. For the vote, this follows
-  `check_preclose_alignment`, which already refuses when two frames do not agree.
+  forbid a confident wrong answer.
+- **The vote case** must still answer when two frames in a row agree. A timeout or
+  a disagreement may abstain. Its frames carry drawn sensor grain, because the
+  verifier rejects a perfectly smooth image as blurred.
 
 On main, `tests/test_release_evidence.py` and `tests/test_bench_release_guard.py`
 cannot be collected because they import modules that were not published. The
