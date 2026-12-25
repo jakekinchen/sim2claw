@@ -1,0 +1,135 @@
+{
+  "cases": [
+    {
+      "id": "wrist-recovery-shaded-claw",
+      "theme": "wrist recovery",
+      "probe": "shaded_claw_history",
+      "summary": "Evening shade hid the lower claw, so the wrist detector clipped its search and misplaced the pawn.",
+      "evidence": {
+        "input": "synthetic",
+        "physical_reference": "tests/test_action_harness_targeting_v2.py at 7da73064 names the live session in_place_benchmark_c2_20261211_1743. Its frames are not in Git."
+      },
+      "contract": {
+        "lit": ["both_claws/centered"],
+        "shaded": ["both_claws/centered"],
+        "near_black": ["both_claws/centered", "lower_claw_missed/target_clipped"]
+      },
+      "runs": [
+        {"revision": "4850132e62e94e72c31e84d3a0430d4aa7fef678", "role": "before fix", "meets_contract": false,
+         "observed": {"lit": "both_claws/centered", "shaded": "lower_claw_missed/target_clipped", "near_black": "lower_claw_missed/target_clipped"}},
+        {"revision": "7da73064baf56a9c853276512e5bca9863cb208a", "role": "after fix", "meets_contract": true,
+         "observed": {"lit": "both_claws/centered", "shaded": "both_claws/centered", "near_black": "lower_claw_missed/target_clipped"}}
+      ]
+    },
+    {
+      "id": "wrist-recovery-shaded-claw-main",
+      "theme": "wrist recovery",
+      "probe": "shaded_claw_verifier",
+      "summary": "Main uses a different detector. When it loses the shaded lower pad it reports touching jaws, a confident 'empty' while a pawn is held.",
+      "evidence": {"input": "synthetic", "physical_reference": null},
+      "contract": {
+        "held_lit": ["held"],
+        "closed_empty_lit": ["empty"],
+        "held_shaded": ["held", "abstain"]
+      },
+      "runs": [
+        {"revision": "b6eaf9775e91be34793388f0c3b5efb398429e9e", "role": "introduced", "meets_contract": false,
+         "observed": {"held_lit": "held", "closed_empty_lit": "empty", "held_shaded": "empty"}},
+        {"revision": "worktree", "role": "open defect", "meets_contract": false}
+      ]
+    },
+    {
+      "id": "dim-sample-jaw-tip",
+      "theme": "dim sample",
+      "probe": "dim_jaw_tip_history",
+      "summary": "Fixed color thresholds lost the overhead jaw tip in a dim frame. Per-frame normalization finds it.",
+      "evidence": {
+        "input": "synthetic",
+        "physical_reference": null
+      },
+      "contract": {"lit": ["found"], "dim": ["found"]},
+      "runs": [
+        {"revision": "1459db97bdaf89b838dccc1048d477e3c3b72cf7", "role": "before fix", "meets_contract": false,
+         "observed": {"lit": "found", "dim": "missed"}},
+        {"revision": "531cc79656e5836320b505853cf2ea450dd454c3", "role": "after fix", "meets_contract": true,
+         "observed": {"lit": "found", "dim": "found"}}
+      ]
+    },
+    {
+      "id": "dim-sample-empty-reads-held",
+      "theme": "dim sample",
+      "probe": "dim_empty_verifier",
+      "summary": "The grasp verifier uses an absolute darkness limit, so a dim view of an empty gripper reads as a held pawn.",
+      "evidence": {"input": "synthetic", "physical_reference": null},
+      "contract": {
+        "empty_lit": ["empty"],
+        "held_lit": ["held"],
+        "empty_dim": ["empty", "abstain"],
+        "held_dim": ["held", "abstain"]
+      },
+      "runs": [
+        {"revision": "b6eaf9775e91be34793388f0c3b5efb398429e9e", "role": "introduced", "meets_contract": false,
+         "observed": {"empty_lit": "empty", "held_lit": "held", "empty_dim": "held", "held_dim": "held"}},
+        {"revision": "worktree", "role": "open defect", "meets_contract": false}
+      ]
+    },
+    {
+      "id": "interrupted-vote",
+      "theme": "interrupted vote",
+      "probe": "interrupted_vote",
+      "summary": "The verifier wants two agreeing frames, but when attempts run out it returns the last frame's verdict as if the vote had passed.",
+      "evidence": {"input": "synthetic", "physical_reference": null},
+      "contract": {
+        "HHx": ["held"], "HxH": ["held"], "EEx": ["empty"], "xxx": ["abstain"],
+        "xxH": ["abstain"], "xEH": ["abstain"], "ExH": ["abstain"],
+        "xxE": ["abstain"], "xHE": ["abstain"], "HxE": ["abstain"],
+        "wrong_of_27": ["0"]
+      },
+      "runs": [
+        {"revision": "b6eaf9775e91be34793388f0c3b5efb398429e9e", "role": "introduced", "meets_contract": false,
+         "observed": {"HHx": "held", "HxH": "held", "EEx": "empty", "xxx": "abstain",
+                      "xxH": "held", "xEH": "held", "ExH": "held",
+                      "xxE": "empty", "xHE": "empty", "HxE": "empty", "wrong_of_27": "6"}},
+        {"revision": "worktree", "role": "open defect", "meets_contract": false}
+      ]
+    },
+    {
+      "id": "false-success-release-drift",
+      "theme": "false success",
+      "probe": "release_drift",
+      "summary": "A session passed because torque read off, although the elbow drifted 66 counts afterward.",
+      "evidence": {
+        "input": "rebuilt from written numbers",
+        "physical_reference": "docs/research/2026-12-12-physical-reversal-boundary.md and 2026-12-12-release-recovery.md at 531cc796 (session 9). The receipt itself is not in Git."
+      },
+      "contract": {
+        "still_arm": ["accepted"],
+        "torque_not_off": ["rejected_unverified"],
+        "drift_40_reads": ["rejected_for_drift", "rejected_unverified"],
+        "drift_121_reads": ["rejected_for_drift"]
+      },
+      "runs": [
+        {"revision": "1459db97bdaf89b838dccc1048d477e3c3b72cf7", "role": "before fix", "meets_contract": false,
+         "observed": {"still_arm": "accepted", "torque_not_off": "rejected_unverified", "drift_40_reads": "accepted", "drift_121_reads": "accepted"}},
+        {"revision": "531cc79656e5836320b505853cf2ea450dd454c3", "role": "after fix", "meets_contract": true,
+         "observed": {"still_arm": "accepted", "torque_not_off": "rejected_unverified", "drift_40_reads": "rejected_unverified", "drift_121_reads": "rejected_for_drift"}},
+        {"revision": "worktree", "role": "corrected", "meets_contract": true}
+      ]
+    },
+    {
+      "id": "false-success-stale-snapshot",
+      "theme": "false success",
+      "probe": "stale_snapshot",
+      "summary": "The camera snapshot endpoint answered 200 with a minute-old cached frame.",
+      "evidence": {"input": "synthetic", "physical_reference": null},
+      "contract": {"fresh": ["200_image"], "60s_old": ["204_no_image"]},
+      "runs": [
+        {"revision": "b6eaf9775e91be34793388f0c3b5efb398429e9e", "role": "before fix", "meets_contract": false,
+         "observed": {"fresh": "200_image", "60s_old": "200_image"}},
+        {"revision": "5cb4fb246d1880cad7e99e53c52614f441b25ac5", "role": "after fix", "meets_contract": true,
+         "observed": {"fresh": "200_image", "60s_old": "204_no_image"}},
+        {"revision": "worktree", "role": "corrected", "meets_contract": true}
+      ]
+    }
+  ]
+}
