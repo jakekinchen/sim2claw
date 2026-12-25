@@ -64,7 +64,7 @@ def _write_executable_py(path: Path, body: str) -> Path:
     return path
 
 
-def test_camera_profiles_preserve_overhead_and_side_while_upgrading_wrist() -> None:
+def test_innomaker_profiles_use_native_mjpeg_and_preserve_overhead() -> None:
     wr = CAMERA_STREAM_PROFILES["innomaker_312"]
     assert wr["role"] == "Wrist"
     assert wr["backend"] == "avfoundation_swift"
@@ -74,10 +74,18 @@ def test_camera_profiles_preserve_overhead_and_side_while_upgrading_wrist() -> N
 
     side = CAMERA_STREAM_PROFILES["innomaker_833"]
     assert side["role"] == "Side"
-    assert side["backend"] == "ffmpeg"
+    assert side["backend"] == "avfoundation_swift"
     assert side["video_size"] == "1280x720"
-    assert side["framerate"] == 10
-    assert side["pixel_format"] == "uyvy422"
+    assert side["framerate"] == 30
+    assert side["pixel_format"] == "mjpeg"
+
+    stream = SharedCameraStream("innomaker_833", manual_push=True)
+    if sys.platform == "darwin":
+        assert stream.backend == "avfoundation_swift"
+    cmd = stream._build_swift_cmd(Path("camera"), "0x83300000ffff002")
+    assert cmd[cmd.index("--unique-id") + 1] == "0x83300000ffff002"
+    assert cmd[cmd.index("--wire-mode") + 1] == "mjpeg"
+    assert "--flip-180" not in cmd  # Preserve the raw sensor frame for calibration.
 
     ov = CAMERA_STREAM_PROFILES["logitech_overhead"]
     assert ov["role"] == "Overhead"

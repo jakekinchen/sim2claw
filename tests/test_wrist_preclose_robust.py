@@ -49,6 +49,8 @@ def _make_synthetic_preclose_with_walnut(
         # White plastic jaw arm + vivid pink rubber band ending at (506, 362)
         img[0:350, 0:460] = (205, 206, 210)
         img[245:362, 395:506] = (140, 124, 178)
+    # Real optics never produce razor-sharp one-row edges, which the tear detector rejects.
+    img = cv2.GaussianBlur(img, (5, 5), 1.0)
     if include_pawn:
         s = 1.08
         cv2.circle(img, (int(round(u_head)), int(round(v_head))), int(round(33 * s)), (26, 30, 44), -1)

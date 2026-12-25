@@ -1,0 +1,41 @@
+{
+  "schema": "sim2claw.wrist_grid_projection.v1",
+  "source": "runs/kinex-board-calibration-dec01/bundle.json",
+  "source_sha256": "dd0d7bcc458bb9b27bcd5fcde6c2bee1a4c05445b767cd73021b72758718b30d",
+  "scope": "December Innomaker 312, static grid projection at observed encoder states",
+  "size_px": [
+    1280,
+    720
+  ],
+  "center_px": [
+    640.0,
+    360.0
+  ],
+  "effective_grid_pitch_mm": 44.45,
+  "sim_to_board_rotvec_translation_mm": [
+    0.0239197438166306,
+    -0.3830607492236056,
+    -2.7273025649780847,
+    -119.00792112831127,
+    369.5683970088446,
+    -1029.522491491572
+  ],
+  "tool_to_cv_rotvec_translation_mm": [
+    -1.9843412864026646,
+    -1.8604510756287562,
+    0.43670616283656516,
+    -71.03310644436932,
+    17.612435130004073,
+    60.71730299027742
+  ],
+  "focal_px": 828.7903787183925,
+  "radial": [
+    -0.34482827059861904,
+    0.08610070078247421
+  ],
+  "lift_elbow_flex_zero_deg": [
+    29.99999999999813,
+    -29.999999975279337,
+    -13.368423584077831
+  ]
+}

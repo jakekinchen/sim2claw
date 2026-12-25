@@ -50,12 +50,15 @@ CAMERA_STREAM_PROFILES: dict[str, dict[str, Any]] = {
         "pixel_format": "mjpeg",
         "exposure_latency_s": 0.055,
     },
+    # The two Innomakers have the same device name. Bind Side by unique ID
+    # and request the same compressed USB format as Wrist. Side shares a hub
+    # with the overhead camera, where the raw 720p stream can open but stall.
     "innomaker_833": {
         "role": "Side",
-        "backend": "ffmpeg",
-        "framerate": 10,
+        "backend": "avfoundation_swift",
+        "framerate": 30,
         "video_size": "1280x720",
-        "pixel_format": "uyvy422",
+        "pixel_format": "mjpeg",
         "exposure_latency_s": 0.075,
     },
     "logitech_overhead": {

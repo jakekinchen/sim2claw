@@ -132,8 +132,8 @@ def build_parser() -> argparse.ArgumentParser:
     render.add_argument(
         "--output", type=Path, default=DEFAULT_OUTPUT_ROOT / "render.png"
     )
-    render.add_argument("--width", type=int, default=768)
-    render.add_argument("--height", type=int, default=1152)
+    render.add_argument("--width", type=int)
+    render.add_argument("--height", type=int)
     render.add_argument("--settle-steps", type=int, default=500)
     render.add_argument(
         "--camera",
@@ -145,10 +145,48 @@ def build_parser() -> argparse.ArgumentParser:
             "studio_left",
             "studio_right",
             "studio_mug",
+            "bench_c922", "bench_pi", "bench_wrist",
         ),
         default="photo_reference",
     )
     render.add_argument("--scan-overlay", action="store_true")
+
+    registration = subparsers.add_parser(
+        "bench-registration",
+        help="audit archived board pitch and static wrist reprojection",
+    )
+    registration.add_argument("--evidence-root", type=Path, required=True)
+    registration.add_argument("--output-directory", type=Path, required=True)
+    registration.add_argument(
+        "--check",
+        action="store_true",
+        help="verify the frozen per-pose and board-scale regression",
+    )
+    wrist_grid = subparsers.add_parser(
+        "bench-wrist-grid",
+        help="project a December board coordinate into native wrist pixels",
+    )
+    wrist_grid.add_argument(
+        "--observed",
+        nargs=6,
+        type=float,
+        required=True,
+        help="five encoder angles in degrees and jaw percentage",
+    )
+    wrist_grid.add_argument(
+        "--grid",
+        nargs=2,
+        type=float,
+        action="append",
+        required=True,
+        metavar=("FILE", "RANK"),
+    )
+
+    bench_replay = subparsers.add_parser("bench-replay", help="evaluate the December bench against retained local recordings")
+    bench_replay.add_argument("--evidence-root", type=Path, required=True)
+    bench_replay.add_argument("--output-directory", type=Path, required=True)
+    bench_replay.add_argument("--export-development", action="store_true", help="export the five separate development episodes")
+    bench_replay.add_argument("--check", action="store_true", help="check each result against the frozen regression")
 
     compare = subparsers.add_parser(
         "compare-alignment",
@@ -1125,6 +1163,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=STUDIO_ASSET_ROOT,
     )
 
+    waypoint_reference = subparsers.add_parser(
+        "offline-waypoint-reference",
+        help="replay pinned training trajectories on the held-out simulation goals",
+    )
+    waypoint_reference.add_argument("--training-dataset", required=True, type=Path)
+    waypoint_reference.add_argument(
+        "--translate-goal", action="store_true",
+        help="translate post-lift waypoint targets to the requested square",
+    )
+
+    spiking_control = subparsers.add_parser(
+        "offline-spiking-control",
+        help="fit or evaluate a spiking SO-101 controller and its dense baseline",
+    )
+    spiking_steps = spiking_control.add_subparsers(dest="spiking_step", required=True)
+    spiking_train = spiking_steps.add_parser("train", help="fit both policies on CPU")
+    spiking_train.add_argument("--training-dataset", required=True, type=Path)
+    spiking_train.add_argument("--checkpoints", required=True, type=Path)
+    spiking_eval = spiking_steps.add_parser("evaluate", help="evaluate frozen checkpoints")
+    spiking_eval.add_argument("--training-dataset", required=True, type=Path)
+    spiking_eval.add_argument("--checkpoints", required=True, type=Path)
+
     groot_export = subparsers.add_parser(
         "groot-export",
         help="export evaluator-accepted dynamic chess demonstrations for GR00T N1.7",
@@ -1402,11 +1462,66 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.command == "fetch-polycam":
         print(json.dumps(fetch_capture(), indent=2, sort_keys=True))
         return 0
+    if args.command == "bench-wrist-grid":
+        from .bench_wrist_grid import WristGrid
+
+        pixels = WristGrid.retained().project_grid(args.observed, args.grid)
+        print(
+            json.dumps(
+                [
+                    {
+                        "file_rank": xy,
+                        "native_px": uv.tolist(),
+                        "in_frame": bool(0 <= uv[0] < 1280 and 0 <= uv[1] < 720),
+                    }
+                    for xy, uv in zip(args.grid, pixels, strict=True)
+                ],
+                indent=2,
+            )
+        )
+        return 0
+    if args.command == "bench-registration":
+        from .bench_registration import check_registration, evaluate
+
+        result = evaluate(args.evidence_root, args.output_directory)
+        if args.check:
+            check_registration(result)
+        print(
+            json.dumps(
+                {
+                    "wrist": result["wrist"]["summary"],
+                    "july_pitch_mm": [
+                        r["mean_pitch_mm"] for r in result["board_scale"]["july_rgbd"]
+                    ],
+                    "december_conditional_pitch_mm": result["board_scale"][
+                        "december_rim"
+                    ]["conditional_pitch_mm"],
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    if args.command == "bench-replay":
+        from .bench_evaluate import check_regression, evaluate
+
+        result = evaluate(args.evidence_root, args.output_directory, export_development=args.export_development)
+        if args.check:
+            check_regression(result)
+        print(json.dumps(result["summary"], indent=2))
+        return 0
+    if args.command == "render" and args.camera.startswith("bench_"):
+        from .bench_visual import render_bench
+
+        if args.scan_overlay:
+            raise ValueError("the December bench has no registered scan overlay")
+        print(json.dumps(render_bench(args.output, args.camera, args.width, args.height, args.settle_steps), indent=2))
+        return 0
     if args.command == "render":
         report = render_scene(
             output_path=args.output,
-            width=args.width,
-            height=args.height,
+            width=768 if args.width is None else args.width,
+            height=1152 if args.height is None else args.height,
             settle_steps=args.settle_steps,
             camera=args.camera,
             scan_overlay=args.scan_overlay,
@@ -3005,6 +3120,33 @@ def main(argv: Sequence[str] | None = None) -> int:
                 sort_keys=True,
             )
         )
+        return 0
+    if args.command == "offline-waypoint-reference":
+        from .offline_waypoints import waypoint_reference_report
+
+        try:
+            report = waypoint_reference_report(args.training_dataset, translate_goal=args.translate_goal)
+        except (OSError, ValueError) as exc:
+            print(json.dumps({"status": "fail", "error": str(exc)}, sort_keys=True))
+            return 1
+        print(json.dumps(report, indent=2, sort_keys=True))
+        return 0
+    if args.command == "offline-spiking-control":
+        from zipfile import BadZipFile
+
+        from .offline_spiking import evaluate_offline_spiking, train_offline_spiking
+
+        run = (
+            train_offline_spiking
+            if args.spiking_step == "train"
+            else evaluate_offline_spiking
+        )
+        try:
+            report = run(args.training_dataset, args.checkpoints)
+        except (OSError, ValueError, RuntimeError, BadZipFile) as exc:
+            print(json.dumps({"status": "fail", "error": str(exc)}, sort_keys=True))
+            return 1
+        print(json.dumps(report, indent=2, sort_keys=True, allow_nan=False))
         return 0
     if args.command == "groot-export":
         from .groot_chess import export_groot_dataset

@@ -891,3 +891,41 @@ def test_estop_mid_stage1_and_mid_stage2(tmp_path: Path) -> None:
         assert all(v == 0 for v in bus2.torque_enabled.values())
     finally:
         arm2.disconnect()
+
+
+def test_post_release_unobserved_neighbor_preserves_refusal_with_mock_arm_bus(tmp_path: Path) -> None:
+    """An unobserved neighbor at post-release verification must stay fail-closed
+    (ok=False, aborted=False, stage='post_release_verification') on MockArmBus
+    while distinguishing neighbor_observation_failure from confirmed disturbance.
+    """
+    bcal = load_board_calibration()
+    bus = PawnSimArmBus(bcal, {"C1": (0.0, 0.0), "D1": (0.0, 0.0)})
+    arm = SO101Arm(bus=bus, telemetry_root=tmp_path / "unobs_neighbor")
+    arm.connect()
+    obs = SimulatedBoardObserver(bus)
+    orig_verify = obs.verify_post_release
+
+    def _unobserved_d1(*args, **kwargs):
+        res = orig_verify(*args, **kwargs)
+        res["ok"] = False
+        res["neighbors_undisturbed"] = False
+        res["neighbor_shifts_mm"] = {"D1": None}
+        res["reason"] = "neighbors_unobserved:D1:occluded:occluded"
+        res["failure_category"] = "neighbor_observation_failure"
+        return res
+
+    obs.verify_post_release = _unobserved_d1  # type: ignore[method-assign]
+    try:
+        res = run_observed_transfer(
+            arm, from_sq="C1", to_sq="C2", observer=obs, board_cal=bcal, speed_scale=100.0
+        )
+        assert res["ok"] is False
+        assert res["aborted"] is False
+        assert res["stage"] == "post_release_verification"
+        assert res["error"] == "unverified_transfer"
+        pv = res["post_release_verification"]
+        assert pv["failure_category"] == "neighbor_observation_failure"
+        assert pv["reason"].startswith("neighbors_unobserved:D1:")
+        assert all(v == 0 for v in bus.torque_enabled.values())
+    finally:
+        arm.disconnect()

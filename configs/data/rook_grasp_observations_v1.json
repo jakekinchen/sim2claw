@@ -1,0 +1,70 @@
+{
+  "schema_version": "sim2claw.rook_grasp_observations.v1",
+  "base_task_sha256": "473915817b3a8474f796df53e199df92031d17fad152599a1d43ccecd3f15683",
+  "piece": "black_rook_a8",
+  "development": {
+    "destinations": [
+      "b6",
+      "a7",
+      "b7",
+      "c7"
+    ],
+    "offsets_world_xy_mm": [
+      [
+        -2,
+        -1.5
+      ],
+      [
+        -2,
+        1.5
+      ],
+      [
+        2,
+        -1.5
+      ],
+      [
+        2,
+        1.5
+      ],
+      [
+        0,
+        0.25
+      ]
+    ],
+    "first_seed": 31001
+  },
+  "reserved": {
+    "destinations": [
+      "a6",
+      "b5"
+    ],
+    "offsets_world_xy_mm": [
+      [
+        -1,
+        2.5
+      ],
+      [
+        1,
+        -2.5
+      ],
+      [
+        -1,
+        -2.5
+      ],
+      [
+        1,
+        2.5
+      ]
+    ],
+    "first_seed": 32001
+  },
+  "sampling": {
+    "camera": "workcell",
+    "width": 256,
+    "height": 256,
+    "image_every_n_samples": 5,
+    "also_capture_phase_first_last_and_terminal": true
+  },
+  "source": "historical privileged scripted expert, physics_ramp",
+  "split_policy": "Cross destinations and offsets in listed order. Development only. Reserve the separate goals, offsets and seeds without generating rollouts. Keep every attempt; only full evaluator passes enter the demonstration index."
+}

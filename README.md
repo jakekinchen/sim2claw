@@ -441,6 +441,7 @@ Preserve the gateway's alignment, clearance, tracking and release checks.
 - [Current workcell integration](./docs/run-logs/2026-07-18-unified-workcell-v3-integration.md)
 - [Studio live-workspace audit](./docs/run-logs/2026-07-18-studio-live-workspace-audit.md)
 - [Pawn GR00T dataset receipt](./docs/run-logs/2026-07-18-pawn-groot-dataset-v1.md)
+- [Espikify-inspired SO-101 simulation experiment](./docs/run-logs/2026-12-01-espikify-so101-spiking-control.md)
 - [B--G product evaluator and endpoint evidence](./docs/run-logs/2026-07-19-pawn-bidirectional-composability-eval.md)
 - [Bidirectional pawn composability diagnostic](./docs/decisions/0009-pawn-bidirectional-composability-evaluation.md)
 - [Recorded-action replay and system-ID boundary](./docs/run-logs/2026-07-19-recorded-action-replay-sysid.md)

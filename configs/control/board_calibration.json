@@ -1,0 +1,81 @@
+{
+  "schema": "sim2claw.board_calibration.v1",
+  "calibration_id": "board_calibration_v3_trim_20261218T012243Z",
+  "source": "board_calibration_v3.json",
+  "updated_utc": "2026-12-18T01:22:43.517590+00:00",
+  "robot_base": {
+    "origin_world_m": [
+      -0.0104775945,
+      0.921993745,
+      0.799
+    ],
+    "yaw_world_deg": -108.388574
+  },
+  "board": {
+    "anchor_square": "C2",
+    "origin_c2_world_m": [
+      -0.04242932541075467,
+      0.6515640437120391,
+      0.8204301030511899
+    ],
+    "R_world_from_board": [
+      [
+        -0.9668635650939245,
+        -0.25529364757836503,
+        0.0
+      ],
+      [
+        0.25529364757836503,
+        -0.9668635650939245,
+        0.0
+      ],
+      [
+        0.0,
+        0.0,
+        1.0
+      ]
+    ],
+    "pitch_file_mm": 41.375,
+    "pitch_rank_mm": 41.0,
+    "board_top_z_m": 0.8204301030511899,
+    "board_thickness_m": 0.024
+  },
+  "robot_in_board_frame": {
+    "frame_note": "Origin at playing-field center (midpoint of D4/D5/E4/E5) on board_top_z; +X=+file (A->H), +Y=+rank (1->8), +Z=up",
+    "left_base_origin_board_m": [
+      -0.023916479603962794,
+      -0.37212569902521186,
+      -0.021430103051189864
+    ],
+    "left_base_yaw_rel_rank_deg": -3.597588159676718,
+    "left_base_yaw_board_deg": 86.40241184032323
+  },
+  "gripper_model": {
+    "zero_offset_pct": 7.5,
+    "gain": 1.178,
+    "pinch_ref_model_pct": 14.5,
+    "open_cmd_pct": 24.0,
+    "grasp_z_mm": 17.5,
+    "place_z_mm": 18.0
+  },
+  "history": [
+    {
+      "calibration_id": "board_calibration_v3_20261215",
+      "updated_utc": "2026-12-15T06:45:49.729423+00:00",
+      "reason": "waist_grasp_17p5mm_centered_file_rank_and_plinth_z_awareness",
+      "applied_delta": {
+        "df_mm": -3.8,
+        "dr_mm": -3.6,
+        "dz_mm": 0.0,
+        "dyaw_deg": 0.0
+      },
+      "origin_c2_world_m": [
+        -0.047022464089393694,
+        0.6490534507384987,
+        0.8204301030511899
+      ],
+      "board_top_z_m": 0.8204301030511899,
+      "left_base_yaw_rel_rank_deg": -3.597588159676718
+    }
+  ]
+}

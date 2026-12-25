@@ -14,6 +14,7 @@ import platform
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,6 +31,7 @@ from .grasp import (
     _pinch_point,
     _solve_reach,
 )
+from .groot_execution import ACTION_EXECUTION_ADAPTERS, physics_targets_from_waypoints
 from .paths import DEFAULT_GROOT_CHESS_TASK_CONFIG, DEFAULT_GROOT_ZOH_DATASET_CONFIG
 from .scene import ROBOT_JOINTS, board_square_center, registered_board_center
 from .state_trace import EpisodeStateTraceRecorder
@@ -441,11 +443,16 @@ def collect_groot_expert_episode(
     episode_index: int,
     render_frames: bool = True,
     control_mode: str = "physics_ramp",
+    observe_ramp_step: Callable[
+        [ChessRookLiftEnv, str, int, np.ndarray | None], None
+    ] | None = None,
 ) -> GrootExpertEpisode:
     if split not in {"training", "held_out"}:
         raise ValueError("split must be training or held_out")
     if control_mode not in {"physics_ramp", "sample_hold"}:
         raise ValueError("control mode must be physics_ramp or sample_hold")
+    if observe_ramp_step is not None and control_mode != "physics_ramp":
+        raise ValueError("ramp observation requires physics_ramp execution")
     zoh_contract = (
         load_groot_zoh_dataset_contract() if control_mode == "sample_hold" else None
     )
@@ -572,6 +579,8 @@ def collect_groot_expert_episode(
         for phase_step in range(count):
             blend = min(1.0, float(phase_step + 1) / float(ramp))
             action = start + blend * (goal - start)
+            if observe_ramp_step is not None:
+                observe_ramp_step(env, name, physics_step, action)
             if physics_step % sample_stride == 0:
                 record(action, name)
             env.step(action)
@@ -652,6 +661,8 @@ def collect_groot_expert_episode(
         if renderer is not None:
             renderer.close()
 
+    if observe_ramp_step is not None:
+        observe_ramp_step(env, "terminal", physics_step, None)
     verdict = evaluate_episode(
         env,
         contract,
@@ -762,9 +773,12 @@ def replay_groot_sampled_actions(
     split: str,
     episode_index: int,
     actions: np.ndarray,
+    adapter: str = "sample_hold",
 ) -> dict[str, Any]:
-    """Replay sampled commands using the learned-policy zero-order hold."""
+    """Replay a precomputed plan using a simulation waypoint execution adapter."""
 
+    if adapter not in ACTION_EXECUTION_ADAPTERS:
+        raise ValueError(f"unsupported action execution adapter: {adapter}")
     if split not in {"training", "held_out"}:
         raise ValueError("split must be training or held_out")
     actions = np.asarray(actions, dtype=np.float64)
@@ -773,6 +787,69 @@ def replay_groot_sampled_actions(
     if not np.isfinite(actions).all():
         raise ValueError("sampled actions contain a non-finite value")
 
+    stride = int(contract["episode"]["sample_every_physics_steps"])
+
+    def controls(_env: ChessRookLiftEnv) -> Iterator[np.ndarray]:
+        for step, action in enumerate(actions):
+            if adapter == "sample_hold":
+                yield from (action,) * stride
+            else:
+                following = actions[step + 1] if step + 1 < len(actions) else None
+                targets, _ = physics_targets_from_waypoints(
+                    contract,
+                    sample_step=step,
+                    current=action,
+                    next_waypoint=following,
+                    adapter=adapter,
+                )
+                yield from targets
+
+    return _evaluate_groot_sampled_controls(
+        contract, split=split, episode_index=episode_index, controls=controls
+    )
+
+
+def evaluate_groot_sampled_policy(
+    contract: dict[str, Any],
+    *,
+    split: str,
+    episode_index: int,
+    policy: Callable[[np.ndarray, int], np.ndarray],
+) -> dict[str, Any]:
+    """Evaluate a fresh policy at the frozen cadence using pre-action joint state."""
+
+    if split not in {"training", "held_out"}:
+        raise ValueError("split must be training or held_out")
+    stride = int(contract["episode"]["sample_every_physics_steps"])
+
+    def controls(env: ChessRookLiftEnv) -> Iterator[np.ndarray]:
+        if stride < 1 or env.horizon % stride:
+            raise ValueError("episode horizon must align with the sample stride")
+        for step in range(env.horizon // stride):
+            state = np.asarray(env.data.qpos[env.qpos_addresses], dtype=np.float32).copy()
+            action = np.asarray(policy(state, step))
+            if (
+                action.shape != (len(ROBOT_JOINTS),)
+                or action.dtype.kind not in "fiu"
+                or not np.isfinite(action).all()
+            ):
+                raise ValueError(
+                    f"policy action at step {step} must be a finite six-vector"
+                )
+            yield from (action,) * stride
+
+    return _evaluate_groot_sampled_controls(
+        contract, split=split, episode_index=episode_index, controls=controls
+    )
+
+
+def _evaluate_groot_sampled_controls(
+    contract: dict[str, Any],
+    *,
+    split: str,
+    episode_index: int,
+    controls: Callable[[ChessRookLiftEnv], Iterator[np.ndarray]],
+) -> dict[str, Any]:
     episode_row = contract[f"{split}_episodes"][episode_index]
     case = _case_map(contract, split)[episode_row["case_id"]]
     env = ChessRookLiftEnv(
@@ -787,11 +864,11 @@ def replay_groot_sampled_actions(
         name: np.asarray(env.data.xpos[body_id], dtype=np.float64).copy()
         for name, body_id in _piece_bodies(env.model).items()
     }
-    stride = int(contract["episode"]["sample_every_physics_steps"])
-    for action in actions:
-        for _ in range(stride):
-            env.step(action)
-            maximum_height = max(maximum_height, float(env.piece_position()[2]))
+    action_count = 0
+    for action in controls(env):
+        env.step(action)
+        maximum_height = max(maximum_height, float(env.piece_position()[2]))
+        action_count += 1
     target = np.asarray(
         board_square_center(
             str(case["target_square"]),
@@ -808,7 +885,7 @@ def replay_groot_sampled_actions(
         initial_height=initial_height,
         maximum_height=maximum_height,
         initial_other_positions=initial_other_positions,
-        action_count=int(actions.shape[0]) * stride,
+        action_count=action_count,
     )
 
 

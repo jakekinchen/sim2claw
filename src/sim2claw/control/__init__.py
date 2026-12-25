@@ -41,6 +41,14 @@ from .chess_transfer import (
     run_transfer,
     solve_square_ik,
 )
+from .piece_profile import (
+    PIECE_TRANSFER_SPEC_SCHEMA,
+    PawnOnlyProfileMismatchError,
+    PieceTransferSpec,
+    build_piece_transfer_spec,
+    evaluate_oriented_jaw_neighbor_clearance,
+    resolve_piece_transfer_spec,
+)
 from .poses import (
     DEFAULT_CALIBRATION_PATH,
     DEFAULT_FOLLOWER_SERIAL,
@@ -122,6 +130,9 @@ __all__ = [
     "MIN_SEGMENT_VELOCITY",
     "MOTOR_IDS",
     "MockArmBus",
+    "PIECE_TRANSFER_SPEC_SCHEMA",
+    "PawnOnlyProfileMismatchError",
+    "PieceTransferSpec",
     "READY_POSE",
     "REST_RAW",
     "SERVO_RECEIPT_SCHEMA",
@@ -140,7 +151,9 @@ __all__ = [
     "VALID_SERVO_STATES",
     "audit_calibration_consistency",
     "baseline_board_calibration",
+    "build_piece_transfer_spec",
     "discover_follower_port",
+    "evaluate_oriented_jaw_neighbor_clearance",
     "is_sim_arm",
     "joint_limits",
     "load_board_calibration",
@@ -151,6 +164,7 @@ __all__ = [
     "pose_raw_to_user",
     "pose_user_to_raw",
     "raw_to_user",
+    "resolve_piece_transfer_spec",
     "run_observed_transfer",
     "run_transfer",
     "save_board_calibration",

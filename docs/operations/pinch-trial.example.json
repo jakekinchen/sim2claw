@@ -1,0 +1,29 @@
+{
+  "trials": [
+    {"id":"f1-a","session":"first","square":"F1","approach":"forward"},
+    {"id":"f1-b","session":"first","square":"F1","approach":"reverse"},
+    {"id":"d2-a","session":"first","square":"D2","approach":"forward"},
+    {"id":"d2-b","session":"first","square":"D2","approach":"reverse"},
+    {"id":"f1-c","session":"later","square":"F1","approach":"forward"},
+    {"id":"d2-c","session":"later","square":"D2","approach":"forward"}
+  ],
+  "holdout":{"session":["later"],"approach":["reverse"],"square":["D2"]},
+  "rig":{
+    "survey_id":"",
+    "camera_uid":"0x83300000ffff002",
+    "overhead_uid":"0x83100000ffff003",
+    "K":[], "dist":[], "board":{}, "jaw":{}, "pawn":{},
+    "stereo":{"K":[], "dist":[], "board":{}, "jaw":{}, "pawn":{}},
+    "min_ray_sine":0.5,
+    "max_corner_px":1.0,
+    "max_view_skew_s":0.15,
+    "height_mm":46,
+    "height_tolerance_mm":2,
+    "jaw_bound_mm":null,
+    "pawn_bound_mm":null,
+    "checks":[
+      {"square":"F1","light":"bright","image":"","sha256":"","overhead":"","overhead_sha256":"",
+       "jaw":[], "pawn":[], "gauge_bound_mm":null}
+    ]
+  }
+}

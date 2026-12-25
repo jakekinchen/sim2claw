@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import importlib.util
 import json
+import socket
 import sys
 import threading
 import time
@@ -326,7 +329,10 @@ def test_async_observed_transfer_endpoint(monkeypatch: pytest.MonkeyPatch, tmp_p
         assert receipt["ok"] is True
         assert receipt["planner"] == "observed_board_ik"
         assert receipt["stage"] == "completed"
-        assert receipt["release_compensation_mm"]["applied"] is True
+        comp = receipt["release_compensation_mm"]
+        assert comp["applied"] is True
+        assert (comp["proposed_df_mm"], comp["proposed_dr_mm"]) == (comp["df_mm"], comp["dr_mm"])
+        assert comp["source"] == "overhead"
         assert receipt["post_release_verification"]["radial_err_mm"] < 0.5
         assert obs.in_hand_calls == 1
         assert obs.verify_calls == 1
@@ -344,7 +350,7 @@ def test_gateway_auth_cookie_and_full_proxy(live_control_server) -> None:
     gw = gw_mod.create_gateway_server(
         host="127.0.0.1",
         port=0,
-        password="turkey",
+        password="test-gateway-password",
         upstream_host=parsed.hostname,
         upstream_port=parsed.port,
     )
@@ -381,8 +387,8 @@ def test_gateway_auth_cookie_and_full_proxy(live_control_server) -> None:
         assert code == 401
         assert "set-cookie" not in headers
 
-        # Correct password ("turkey") mints signed HttpOnly SameSite=Lax cookie
-        ok_form = urllib.parse.urlencode({"password": "turkey", "next": "/"}).encode("utf-8")
+        # Correct password ("test-gateway-password") mints signed HttpOnly SameSite=Lax cookie
+        ok_form = urllib.parse.urlencode({"password": "test-gateway-password", "next": "/"}).encode("utf-8")
         code, headers, _ = _http(
             gw_base,
             "/login",
@@ -743,6 +749,47 @@ def test_live_transfer_defaults_unobserved_and_honors_explicit_observed(
         arm.disconnect()
 
 
+def test_estop_stops_arm_before_reading_a_stalled_body(live_control_server) -> None:
+    _, srv, arm = live_control_server
+    arm.wake(torque_ramp_s=0.0)
+    with socket.create_connection(srv.server_address, timeout=5) as conn:
+        conn.sendall(
+            b"POST /api/estop HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\n"
+            b"Content-Length: 50\r\n\r\n{\"re"
+        )
+        deadline = time.monotonic() + 0.4
+        while not arm.is_estop_active() and time.monotonic() < deadline:
+            time.sleep(0.005)
+        assert arm.is_estop_active() is True
+        # The stalled client still gets an answer instead of tying up a thread.
+        assert b" 200 " in conn.recv(4096).split(b"\r\n", 1)[0]
+
+
+@pytest.mark.parametrize("body", [b"not json", b"[1]", b"\xff\xfe", b" " * 5000])
+def test_estop_ignores_bad_or_oversized_body(live_control_server, body: bytes) -> None:
+    base, _, arm = live_control_server
+    code, _, raw = _http(base, "/api/estop", method="POST", body=body)
+    assert code == 200
+    assert json.loads(raw)["arm"]["estop_triggered"] is True
+    assert arm.is_estop_active() is True
+
+
+def test_estop_stops_arm_even_if_servo_stop_raises(live_control_server) -> None:
+    _, srv, arm = live_control_server
+
+    class BrokenServo:
+        def estop(self):
+            raise RuntimeError("servo loop is wedged")
+
+    previous, srv._servo = srv._servo, BrokenServo()
+    try:
+        with contextlib.suppress(Exception):
+            _http(f"http://{srv.server_address[0]}:{srv.server_address[1]}", "/api/estop", method="POST", body={})
+        assert arm.is_estop_active() is True
+    finally:
+        srv._servo = previous
+
+
 def test_estop_returns_409_on_motion_endpoints_until_wake_clears_it(live_control_server) -> None:
     base, srv, arm = live_control_server
 
@@ -944,6 +991,9 @@ def test_shadow_release_xy_requires_observed_wrist_and_preserves_measurement(liv
 
     monkeypatch.setattr(control_server, "run_observed_transfer", collect)
     monkeypatch.setattr(srv, "get_or_start_camera_stream", lambda *args: (None, None))
+    capabilities = json.loads(_http(base, "/api/status")[2])["capabilities"]
+    assert capabilities["shadow_release_xy"] is True
+    assert capabilities["release_profile_v1"] is True
     request = dict(from_sq="C1", to_sq="C2", observed=True, use_wrist=True, shadow_release_xy=True)
     for invalid in (dict(observed=False), dict(use_wrist=False), dict(compensate_in_hand=False),
                     dict(shadow_release_xy="false")):
@@ -956,6 +1006,166 @@ def test_shadow_release_xy_requires_observed_wrist_and_preserves_measurement(liv
         time.sleep(0.02)
     assert len(seen) == 1
     assert seen[0]["shadow_release_xy"] and seen[0]["use_wrist"] and seen[0]["compensate_in_hand"]
+
+
+def test_release_profile_gated_and_forwarded(live_control_server, monkeypatch):
+    base, srv, _ = live_control_server
+    seen = []
+
+    def collect(arm, **kwargs):
+        seen.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(control_server, "run_observed_transfer", collect)
+    monkeypatch.setattr(srv, "get_or_start_camera_stream", lambda *args: (None, None))
+    request = dict(from_sq="F1", to_sq="D1", observed=True, use_wrist=True, release_profile="test")
+    for invalid in (dict(observed=False), dict(use_wrist=False), dict(compensate_in_hand=False),
+                    dict(shadow_release_xy=True), dict(release_profile={}), dict(release_profile="")):
+        assert _http(base, "/api/transfer", method="POST", body={**request, **invalid})[0] == 400
+    assert not seen
+    code, _, raw = _http(base, "/api/transfer", method="POST", body=request)
+    assert code == 202 and json.loads(raw)["transfer"]["release_profile"] == "test"
+    deadline = time.monotonic() + 3.0
+    while not seen and time.monotonic() < deadline:
+        time.sleep(0.02)
+    assert len(seen) == 1 and seen[0]["release_profile"] == "test"
+
+
+def test_release_profile_advertised_only_when_compatible(live_control_server, tmp_path, monkeypatch):
+    from sim2claw.control import chess_transfer as ct
+    from sim2claw.control.wrist_observer import load_wrist_calibration
+
+    base, srv, _ = live_control_server
+    path = tmp_path / "release_profile.json"
+    monkeypatch.setattr(ct, "RELEASE_PROFILE_PATH", path)
+
+    def status():
+        code, _, body = _http(base, "/api/status")
+        assert code == 200
+        state = json.loads(body)
+        assert state["capabilities"]["release_profile_v1"] is True
+        assert not any(state["arm"]["torque_enabled"].values())
+        return state["release_profile"]
+
+    assert status() is None
+    profile = dict(name="bench", board_id=srv.get_board_calibration().calibration_id,
+                   wrist_id=load_wrist_calibration().calibration_id, held_gripper_pct=6.5,
+                   settled_minus_pinch_mm={"F1->D1": [1, -2]})
+    path.write_text(json.dumps(profile))
+    assert status() == dict(name="bench", board_id=profile["board_id"], wrist_id=profile["wrist_id"],
+                            routes=[dict(from_sq="F1", to_sq="D1")], max_shift_mm=5.0)
+    for change in ({"wrist_id": "stale"}, {"board_id": "old"}, {"settled_minus_pinch_mm": {}},
+                   {"settled_minus_pinch_mm": {"D1->F1": [0, 90]}}):
+        path.write_text(json.dumps({**profile, **change}))
+        assert status() is None
+    path.write_text("{")
+    assert status() is None
+
+
+@pytest.mark.parametrize("square,start", [("D1", None), ("D1", "east"), ("F1", None)])
+def test_center_piece_contract(live_control_server, monkeypatch, square, start):
+    from sim2claw.control import chess_transfer as ct
+
+    base, srv, _ = live_control_server
+    monkeypatch.setattr(srv, "get_board_calibration", ct.load_board_calibration)
+    assert json.loads(_http(base, "/api/status")[2])["release_profile"]["center_squares"] == ["D1", "F1"]
+    seen = []
+
+    def collect(arm, **kwargs):
+        seen.append(kwargs)
+        return {"ok": True}
+
+    monkeypatch.setattr(control_server, "run_observed_transfer", collect)
+    monkeypatch.setattr(srv, "get_or_start_camera_stream", lambda *args: (None, None))
+    request = dict(from_sq=square, to_sq=square, observed=True, use_wrist=True,
+                   center_piece=True, speed_scale=.6)
+    if start:
+        request["center_start"] = start
+    for invalid in (dict(center_piece=False), dict(center_piece=1), dict(center_start="invalid"),
+                    dict(from_sq="C1", to_sq="C1"), dict(to_sq="E1"), dict(speed_scale=.61),
+                    dict(from_sq="F1", to_sq="F1", center_start="east"),
+                    dict(expected_transfer_start=None), dict(expected_transfer_start=True),
+                    dict(return_to_park=False), dict(observed=False), dict(use_wrist=False),
+                    dict(compensate_in_hand=False), dict(shadow_release_xy=True), dict(release_profile="test")):
+        assert _http(base, "/api/transfer", method="POST", body={**request, **invalid})[0] == 400
+    assert not seen
+    if square == "F1":
+        with srv.state_lock:
+            srv.transfer = dict(started_at=123.42, running=False, to_sq=square, finished_at=125.)
+        request["expected_transfer_start"] = 123.
+        assert _http(base, "/api/transfer", method="POST", body=request)[0] == 409
+        assert not seen and not srv.motion_lock.locked()
+        request["expected_transfer_start"] = 123.42
+    code, _, raw = _http(base, "/api/transfer", method="POST", body=request)
+    assert code == 202
+    transfer = json.loads(raw)["transfer"]
+    assert transfer["center_piece"] is True and transfer.get("center_start") == start
+    deadline = time.monotonic() + 3
+    while not seen and time.monotonic() < deadline:
+        time.sleep(.02)
+    assert len(seen) == 1 and seen[0]["center_piece"] is True and seen[0]["center_start"] == start
+
+
+def test_center_piece_requires_measured_square_and_return_route(live_control_server, monkeypatch, tmp_path):
+    from sim2claw.control import chess_transfer as ct
+
+    base, srv, _ = live_control_server
+    monkeypatch.setattr(srv, "get_board_calibration", ct.load_board_calibration)
+    data = json.loads(ct.RELEASE_PROFILE_PATH.read_text())
+    path = tmp_path / "release_profile.json"
+    monkeypatch.setattr(ct, "RELEASE_PROFILE_PATH", path)
+    for change in (dict(board_id="other"), dict(wrist_id="stale"),
+                   dict(pickup_by_square_mm={"D1": [-.95, -2.43]}),
+                   dict(settled_minus_pinch_mm={"D1->F1": [1., 2.]})):
+        path.write_text(json.dumps({**data, **change}))
+        status = json.loads(_http(base, "/api/status")[2])["release_profile"]
+        assert "F1" not in (status or {}).get("center_squares", [])
+        request = dict(from_sq="F1", to_sq="F1", observed=True, use_wrist=True,
+                       center_piece=True, speed_scale=.6)
+        assert _http(base, "/api/transfer", method="POST", body=request)[0] == 400
+        assert not srv.motion_lock.locked()
+
+
+def test_encoder_history_cached_only(live_control_server, monkeypatch):
+    base, _, arm = live_control_server
+    arm.read_encoders()
+    arm.record_pose_sample(positions=dict.fromkeys(JOINTS, 999.0))
+    expected = arm.encoder_sample()
+
+    def forbidden():
+        pytest.fail("camera consumer polled the motor bus")
+
+    monkeypatch.setattr(arm.bus, "read_positions_raw", forbidden)
+    monkeypatch.setattr(arm.bus, "read_telemetry", forbidden)
+    code, _, body = _http(base, "/api/encoder-history")
+    assert code == 200
+    data = json.loads(body)
+    a, b = data["samples"][-2:]
+    assert a["monotonic"] < b["monotonic"]
+    assert a["timestamp"] < b["timestamp"] == expected["timestamp"]
+    assert b["positions"] == expected["positions"]
+    arm.disconnect()
+    result = arm.encoder_history()
+    assert result["session"] != data["session"]
+    assert not result["samples"]
+
+
+def test_encoder_history_expiry_and_clock_jump(monkeypatch):
+    arm = SO101Arm(sim=True)
+    arm.connect()
+    initial = arm.encoder_history()
+    for _ in range(135):
+        arm.read_encoders()
+    assert len(arm.encoder_history()["samples"]) <= 128
+    with monkeypatch.context() as patch:
+        future = time.monotonic() + 2
+        patch.setattr(time, "monotonic", lambda: future)
+        assert not arm.encoder_history()["samples"]
+        arm.read_encoders()
+        fresh = arm.encoder_history()
+        assert fresh["session"] != initial["session"]
+        assert len(fresh["samples"]) == 1
+    arm.disconnect()
 
 
 def test_camera_snapshot_never_reuses_expired_frame(live_control_server, monkeypatch):
@@ -984,3 +1194,75 @@ def test_camera_snapshot_never_reuses_expired_frame(live_control_server, monkeyp
         assert headers["x-camera-id"] == "innomaker_833"
     finally:
         stream.stop()
+
+
+@pytest.mark.parametrize("configured", [None, ""])
+def test_gateway_refuses_to_start_without_a_password(monkeypatch, configured) -> None:
+    gw_mod = _load_gateway_module()
+    if configured is None:
+        monkeypatch.delenv("SIM2CLAW_TWIN_PASSWORD", raising=False)
+    else:
+        monkeypatch.setenv("SIM2CLAW_TWIN_PASSWORD", configured)
+
+    with pytest.raises(ValueError, match="SIM2CLAW_TWIN_PASSWORD"):
+        gw_mod.create_gateway_server(port=0)
+    with pytest.raises(SystemExit) as exc:
+        gw_mod.main(["--port", "0"])
+    assert exc.value.code == 2
+
+
+def test_gateway_uses_the_configured_password(monkeypatch) -> None:
+    gw_mod = _load_gateway_module()
+    monkeypatch.setenv("SIM2CLAW_TWIN_PASSWORD", "configured-password")
+    gw = gw_mod.create_gateway_server(port=0)
+    try:
+        assert gw.password == "configured-password"
+    finally:
+        gw.server_close()
+
+
+@pytest.fixture()
+def lone_gateway(monkeypatch):
+    gw_mod = _load_gateway_module()
+    monkeypatch.setattr(gw_mod, "FAILED_LOGIN_DELAY_S", 0.3)
+    gw = gw_mod.create_gateway_server(port=0, password="test-gateway-password")
+    thread = threading.Thread(target=gw.serve_forever, daemon=True)
+    thread.start()
+    try:
+        yield f"http://{gw.server_address[0]}:{gw.server_address[1]}"
+    finally:
+        gw.shutdown()
+        gw.server_close()
+        thread.join(timeout=3)
+
+
+def test_gateway_slows_wrong_passwords_without_locking_out_the_right_one(lone_gateway) -> None:
+    def login(password: str) -> tuple[int, float]:
+        start = time.monotonic()
+        code, _, _ = _http(lone_gateway, "/login", method="POST", body={"password": password})
+        return code, time.monotonic() - start
+
+    for _ in range(3):
+        code, took = login("wrong")
+        assert code == 401 and took >= 0.3
+    code, took = login("test-gateway-password")
+    assert code == 200 and took < 0.3
+
+
+@pytest.mark.parametrize("length,status", [("abc", 400), ("-1", 400), ("9999999999", 413)])
+def test_gateway_rejects_bad_body_lengths_without_reading(lone_gateway, length: str, status: int) -> None:
+    code, _, raw = _http(lone_gateway, "/login", method="POST", headers={"Content-Length": length})
+    assert code == status
+    assert "error" in json.loads(raw)
+
+
+@pytest.mark.parametrize("published", [True, False])
+def test_gateway_warns_about_the_published_password_but_still_starts(monkeypatch, capsys, published: bool) -> None:
+    gw_mod = _load_gateway_module()
+    if published:
+        digest = hashlib.sha256(b"test-gateway-password").hexdigest()
+        monkeypatch.setattr(gw_mod, "PUBLISHED_PASSWORD_SHA256", digest)
+    gw_mod.create_gateway_server(port=0, password="test-gateway-password").server_close()
+    err = capsys.readouterr().err
+    assert ("old published default" in err) is published
+    assert "test-gateway-password" not in err
