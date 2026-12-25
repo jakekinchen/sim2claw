@@ -1,0 +1,96 @@
+{
+  "schema": "sim2claw.bench_registration_evidence.v1",
+  "december_profile_sha256": "6ce3a4521b5e671567e6537075026789fd18eeec47d5ce5d4b0b71a037b4a5d6",
+  "rgbd_calibration_receipt": "runs/d405-rgbd-capture/20260725-stationary-v2/evaluation/receipt.json",
+  "rgbd_frames": [
+    {
+      "color": "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/color/_Color_1785011279868.89575195312500.png",
+      "depth": "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/depth/_Depth_1785011279868.59155273437500.csv",
+      "rows": [
+        35,
+        75
+      ]
+    },
+    {
+      "color": "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/color/_Color_1785011279902.26293945312500.png",
+      "depth": "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/depth/_Depth_1785011279901.95776367187500.csv",
+      "rows": [
+        35,
+        75
+      ]
+    },
+    {
+      "color": "runs/d405-rgbd-capture/20260725-elbow90-hold-v1/extracted-hold-frame430/color/_Color_1785012244448.81933593750000.png",
+      "depth": "runs/d405-rgbd-capture/20260725-elbow90-hold-v1/extracted-hold-frame430/depth/_Depth_1785012244448.51513671875000.csv",
+      "rows": [
+        74,
+        124
+      ]
+    }
+  ],
+  "seam_search_windows_x_px": [
+    [
+      150,
+      200,
+      1
+    ],
+    [
+      370,
+      410,
+      -1
+    ],
+    [
+      545,
+      600,
+      1
+    ],
+    [
+      695,
+      765,
+      -1
+    ]
+  ],
+  "december_home_c922": "runs/kinex-board-calibration-dec01/physical-02/home/logitech.jpg",
+  "outer_corners_px_a1_h1_h8_a8": [
+    [
+      443,
+      477
+    ],
+    [
+      1079,
+      430
+    ],
+    [
+      867,
+      151
+    ],
+    [
+      438,
+      157
+    ]
+  ],
+  "outer_corner_reading_sensitivity_px": 4,
+  "home_ruler_receipt": "configs/measurements/post_hackathon_home_workspace_manual_metrology_v1.json",
+  "sha256": {
+    "configs/measurements/post_hackathon_home_workspace_geometry_camera_manual_metrology_v2.json": "bf92707efaaae6bf8872e4ba450090a511d4053625931b37ff08623af15c9606",
+    "configs/measurements/post_hackathon_home_workspace_manual_metrology_v1.json": "37c6976043181dd93342a3f70617773cd2e0ed70e4991b1c55da46c7507a1660",
+    "runs/d405-rgbd-capture/20260725-elbow90-hold-v1/extracted-hold-frame430/color/_Color_1785012244448.81933593750000.png": "ed80e45f24d33a1f17da25190e476c163ec706a57b2930cf8bd89dcc3acea8ef",
+    "runs/d405-rgbd-capture/20260725-elbow90-hold-v1/extracted-hold-frame430/depth/_Depth_1785012244448.51513671875000.csv": "ef5862063279775369df376c8f13deaf594d3b215f56101fde6004a50c6cdd0d",
+    "runs/d405-rgbd-capture/20260725-stationary-v2/evaluation/receipt.json": "aa9eeb5081977c13c88763b6e1f93c1d1dbed459dd20da4de03084ec60a8070a",
+    "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/color/_Color_1785011279868.89575195312500.png": "34544cc3cac3f79db27dcb7f608845cc780c48f5dfa3e1bb5d9ffe11752b39ce",
+    "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/color/_Color_1785011279902.26293945312500.png": "15fb74ce955cd857df0e9f1086bea6838f7d3e59281b22588de7f496091d6757",
+    "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/depth/_Depth_1785011279868.59155273437500.csv": "814d7a8870d9b57238ba67350f79f8f2f711d8d1007d7363b7630b6cbe1cecd4",
+    "runs/d405-rgbd-capture/20260725-stationary-v2/extracted/depth/_Depth_1785011279901.95776367187500.csv": "3f1739bbbc1a9f2fee1180dc9e5ef19c29598191eea254df288e07c98cb2f0d2",
+    "runs/kinex-board-calibration-dec01/bundle.py": "f8b2a4b7a0ae0e7a614fe8c76a65ae4e165fd864868113d443b96cdd40215bf1",
+    "runs/kinex-board-calibration-dec01/physical-02/home/logitech.jpg": "ab91f3e696e5a534e372470116dbff060c0739fbd96cf7d01b7bcc69d7cf2d3c",
+    "runs/kinex-board-calibration-dec01/physical-02/home/receipt.json": "9be410ce51f640711ffc1d153f8e7ed35afa76647dc379bead6dc297984f9a3d",
+    "runs/kinex-board-calibration-dec01/register.py": "949645a25dabe4abdf23bfd2f522fdfc4bb703e55b82bb4ef6499d2289b8e820",
+    "runs/kinex-board-calibration-dec01/survey.json": "772c23513241f611f29898e2e72c250acb82803da93afde5c7d9d0afe0b9c2a5",
+    "runs/kinex-board-calibration-dec01/wrist-fits.py": "bafdfed08c500a57e7a382ad2657bb07930ed9d6c0cdb6e8be2b3f74df532c52",
+    "runs/kinex-physical-b1-bdz_jfzu/b1-wrist-pi-registration/stereo-check.py": "fab7473b6ffca8be5f1703e000a7ae71833f6d3acb5dff375ab08db06553bb0c",
+    "runs/kinex-physical-b1-bdz_jfzu/b1-wrist-pi-registration/stereo-crosscheck.json": "5e4da0e1a82ece30e5001c8ea81b5a0eac4323be1e4c57c38776cb20b493e797",
+    "runs/kinex-physical-b1-bdz_jfzu/b1-wrist-pi-registration/wrist-registration.json": "24b8a25a21169d64a3f391febc2e66fb7f0a6008849be6cc5aa03be6eeb999be",
+    "runs/kinex-physical-b1-bdz_jfzu/triangulate.py": "0cb288d58acf338af8240b05eb2f61960a4c481fe81e35e38229d4c15d7d8ef8",
+    "runs/physical-measurement-preflight-20260723/current-workspace.jpg": "0a35bc67c204c37ef21098171c9fb454bb360aceb0dc604b5b76678636109bc0"
+  }
+}

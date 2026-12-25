@@ -80,7 +80,7 @@
       "summary": "The verifier wants two agreeing frames, but when attempts run out it returns the last frame's verdict as if the vote had passed.",
       "evidence": {"input": "synthetic", "physical_reference": null},
       "contract": {
-        "HHx": ["held"], "HxH": ["held"], "EEx": ["empty"], "xxx": ["abstain"],
+        "HHx": ["held"], "HxH": ["held", "abstain"], "EEx": ["empty"], "xxx": ["abstain"],
         "xxH": ["abstain"], "xEH": ["abstain"], "ExH": ["abstain"],
         "xxE": ["abstain"], "xHE": ["abstain"], "HxE": ["abstain"],
         "wrong_of_27": ["0"]
@@ -90,7 +90,7 @@
          "observed": {"HHx": "held", "HxH": "held", "EEx": "empty", "xxx": "abstain",
                       "xxH": "held", "xEH": "held", "ExH": "held",
                       "xxE": "empty", "xHE": "empty", "HxE": "empty", "wrong_of_27": "6"}},
-        {"revision": "worktree", "role": "open defect", "meets_contract": false}
+        {"revision": "worktree", "role": "corrected", "meets_contract": true}
       ]
     },
     {

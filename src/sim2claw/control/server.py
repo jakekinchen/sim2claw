@@ -21,7 +21,21 @@ from .board_calibration import (
     save_board_calibration,
 )
 from .cameras import CAMERA_STREAM_PROFILES, SharedCameraStream, camera_role_label, capture_jpeg, list_cameras
-from .chess_transfer import VALID_SQUARES, clear_ik_cache, run_observed_transfer, run_transfer
+from .chess_transfer import VALID_SQUARES, clear_ik_cache, release_profile_status, run_observed_transfer, run_transfer
+from .piece_profile import (
+    PawnOnlyProfileMismatchError,
+    normalize_attempt_kind,
+    resolve_piece_transfer_spec,
+)
+from .command_ownership import (
+    CommandOwnershipArbiter,
+    DEFAULT_CHECK_TTL_S,
+    DEFAULT_LEASE_TTL_S,
+    DEFAULT_POWERED_HOLD_STATE_PATH,
+    PoweredHoldGuard,
+    extract_ownership_headers,
+    extract_recovery_headers,
+)
 
 if TYPE_CHECKING:
     from .servo import SO101ContinuousServo, ServoConfig
@@ -30,6 +44,8 @@ UI_HTML_PATH = Path(__file__).resolve().parent / "ui" / "index.html"
 UI_ROUTES = frozenset({"/", "/pendant.html", "/operator", "/grab"})
 CAMERA_LIST_TTL_S = 5.0
 CAMERA_IDLE_TIMEOUT_S = 45.0
+ESTOP_BODY_MAX_BYTES = 4096
+ESTOP_BODY_TIMEOUT_S = 0.5
 
 
 class ControlServer(ThreadingHTTPServer):
@@ -49,8 +65,37 @@ class ControlServer(ThreadingHTTPServer):
         camera_idle_timeout_s: float = CAMERA_IDLE_TIMEOUT_S,
         servo_config: ServoConfig | None = None,
         gyroidd_url: str | None = None,
+        require_explicit_owner: bool = False,
+        boot_id: str | None = None,
+        clock: Callable[[], float] | None = None,
+        default_lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+        powered_hold_check_ttl_s: float = DEFAULT_CHECK_TTL_S,
+        powered_hold_state_path: Path | str | None = None,
     ) -> None:
         self.arm = arm
+        self._clock: Callable[[], float] = clock if clock is not None else time.time
+        self.ownership = CommandOwnershipArbiter(
+            boot_id=boot_id,
+            clock=self._clock,
+            require_explicit_owner=require_explicit_owner,
+            default_ttl_s=default_lease_ttl_s,
+        )
+        self.boot_id: str = self.ownership.boot_id
+        resolved_hold_path: Path | None = (
+            Path(powered_hold_state_path)
+            if powered_hold_state_path is not None
+            else (DEFAULT_POWERED_HOLD_STATE_PATH if getattr(arm, "mode", "sim") == "live" else None)
+        )
+        self.powered_hold = PoweredHoldGuard(
+            boot_id=self.boot_id,
+            clock=self._clock,
+            check_ttl_s=powered_hold_check_ttl_s,
+            state_path=resolved_hold_path,
+        )
+        # An arm that was already powered may be holding a piece. Until its state has been
+        # read once, that is unknown, so the check stays pending and motion waits for it.
+        self.startup_hold_error: str | None = None
+        self.reconcile_startup_hold()
         self.board_calibration_path: Path | None = (
             Path(board_calibration_path) if board_calibration_path is not None else None
         )
@@ -312,8 +357,64 @@ class ControlServer(ThreadingHTTPServer):
             self._camera_cache_ts = time.monotonic()
         return [dict(cam) for cam in cams]
 
+    def _release_profile_status(self) -> dict[str, Any] | None:
+        # An optional local file must never break arm status or start a camera.
+        try:
+            from .wrist_observer import load_wrist_calibration
+
+            wrist = (load_wrist_calibration() if self.wrist_observer is None
+                     else self.wrist_observer.calibration)
+            return release_profile_status(self.get_board_calibration().calibration_id, wrist.calibration_id)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError):
+            return None
+
+    def reconcile_startup_hold(self) -> bool:
+        """Compare the hold record with the arm once. Return False if the arm could not be read."""
+        try:
+            arm_bus = getattr(self.arm, "bus", None)
+            if getattr(self.arm, "connected", False) or (arm_bus is not None and arm_bus.is_connected()):
+                self.powered_hold.reconcile_startup_arm_state(
+                    self.arm.read_state(use_cache_if_busy=True).to_dict()
+                )
+        except Exception as exc:
+            self.startup_hold_error = f"{type(exc).__name__}: {exc}"
+            return False
+        self.startup_hold_error = None
+        return True
+
+    def is_motion_busy(self) -> bool:
+        with self.state_lock:
+            transfer_running = bool(self.transfer.get("running"))
+        return bool(self.arm.is_busy() or self.motion_lock.locked() or transfer_running)
+
+    def inject_powered_hold_from_receipt(
+        self,
+        transfer: dict[str, Any],
+        last_transfer: dict[str, Any] | None,
+        arm_state: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Inject a transfer receipt + optional arm state and classify powered-hold status."""
+        tr_copy = dict(transfer) if isinstance(transfer, dict) else {}
+        lt_copy = dict(last_transfer) if isinstance(last_transfer, dict) else last_transfer
+        with self.state_lock:
+            self.transfer = tr_copy
+            self.last_transfer = lt_copy
+        resolved_arm = (
+            dict(arm_state)
+            if isinstance(arm_state, dict)
+            else self.arm.read_state(use_cache_if_busy=True).to_dict()
+        )
+        return self.powered_hold.evaluate_transfer_receipt(
+            tr_copy,
+            lt_copy,
+            resolved_arm,
+            allow_auto_clear=True,
+        )
+
     def snapshot_status(self) -> dict[str, Any]:
         arm_dict = self.arm.read_state(use_cache_if_busy=True).to_dict()
+        powered_hold_snap = self.powered_hold.observe_arm_state(arm_dict)
+        ownership_snap = self.ownership.snapshot()
         with self._streams_lock:
             active_streams = dict(self.camera_streams)
         cameras = [
@@ -331,6 +432,7 @@ class ControlServer(ThreadingHTTPServer):
             last_transfer = dict(self.last_transfer) if isinstance(self.last_transfer, dict) else self.last_transfer
         servo = self._servo
         return {
+            "boot_id": self.boot_id,
             "arm": arm_dict,
             "encoder_sample": self.arm.encoder_sample(),
             "cameras": cameras,
@@ -338,12 +440,21 @@ class ControlServer(ThreadingHTTPServer):
             "wrist_toggle": wrist,
             "transfer": transfer,
             "last_transfer": last_transfer,
+            "release_profile": self._release_profile_status(),
             "busy": bool(self.arm.is_busy() or self.motion_lock.locked()),
+            "command_owner": ownership_snap,
+            "powered_hold": powered_hold_snap,
             "capabilities": {
                 "servo_stream": True,
                 "lazy_camera_streams": self._lazy_camera_streams_enabled,
                 "timed_trajectory": True,
                 "timed_motion_v1": True,
+                "shadow_release_xy": True,
+                "release_profile_v1": True,
+                "integrated_centering_v1": True,
+                "command_ownership_v1": True,
+                "powered_hold_v1": True,
+                "piece_aware_transfer_v1": True,
             },
             "servo": servo.status() if servo is not None else self._disarmed_servo_status(),
         }
@@ -388,11 +499,130 @@ class ControlHandler(BaseHTTPRequestHandler):
             raise ValueError("JSON body must be an object")
         return data
 
+    def _read_estop_details(self) -> dict[str, Any]:
+        """Best-effort attribution for a stop that has already happened."""
+        previous = self.connection.gettimeout()
+        try:
+            if int(self.headers.get("Content-Length") or "0") > ESTOP_BODY_MAX_BYTES:
+                self.close_connection = True
+                return {}
+            self.connection.settimeout(ESTOP_BODY_TIMEOUT_S)
+            return self._read_json()
+        except Exception:
+            self.close_connection = True
+            return {}
+        finally:
+            self.connection.settimeout(previous)
+
     def _reject_if_estop(self) -> bool:
         if self.server.arm.is_estop_active():
             self._json(409, {"error": "E-STOP active — click WAKE to clear", "estop_triggered": True})
             return True
         return False
+
+    def _check_ownership_guard(self) -> bool:
+        own_err = self.server.ownership.authorize_motion(self.headers)
+        if own_err is not None:
+            self._json(409, own_err)
+            return False
+        return True
+
+    def _check_motion_guards(self, path: str) -> bool:
+        if not self._check_ownership_guard():
+            return False
+        if self.server.startup_hold_error is not None and not self.server.reconcile_startup_hold():
+            self._json(409, {
+                "ok": False,
+                "error_code": "arm_state_unread_since_startup",
+                "error": (
+                    "The arm's state has not been read since the controller started, so it may be "
+                    f"holding a piece ({self.server.startup_hold_error})."
+                ),
+            })
+            return False
+        if self.server.powered_hold.is_active:
+            arm_dict = self.server.arm.read_state(use_cache_if_busy=True).to_dict()
+            hold_err = self.server.powered_hold.authorize_motion(path, self.headers, arm_state=arm_dict)
+            if hold_err is not None:
+                self._json(409, hold_err)
+                return False
+        return True
+
+    def _handle_ownership_claim(self, body: dict[str, Any]) -> None:
+        hdrs = extract_ownership_headers(self.headers)
+        code, payload = self.server.ownership.claim(
+            owner_id=body.get("owner_id") if "owner_id" in body else hdrs["owner_id"],
+            client_kind=body.get("client_kind") if "client_kind" in body else hdrs["client_kind"],
+            session_id=body.get("session_id"),
+            ttl_s=body.get("ttl_s"),
+            reason=body.get("reason"),
+            expected_epoch=body.get("expected_epoch"),
+            owner_token=body.get("owner_token") if "owner_token" in body else hdrs["owner_token"],
+            boot_id=body.get("boot_id") if "boot_id" in body else hdrs["boot_id"],
+        )
+        self._json(code, payload)
+
+    def _handle_ownership_release(self, body: dict[str, Any]) -> None:
+        hdrs = extract_ownership_headers(self.headers)
+        code, payload = self.server.ownership.release(
+            owner_id=body.get("owner_id") if "owner_id" in body else hdrs["owner_id"],
+            owner_token=body.get("owner_token") if "owner_token" in body else hdrs["owner_token"],
+            epoch=body.get("epoch") if "epoch" in body else hdrs["owner_epoch"],
+            reason=body.get("reason"),
+            boot_id=body.get("boot_id") if "boot_id" in body else hdrs["boot_id"],
+        )
+        self._json(code, payload)
+
+    def _handle_ownership_handoff(self, body: dict[str, Any]) -> None:
+        hdrs = extract_ownership_headers(self.headers)
+        code, payload = self.server.ownership.handoff(
+            from_owner_id=body.get("from_owner_id"),
+            from_token=body.get("from_token"),
+            to_owner_id=body.get("to_owner_id"),
+            to_client_kind=body.get("to_client_kind"),
+            to_session_id=body.get("to_session_id"),
+            ttl_s=body.get("ttl_s"),
+            reason=body.get("reason"),
+            force=body.get("force", False),
+            expected_epoch=body.get("expected_epoch"),
+            boot_id=body.get("boot_id") if "boot_id" in body else hdrs["boot_id"],
+            is_busy=self.server.is_motion_busy(),
+        )
+        self._json(code, payload)
+
+    def _handle_powered_hold_recovery_begin(self, body: dict[str, Any]) -> None:
+        if not self._check_ownership_guard():
+            return
+        rec_hdrs = extract_recovery_headers(self.headers)
+        code, payload = self.server.powered_hold.begin_recovery(
+            incident_id=body.get("incident_id") if "incident_id" in body else rec_hdrs["incident_id"],
+            operator_id=body.get("operator_id"),
+            reason=body.get("reason"),
+            ttl_s=body.get("ttl_s"),
+            boot_id=body.get("boot_id") if "boot_id" in body else rec_hdrs["boot_id"],
+        )
+        self._json(code, payload)
+
+    def _handle_powered_hold_clear(self, body: dict[str, Any]) -> None:
+        if not self._check_ownership_guard():
+            return
+        rec_hdrs = extract_recovery_headers(self.headers)
+        arm_dict = self.server.arm.read_state(use_cache_if_busy=True).to_dict()
+        code, payload = self.server.powered_hold.clear(
+            incident_id=body.get("incident_id") if "incident_id" in body else rec_hdrs["incident_id"],
+            mode=body.get("mode"),
+            operator_id=body.get("operator_id"),
+            check_id=body.get("check_id"),
+            recovery_token=(
+                body.get("recovery_token")
+                if "recovery_token" in body
+                else rec_hdrs["recovery_token"]
+            ),
+            boot_id=body.get("boot_id") if "boot_id" in body else rec_hdrs["boot_id"],
+            note=body.get("note"),
+            arm_state=arm_dict,
+        )
+        self._json(code, payload)
 
     def _acquire_motion(self) -> bool:
         return not self.server.arm.is_busy() and self.server.motion_lock.acquire(blocking=False)
@@ -443,6 +673,13 @@ class ControlHandler(BaseHTTPRequestHandler):
         observed = bool(body.get("observed", False))
         compensate_in_hand = bool(body.get("compensate_in_hand", True))
         shadow_xy = body.get("shadow_release_xy", False)
+        release_profile = body.get("release_profile")
+        if release_profile is not None and (
+            not isinstance(release_profile, str) or not release_profile.strip() or shadow_xy
+            or body.get("observed") is not True or body.get("use_wrist") is not True
+            or body.get("compensate_in_hand", True) is not True
+        ):
+            return self._json(400, {"error": "release_profile requires guided measurement and no shadow mode"})
         if not isinstance(shadow_xy, bool) or (shadow_xy and (
             body.get("observed") is not True or body.get("use_wrist") is not True
             or body.get("compensate_in_hand", True) is not True
@@ -453,14 +690,96 @@ class ControlHandler(BaseHTTPRequestHandler):
         use_wrist = bool(body.get("use_wrist", True))
         if from_sq not in VALID_SQUARES or to_sq not in VALID_SQUARES:
             return self._json(400, {"error": f"Invalid square(s): {from_sq!r} -> {to_sq!r}"})
-        if from_sq == to_sq:
+        center = body.get("center_piece", False)
+        auto_center = body.get("auto_center", False)
+        start = body.get("center_start")
+        if type(auto_center) is not bool or (auto_center and (
+            center or shadow_xy or release_profile is None
+            or body.get("observed") is not True or body.get("use_wrist") is not True
+            or body.get("return_to_park", True) is not True
+            or body.get("compensate_in_hand", True) is not True
+        )):
+            return self._json(400, {"error": "auto_center must be boolean and requires guided release_profile transfer with park"})
+        if auto_center and to_sq not in (self.server._release_profile_status() or {}).get("center_squares", []):
+            return self._json(400, {"error": "Missing CenterPiece calibration for auto_center destination"})
+        if start is not None:
+            from .chess_transfer import D1_STARTS
+            if center is not True or from_sq != "D1" or not isinstance(start, str) or start not in D1_STARTS:
+                return self._json(400, {"error": "Invalid D1 benchmark start"})
+        if type(center) is not bool or (center and (
+            to_sq != from_sq or body.get("observed") is not True
+            or body.get("use_wrist") is not True or body.get("return_to_park", True) is not True
+            or body.get("compensate_in_hand", True) is not True or shadow_xy or release_profile
+            or not 0 < speed_scale <= 0.6
+        )):
+            return self._json(400, {"error": "CenterPiece requires guided same-square motion, park and speed <= 0.6"})
+        if center and from_sq not in (self.server._release_profile_status() or {}).get("center_squares", []):
+            return self._json(400, {"error": "Missing CenterPiece calibration"})
+        expected = body.get("expected_transfer_start")
+        if "expected_transfer_start" in body and (
+            not center or type(expected) not in (int, float) or not 0 < expected < float("inf")
+        ):
+            return self._json(400, {"error": "Invalid preceding transfer"})
+        if from_sq == to_sq and not center:
             return self._json(400, {"error": f"Source and destination squares must differ ({from_sq})"})
         if speed_scale <= 0:
             return self._json(400, {"error": "speed_scale must be > 0"})
+
+        # Piece-aware transfer validation (fail-closed BEFORE acquiring motion lock or waking arm).
+        piece_family_raw = body.get("piece_family")
+        piece_spec_raw = body.get("piece_spec")
+        attempt_kind_raw = body.get("attempt_kind")
+        adaptation_step_raw = body.get("adaptation_step", 0)
+        try:
+            resolved_attempt_kind, resolved_adaptation_step = normalize_attempt_kind(
+                attempt_kind_raw, adaptation_step_raw
+            )
+            resolved_piece_spec = resolve_piece_transfer_spec(
+                piece_family=piece_family_raw,
+                piece_spec=piece_spec_raw,
+                release_profile=release_profile,
+                attempt_kind=resolved_attempt_kind,
+                adaptation_step=resolved_adaptation_step,
+            )
+        except PawnOnlyProfileMismatchError as exc:
+            return self._json(400, {"ok": False, "error_code": exc.code, "error": str(exc)})
+        except (TypeError, ValueError) as exc:
+            return self._json(400, {"ok": False, "error_code": "invalid_piece_spec", "error": str(exc)})
+
+        if resolved_piece_spec is not None and resolved_piece_spec.is_non_pawn:
+            if not observed:
+                return self._json(
+                    400,
+                    {
+                        "ok": False,
+                        "error_code": "non_pawn_requires_observed_transfer",
+                        "error": f"Non-pawn piece_family={resolved_piece_spec.piece_family!r} requires observed=true.",
+                    },
+                )
+            if center or auto_center:
+                return self._json(
+                    400,
+                    {
+                        "ok": False,
+                        "error_code": "pawn_only_centering_forbidden_for_non_pawn",
+                        "error": f"Pawn-only CenterPiece/auto_center is forbidden for piece_family={resolved_piece_spec.piece_family!r}.",
+                    },
+                )
+
         if self._reject_if_estop():
             return
         if not self._acquire_motion():
             return self._json(409, {"error": "Arm busy"})
+
+        if expected is not None:
+            # The motion lock prevents a new transfer until our worker finishes.
+            with self.server.state_lock:
+                prior = self.server.transfer
+                matches = (prior.get("started_at") == expected and prior.get("to_sq") == from_sq
+                           and prior.get("running") is False and prior.get("finished_at") is not None)
+            if not matches:
+                self.server.motion_lock.release()
+                return self._json(409, {"error": "Preceding transfer changed"})
 
         self.server.reset_wrist_toggle()
         info = {
@@ -470,12 +789,26 @@ class ControlHandler(BaseHTTPRequestHandler):
             "observed": observed,
             "compensate_in_hand": compensate_in_hand,
             "shadow_release_xy": shadow_xy,
+            **({"center_piece": True} if center else {}),
+            **({"auto_center": True} if auto_center else {}),
+            **({"center_start": start} if start else {}),
+            **({"release_profile": release_profile} if release_profile is not None else {}),
+            "piece_family": resolved_piece_spec.piece_family if resolved_piece_spec is not None else "pawn",
+            **({"piece_profile_id": resolved_piece_spec.profile_id} if resolved_piece_spec is not None else {}),
+            "attempt_kind": resolved_attempt_kind,
+            "adaptation_step": resolved_adaptation_step,
             "record_video": record_video,
             "started_at": time.time(),
             "error": None,
         }
         with self.server.state_lock:
             self.server.transfer = dict(info)
+
+        def display_grasp(sample: dict[str, Any] | None) -> None:
+            with self.server.state_lock:
+                current = self.server.transfer
+                if current.get("running") and current.get("started_at") == info["started_at"]:
+                    current["wrist_grasp"] = sample
 
         def _worker() -> None:
             try:
@@ -504,10 +837,26 @@ class ControlHandler(BaseHTTPRequestHandler):
                         extra_kwargs["wrist_observer"] = self.server.wrist_observer
                     if "use_wrist" in body or wr_stream is not None or self.server.wrist_observer is not None:
                         extra_kwargs["use_wrist"] = use_wrist
+                    if center:
+                        extra_kwargs["center_piece"] = True
+                        extra_kwargs["center_start"] = start
                     if shadow_xy:
                         extra_kwargs["shadow_release_xy"] = True
+                    if release_profile is not None:
+                        extra_kwargs["release_profile"] = release_profile
+                    if auto_center:
+                        extra_kwargs["auto_center"] = True
+                    if resolved_piece_spec is not None:
+                        extra_kwargs["piece_family"] = resolved_piece_spec.piece_family
+                        extra_kwargs["piece_spec"] = resolved_piece_spec
+                    elif piece_family_raw is not None:
+                        extra_kwargs["piece_family"] = str(piece_family_raw)
+                    if attempt_kind_raw is not None or resolved_adaptation_step > 0 or resolved_piece_spec is not None:
+                        extra_kwargs["attempt_kind"] = resolved_attempt_kind
+                        extra_kwargs["adaptation_step"] = resolved_adaptation_step
                     res = run_observed_transfer(
                         self.server.arm,
+                        display_grasp=display_grasp,
                         from_sq=from_sq,
                         to_sq=to_sq,
                         observer=obs,
@@ -533,13 +882,30 @@ class ControlHandler(BaseHTTPRequestHandler):
                     if (not isinstance(res, dict) or res.get("ok", True))
                     else str(res.get("error") or "Transfer aborted")
                 )
+                finished_transfer = {**info, "running": False, "finished_at": time.time(), "error": err}
                 with self.server.state_lock:
                     self.server.last_transfer = res
-                    self.server.transfer = {**info, "running": False, "finished_at": time.time(), "error": err}
+                    self.server.transfer = dict(finished_transfer)
+                arm_snap = self.server.arm.read_state(use_cache_if_busy=True).to_dict()
+                self.server.powered_hold.evaluate_transfer_receipt(
+                    finished_transfer,
+                    res if isinstance(res, dict) else None,
+                    arm_snap,
+                    allow_auto_clear=False,
+                )
             except Exception as exc:
+                failed_receipt = {"ok": False, "from_sq": from_sq, "to_sq": to_sq, "error": str(exc)}
+                finished_transfer = {**info, "running": False, "finished_at": time.time(), "error": str(exc)}
                 with self.server.state_lock:
-                    self.server.last_transfer = {"ok": False, "from_sq": from_sq, "to_sq": to_sq, "error": str(exc)}
-                    self.server.transfer = {**info, "running": False, "finished_at": time.time(), "error": str(exc)}
+                    self.server.last_transfer = failed_receipt
+                    self.server.transfer = dict(finished_transfer)
+                arm_snap = self.server.arm.read_state(use_cache_if_busy=True).to_dict()
+                self.server.powered_hold.evaluate_transfer_receipt(
+                    finished_transfer,
+                    failed_receipt,
+                    arm_snap,
+                    allow_auto_clear=False,
+                )
             finally:
                 if observed:
                     self.server.touch_camera_stream("logitech_overhead")
@@ -814,8 +1180,17 @@ class ControlHandler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             if path in UI_ROUTES:
                 return self._send(200, UI_HTML_PATH.read_bytes(), "text/html; charset=utf-8")
+            if path == "/api/encoder-history":
+                return self._json(200, self.server.arm.encoder_history())
             if path == "/api/status":
                 return self._json(200, self.server.snapshot_status())
+            if path == "/api/ownership":
+                snap = self.server.ownership.snapshot()
+                return self._json(200, {"ok": True, **snap, "command_owner": snap})
+            if path == "/api/powered-hold":
+                arm_dict = self.server.arm.read_state(use_cache_if_busy=True).to_dict()
+                snap = self.server.powered_hold.observe_arm_state(arm_dict)
+                return self._json(200, {"ok": True, **snap, "powered_hold": snap})
             if path == "/api/servo/status":
                 snap = self.server.get_servo().status()
                 return self._json(200, {"ok": True, **snap, "servo": snap})
@@ -961,25 +1336,63 @@ class ControlHandler(BaseHTTPRequestHandler):
             path = urlsplit(self.path).path
             arm = self.server.arm
             if path == "/api/estop":
+                # Stop first. Nothing the client sends, or fails to send, may delay this,
+                # and a servo error must not keep the arm from stopping.
                 servo = self.server._servo
-                servo_snap = (
-                    servo.estop()
-                    if servo is not None
-                    else self.server._disarmed_servo_status(state="stopped", reason_code="estop")
-                )
+                try:
+                    servo_snap = (
+                        servo.estop()
+                        if servo is not None
+                        else self.server._disarmed_servo_status(state="stopped", reason_code="estop")
+                    )
+                finally:
+                    st = arm.estop()
                 self.server.reset_wrist_toggle()
-                st = arm.estop()
+                hdrs = extract_ownership_headers(self.headers)
+                body_info = self._read_estop_details()
+                actor_id = (
+                    body_info.get("actor_id")
+                    or body_info.get("owner_id")
+                    or hdrs["owner_id"]
+                    or hdrs["client_kind"]
+                    or "anonymous"
+                )
+                estop_reason = body_info.get("reason") or "estop"
+                own_snap = self.server.ownership.record_estop(
+                    actor_id=actor_id,
+                    client_kind=hdrs["client_kind"],
+                    reason=estop_reason,
+                )
+                hold_snap = self.server.powered_hold.on_estop(actor_id=str(actor_id))
                 with self.server.state_lock:
                     wt = dict(self.server.wrist_toggle)
                 return self._json(
                     200,
-                    {"ok": True, "arm": st.to_dict(), "wrist_toggle": wt, "servo": servo_snap},
+                    {
+                        "ok": True,
+                        "arm": st.to_dict(),
+                        "wrist_toggle": wt,
+                        "servo": servo_snap,
+                        "command_owner": own_snap,
+                        "powered_hold": hold_snap,
+                    },
                 )
 
             try:
                 body = self._read_json()
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 return self._json(400, {"error": f"Invalid JSON: {exc}"})
+
+            if path == "/api/ownership/claim":
+                return self._handle_ownership_claim(body)
+            if path == "/api/ownership/release":
+                return self._handle_ownership_release(body)
+            if path == "/api/ownership/handoff":
+                return self._handle_ownership_handoff(body)
+            if path == "/api/powered-hold/recovery/begin":
+                return self._handle_powered_hold_recovery_begin(body)
+            if path == "/api/powered-hold/clear":
+                return self._handle_powered_hold_clear(body)
 
             if path == "/api/encoder-timing":
                 from .trajectory import probe_encoder_clock
@@ -988,8 +1401,12 @@ class ControlHandler(BaseHTTPRequestHandler):
                     return self._json(403, {"error": "Local diagnostic only"})
                 return self._run_motion(lambda: probe_encoder_clock(arm))
             if path == "/api/trajectory":
+                if not self._check_motion_guards(path):
+                    return
                 return self._follow_trajectory(body)
             if path == "/api/wake":
+                if not self._check_motion_guards(path):
+                    return
                 self._run_motion(
                     lambda: {"ok": True, "arm": arm.wake(
                         joints=body.get("joints"), torque_ramp_s=float(body.get("torque_ramp_s", 0.4))
@@ -997,6 +1414,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                     reject_if_estop=False,
                 )
             elif path == "/api/sleep":
+                if not self._check_motion_guards(path):
+                    return
                 self._run_motion(
                     lambda: (self.server.reset_wrist_toggle(), {"ok": True, "arm": arm.sleep(
                         soft_ramp_s=float(body.get("soft_ramp_s", 1.0)), use_damping=bool(body.get("use_damping", True))
@@ -1004,14 +1423,20 @@ class ControlHandler(BaseHTTPRequestHandler):
                     reject_if_estop=False,
                 )
             elif path == "/api/park":
+                if not self._check_motion_guards(path):
+                    return
                 self._run_motion(lambda: (self.server.reset_wrist_toggle(), {"ok": True, "arm": arm.park(
                     duration_s=float(body.get("duration_s", 2.0)), soft_ramp_s=float(body.get("soft_ramp_s", 1.2))
                 ).to_dict()})[1])
             elif path == "/api/unfold":
+                if not self._check_motion_guards(path):
+                    return
                 self._run_motion(lambda: (self.server.reset_wrist_toggle(), {"ok": True, "arm": arm.unfold(
                     duration_s=float(body.get("duration_s", 1.8))
                 ).to_dict()})[1])
             elif path == "/api/step":
+                if not self._check_motion_guards(path):
+                    return
                 self._run_motion(lambda: {"ok": True, "arm": arm.step_joint(
                     str(body["joint"]), float(body["delta"]),
                     duration_s=float(body.get("duration_s", 0.5)),
@@ -1019,6 +1444,8 @@ class ControlHandler(BaseHTTPRequestHandler):
                     hold=bool(body.get("hold", True)),
                 ).to_dict()})
             elif path == "/api/move":
+                if not self._check_motion_guards(path):
+                    return
                 def _move() -> dict[str, Any]:
                     raw_targets = body["targets"]
                     if not isinstance(raw_targets, dict):
@@ -1031,16 +1458,24 @@ class ControlHandler(BaseHTTPRequestHandler):
                     ).to_dict()}
                 self._run_motion(_move)
             elif path == "/api/wrist_toggle":
+                if not self._check_motion_guards(path):
+                    return
                 self._run_motion(lambda: self._wrist_toggle(body))
             elif path == "/api/transfer":
+                if not self._check_motion_guards(path):
+                    return
                 self._start_transfer(body)
             elif path == "/api/calibration/trim":
                 self._handle_calibration_trim(body)
             elif path == "/api/calibration/recalibrate":
                 self._handle_calibration_recalibrate(body)
             elif path == "/api/servo/start":
+                if not self._check_motion_guards(path):
+                    return
                 self._handle_servo_start(body)
             elif path == "/api/servo/intent":
+                if not self._check_motion_guards(path):
+                    return
                 self._handle_servo_intent(body)
             elif path == "/api/servo/stop":
                 self._handle_servo_stop(body)
@@ -1063,6 +1498,12 @@ def create_server(
     camera_idle_timeout_s: float = CAMERA_IDLE_TIMEOUT_S,
     servo_config: ServoConfig | None = None,
     gyroidd_url: str | None = None,
+    require_explicit_owner: bool = False,
+    boot_id: str | None = None,
+    clock: Callable[[], float] | None = None,
+    default_lease_ttl_s: float = DEFAULT_LEASE_TTL_S,
+    powered_hold_check_ttl_s: float = DEFAULT_CHECK_TTL_S,
+    powered_hold_state_path: Path | str | None = None,
 ) -> ControlServer:
     return ControlServer(
         (host, int(port)),
@@ -1075,6 +1516,12 @@ def create_server(
         camera_idle_timeout_s=camera_idle_timeout_s,
         servo_config=servo_config,
         gyroidd_url=gyroidd_url,
+        require_explicit_owner=require_explicit_owner,
+        boot_id=boot_id,
+        clock=clock,
+        default_lease_ttl_s=default_lease_ttl_s,
+        powered_hold_check_ttl_s=powered_hold_check_ttl_s,
+        powered_hold_state_path=powered_hold_state_path,
     )
 
 

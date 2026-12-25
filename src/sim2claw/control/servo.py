@@ -94,7 +94,7 @@ class ServoIntentError(ValueError):
 
 
 class ServoAuthorizationError(PermissionError):
-    """Raised when live hardware servoing is requested without ``supervised_enable=True``."""
+    """Legacy export retained for API compatibility; servo start does not enforce a supervision-only gate."""
 
 
 def is_sim_arm(arm: SO101Arm) -> bool:

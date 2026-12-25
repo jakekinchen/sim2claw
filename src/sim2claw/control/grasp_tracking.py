@@ -75,6 +75,9 @@ class VerticalDescentConfig:
     max_midpath_z_undershoot_mm: float = 1.0
     max_command_z_offset_mm: float = 5.0
     require_alignment: bool = True
+    target_jaw_azimuth_deg: float = 0.0
+    jaw_yaw_tol_deg: float = 1.0
+    max_pitch_tilt_deg: float = 2.5
 
     def __post_init__(self) -> None:
         min_z = _validate_positive("min_target_z_m", self.min_target_z_m, minimum=0.0, strict_gt=True)
@@ -109,6 +112,10 @@ class VerticalDescentConfig:
         _validate_positive("max_command_z_offset_mm", self.max_command_z_offset_mm, minimum=0.0, strict_gt=True)
         if not isinstance(self.require_alignment, bool):
             raise ValueError(f"require_alignment must be a bool, got {self.require_alignment!r}")
+        if not _is_finite_real(self.target_jaw_azimuth_deg):
+            raise ValueError(f"target_jaw_azimuth_deg must be finite, got {self.target_jaw_azimuth_deg!r}")
+        _validate_positive("jaw_yaw_tol_deg", self.jaw_yaw_tol_deg, minimum=0.0, strict_gt=True)
+        _validate_positive("max_pitch_tilt_deg", self.max_pitch_tilt_deg, minimum=0.0, strict_gt=True)
         if max_z * 1000.0 <= tip_floor:
             raise ValueError("max_target_z_m must exceed min_tip_clearance_mm")
 
@@ -477,7 +484,13 @@ def plan_vertical_descent(
     hover_df = hover_pinch[0] - sq_center_f
     hover_dr = hover_pinch[1] - sq_center_r
     hover_offset = (hover_df, hover_dr)
-    hover_alignment = _ct.pawn_alignment(q_meas, active_board)
+    hover_alignment = _ct.pawn_alignment(
+        q_meas,
+        active_board,
+        target_azimuth_deg=cfg.target_jaw_azimuth_deg,
+        yaw_tol_deg=cfg.jaw_yaw_tol_deg,
+        max_tilt_deg=cfg.max_pitch_tilt_deg,
+    )
     hover_tips = _ct.jaw_tip_clearances_mm(q_meas, board_cal=active_board)
 
     dz_mm = hover_pinch[2] - target_z_mm
@@ -555,6 +568,7 @@ def plan_vertical_descent(
         gripper_pct=q_meas["gripper"],
         df_mm=hover_df,
         dr_mm=hover_dr,
+        jaw_azimuth_deg=cfg.target_jaw_azimuth_deg,
         board_cal=active_board,
     )
     ik_pan_drift = abs(float(desired_ik["shoulder_pan"]) - q_meas["shoulder_pan"])
@@ -576,8 +590,20 @@ def plan_vertical_descent(
     )
     desired_pinch = _ct.pinch_board_mm(desired_pose, active_board)
     command_pinch = _ct.pinch_board_mm(command_pose, active_board)
-    desired_alignment = _ct.pawn_alignment(desired_pose, active_board)
-    command_alignment = _ct.pawn_alignment(command_pose, active_board)
+    desired_alignment = _ct.pawn_alignment(
+        desired_pose,
+        active_board,
+        target_azimuth_deg=cfg.target_jaw_azimuth_deg,
+        yaw_tol_deg=cfg.jaw_yaw_tol_deg,
+        max_tilt_deg=cfg.max_pitch_tilt_deg,
+    )
+    command_alignment = _ct.pawn_alignment(
+        command_pose,
+        active_board,
+        target_azimuth_deg=cfg.target_jaw_azimuth_deg,
+        yaw_tol_deg=cfg.jaw_yaw_tol_deg,
+        max_tilt_deg=cfg.max_pitch_tilt_deg,
+    )
 
     def _fail(reason: str, extra: dict[str, Any] | None = None, **kwargs: Any) -> VerticalDescentPlan:
         return VerticalDescentPlan(

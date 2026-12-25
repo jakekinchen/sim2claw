@@ -6,7 +6,7 @@ from sim2claw.control import chess_transfer as ct
 from sim2claw.control.arm import SO101Arm
 
 
-@pytest.mark.parametrize("fault", ["none", "unknown_destination", "shifted", "neighbor", "missing", "estop", "jam", "conflict", "occluded_contact", "different_grip", "different_grip_no_z", "shadow", "shadow_drop"])
+@pytest.mark.parametrize("fault", ["none", "unknown_destination", "shifted", "neighbor", "missing", "estop", "jam", "conflict", "occluded_contact", "different_grip", "different_grip_no_z", "shadow", "shadow_bounded", "shadow_drop"])
 def test_guided_release_receipt(tmp_path, fault):
     board = ct.load_board_calibration()
     world = _SimWristWorld(src_sq="D2", dst_sq="D1", start_offset_mm=(-1., -.5), board_cal=board)
@@ -23,6 +23,9 @@ def test_guided_release_receipt(tmp_path, fault):
             r = super().measure_in_hand_offset(*args, **kwargs)
             if fault == "shadow":
                 return replace(r, grip_type="plinth", held_df_mm=-2.55, held_dr_mm=-2.39)
+            if fault == "shadow_bounded":
+                return replace(r, grip_type="plinth", held_df_mm=-20., held_dr_mm=19.,
+                               place_z_adjust_mm=1.5)
             if fault == "shadow_drop":
                 return replace(r, ok=True, pawn_detected=False, occluded=False)
             if fault.startswith("different_grip"):
@@ -76,10 +79,11 @@ def test_guided_release_receipt(tmp_path, fault):
             kinematic_gripper_fallback=fault.startswith(("different_grip", "shadow")),
             shadow_release_xy=fault.startswith("shadow"),
         )
-        assert result["ok"] == (fault in {"none", "shadow"} or fault.startswith("different_grip")), result["error"]
+        assert result["ok"] == (fault in {"none", "shadow", "shadow_bounded"} or fault.startswith("different_grip")), result["error"]
         comp = result["release_compensation_mm"]
         if fault.startswith("different_grip"):
             assert comp["xy_withheld_grip_conflict"]
+            assert (comp["proposed_df_mm"], comp["proposed_dr_mm"]) == (4.407, 1.849)
             assert comp["df_mm"] == comp["dr_mm"] == 0.
             assert not result["kinematic_gripper_centering_mm"]["applied"]
             assert comp["place_z_adjust_mm"] == (2.756 if fault == "different_grip" else 0.)
@@ -87,12 +91,25 @@ def test_guided_release_receipt(tmp_path, fault):
             assert result["post_release_verification"]["ok"]
         elif fault == "none":
             assert comp["applied"] and not comp["xy_withheld_grip_conflict"]
+            assert (comp["proposed_df_mm"], comp["proposed_dr_mm"]) == (comp["df_mm"], comp["dr_mm"])
         if fault == "shadow":
+            assert (comp["proposed_df_mm"], comp["proposed_dr_mm"]) == (2.55, 2.39)
             assert comp["shadow_release_xy"] and comp["reason"] == "shadow_release_xy"
             assert comp["df_mm"] == comp["dr_mm"] == 0.
             assert not comp["applied"] and not result["kinematic_gripper_centering_mm"]["applied"]
             assert result["wrist_in_hand"]["held_df_mm"] == -2.55
+        if fault == "shadow_bounded":
+            raw = result["in_hand_measurement"]
+            assert (raw["held_df_mm"], raw["held_dr_mm"]) == (-20., 19.)
+            assert (comp["proposed_df_mm"], comp["proposed_dr_mm"]) == (
+                ct.MAX_IN_HAND_COMP_MM, -ct.MAX_IN_HAND_COMP_MM)
+            assert comp["df_mm"] == comp["dr_mm"] == 0.
+            # Applied can be true for height alone.
+            assert comp["applied"] and comp["place_z_adjust_mm"] == 1.5
+            assert comp["reason"] == "shadow_release_xy"
+            assert not result["kinematic_gripper_centering_mm"]["applied"]
         if fault == "shadow_drop":
+            assert comp["proposed_df_mm"] is None and comp["proposed_dr_mm"] is None
             assert result["error"] == "pawn_dropped_in_hand"
             assert "lower_to_place" not in phases and "release_open" not in phases
         elif fault == "unknown_destination":
@@ -142,5 +159,127 @@ def test_recorded_sample_keeps_acquisition_time(tmp_path, monkeypatch):
         assert len(stamps) >= 2 and stamps == sorted(set(stamps))
         for row in rows:
             assert captured[row["encoder_timestamp"]] == row["raw"]
+    finally:
+        arm.disconnect()
+
+
+@pytest.mark.parametrize("fault", ["ok", "stale", "route", "width", "conflict", "nan", "shadow", "approach", "oversized"])
+def test_calibrated_release_profile(tmp_path, monkeypatch, fault):
+    import json
+    import math
+    from dataclasses import replace
+
+    board = ct.load_board_calibration()
+    world = _SimWristWorld(src_sq="F1", dst_sq="D1", start_offset_mm=(6., 2.), board_cal=board)
+    holder = {}
+    arm = SO101Arm(bus=_PawnSimBus(world, holder), telemetry_root=tmp_path)
+    holder["arm"] = arm
+    arm.connect()
+
+    class Wrist(_SimWristObserver):
+        def measure_in_hand_offset(self, *args, **kwargs):
+            obs = super().measure_in_hand_offset(*args, **kwargs)
+            return replace(obs, grip_type="waist" if fault == "conflict" else "plinth",
+                           held_df_mm=-3., held_dr_mm=-2., place_z_adjust_mm=1.5)
+
+    wrist = Wrist(world, board)
+    path = tmp_path / "profile.json"
+    monkeypatch.setattr(ct, "RELEASE_PROFILE_PATH", path)
+    path.write_text(json.dumps(dict(
+        name="test", board_id=board.calibration_id,
+        wrist_id="old" if fault == "stale" else wrist.calibration.calibration_id,
+        held_gripper_pct=6.5 if fault == "width" else 7.9,
+        pickup_approach_mm={"F1->D1": [-4. if fault == "oversized" else -2.7, 0.]}
+        if fault in ("approach", "oversized") else {},
+        settled_minus_pinch_mm={"F1->D2" if fault == "route" else "F1->D1":
+                                [6., math.nan if fault == "nan" else 8.]},
+    )))
+
+    def run():
+        return ct.run_observed_transfer(
+            arm, "F1", "D1", observer=_SimOverheadObserver(world), wrist_observer=wrist,
+            board_cal=board, use_wrist=True, speed_scale=100., release_profile="test",
+            shadow_release_xy=fault == "shadow",
+        )
+
+    try:
+        if fault in {"stale", "route", "shadow", "nan", "oversized"}:
+            with pytest.raises(ValueError):
+                run()
+            assert not any(arm.read_state().torque_enabled.values())
+            return
+        result = run()
+        c = result["release_compensation_mm"]
+        assert result["ok"], result["error"]
+        assert c["place_z_adjust_mm"] == 1.5
+        assert result["wrist_in_hand"]["held_df_mm"] == -3.
+        assert (c["proposed_df_mm"], c["proposed_dr_mm"]) == (3., 2.)
+        assert not any(arm.read_state().torque_enabled.values())
+        if fault == "approach":
+            assert result["pickup_alignment"]["approach_bias_mm"] == [-2.7, 0.]
+            assert result["pickup_alignment"]["converged"]
+        if fault in ("ok", "approach"):
+            assert c["clamped"] and c["source"] == "release_profile"
+            assert (c["df_mm"], c["dr_mm"]) == (-3., -4.)
+        else:
+            assert c["df_mm"] == c["dr_mm"] == 0
+            assert c["xy_withheld_grip_conflict"] == (fault == "conflict")
+    finally:
+        arm.disconnect()
+
+
+@pytest.mark.parametrize("previous,measured,step,expected", [
+    ((0.747, 5.234), (-0.014, 4.453), (-0.551, -1.81), (-0.565, 3.424)),
+    ((0.196, 3.424), (0.288, 2.091), (-0.740, -0.567), (-0.544, 1.524)),
+    ((1, 0), (1.1, 0.2), (1, 0), (2, 0.2)),
+    ((-1, -1), (0, 0), (1, 1), (1, 1)),
+])
+def test_preclose_travel_keeps_direction(previous, measured, step, expected):
+    assert ct._preclose_target(previous, measured, step) == pytest.approx(expected)
+
+
+def test_preclose_bound_is_from_encoder_position():
+    import math
+    target = ct._preclose_target((2., 3.), (1., 1.), (2., 2.))
+    assert math.dist(target, (1., 1.)) == pytest.approx(ct.GUIDED_PRECLOSE_MAX_STEP_MM)
+    with pytest.raises(ValueError, match="Non-finite"):
+        ct._preclose_target((0., 0.), (math.nan, 0.), (1., 1.))
+
+
+@pytest.mark.parametrize("src,dst,approach,bias", [
+    ("D1", "F1", [-.95, -2.43], 0.),  # was .5; the Dec 21 closes then settled too high
+    ("F1", "D1", [-3.25, -.9], 1.5),
+])
+def test_first_rank_pickup_height(tmp_path, monkeypatch, src, dst, approach, bias):
+    """The D1 height change must not change F1 or the minimum retained opening."""
+    import json
+
+    board = ct.load_board_calibration()
+    world = _SimWristWorld(src_sq=src, dst_sq=dst, start_offset_mm=(2.5, 2.5), board_cal=board)
+    holder = {}
+    arm = SO101Arm(bus=_PawnSimBus(world, holder), telemetry_root=tmp_path)
+    holder["arm"] = arm
+    wrist = _SimWristObserver(world, board)
+    name = "pawn-first-rank-1218-v2"
+    route = f"{src}->{dst}"
+    path = tmp_path / "profile.json"
+    path.write_text(json.dumps(dict(
+        name=name, board_id=board.calibration_id, wrist_id=wrist.calibration.calibration_id,
+        held_gripper_pct=6.5, pickup_approach_mm={route: approach},
+        settled_minus_pinch_mm={route: [1., 2.]},
+    )))
+    monkeypatch.setattr(ct, "RELEASE_PROFILE_PATH", path)
+    arm.connect()
+    try:
+        result = ct.run_observed_transfer(
+            arm, src, dst, observer=_SimOverheadObserver(world), wrist_observer=wrist,
+            board_cal=board, use_wrist=True, speed_scale=100., release_profile=name,
+        )
+        assert result["ok"], result["error"]
+        pickup = result["pickup_alignment"]
+        assert pickup["descent"]["approach_bias_mm"] == pytest.approx(bias)
+        assert pickup["target_contact_height_mm"] == pytest.approx(18.5)
+        assert pickup["opening_pct"] >= result["grip_goal_pct"] + .5
+        assert not any(arm.read_state().torque_enabled.values())
     finally:
         arm.disconnect()

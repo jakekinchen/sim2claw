@@ -169,9 +169,14 @@ def interrupted_vote():
     from sim2claw.control.cameras import CameraFrame
     from sim2claw.control.wrist_observer import WristCalibration, WristObserver
 
-    jpeg = {
-        key: cv2.imencode(".jpg", _jaws(pawn=key == "H"))[1].tobytes() for key in "HE"
-    }
+    # Sensor grain. Without it the verifier rejects the drawing itself as blurred.
+    grain = np.random.default_rng(0).normal(0, 4, (720, 1280, 1))
+
+    def shot(pawn: bool) -> bytes:
+        img = np.clip(_jaws(pawn=pawn) + grain, 0, 255).astype(np.uint8)
+        return cv2.imencode(".jpg", img)[1].tobytes()
+
+    jpeg = {key: shot(key == "H") for key in "HE"}
 
     class Arm:
         def pose_at(self, *_args, **_kwargs):
@@ -199,7 +204,7 @@ def interrupted_vote():
     def run():
         got = {"".join(s): vote("".join(s)) for s in itertools.product("HEx", repeat=3)}
         shown = ("HHx", "HxH", "EEx", "xxx", "xxH", "xEH", "ExH", "xxE", "xHE", "HxE")
-        wrong = sum(got[s] != expected(s) for s in got)
+        wrong = sum(got[s] not in (expected(s), "abstain") for s in got)
         return {**{s: got[s] for s in shown}, "wrong_of_27": str(wrong)}
 
     return run

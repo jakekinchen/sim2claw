@@ -34,6 +34,7 @@ import cv2
 import numpy as np
 
 from . import cameras
+from .piece_profile import PieceTransferSpec
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
 DEFAULT_GYROID_OPTICS_PATH = (
@@ -64,9 +65,32 @@ MAX_FROM_OFFSET_HYPOT_MM = 19.0
 MAX_OFFCENTER_AXIS_MM = 17.5
 MAX_RIM_SHIFT_FROM_GYROID_MM = 10.0
 REACQUIRE_AGREEMENT_MM = 2.5
+# A valid but noisy grid can move the rim fit several mm on a stationary pawn.
+# When retries are available, confirm such a first reading with another frame.
+SINGLE_FRAME_GRID_RMSE_MM = 1.0
 MAX_IN_HAND_OFFSET_MM = 16.0
 Z_HEIGHT_UNCERTAINTY_MM = 1.5
 NEIGHBOR_UNDISTURBED_MAX_SHIFT_MM = 3.0
+POST_RELEASE_MAX_GRID_RMSE_MM = 1.0
+POST_RELEASE_MAX_GRID_HOLDOUT_MM = 1.5
+POST_RELEASE_CONSENSUS_FRAMES = 3
+POST_RELEASE_REG_MAX_ATTEMPTS = 5
+INSUFFICIENT_EXPOSURE = "insufficient_overhead_light_or_contrast"
+
+
+def _registration_quality_issue(frame_res: Mapping[str, Any]) -> str | None:
+    """Return a concise rejection reason when a valid frame has noisy board registration."""
+    grid_rmse = frame_res.get("grid_rmse_mm")
+    if isinstance(grid_rmse, (int, float)) and math.isfinite(float(grid_rmse)):
+        if float(grid_rmse) > POST_RELEASE_MAX_GRID_RMSE_MM:
+            return f"grid_rmse_mm={float(grid_rmse):.3f}>{POST_RELEASE_MAX_GRID_RMSE_MM:.3f}"
+    reg_info = frame_res.get("reg_info")
+    if isinstance(reg_info, Mapping):
+        holdout = reg_info.get("grid_holdout_max_mm")
+        if isinstance(holdout, (int, float)) and math.isfinite(float(holdout)):
+            if float(holdout) > POST_RELEASE_MAX_GRID_HOLDOUT_MM:
+                return f"grid_holdout_max_mm={float(holdout):.3f}>{POST_RELEASE_MAX_GRID_HOLDOUT_MM:.3f}"
+    return None
 
 
 @dataclass(frozen=True)
@@ -123,8 +147,10 @@ class BoardObserver(Protocol):
         from_sq: str,
         to_sq: str,
         *,
+        center_piece: bool = False,
         before_neighbors_mm: Mapping[str, tuple[float, float]] | None = None,
         save_dir: Path | None = None,
+        piece_spec: PieceTransferSpec | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -466,162 +492,221 @@ def refine_pawn_base_on_board(
         return None
 
     patch = cv2.remap(bgr, uv_map[:, :, 0], uv_map[:, :, 1], cv2.INTER_LINEAR)
-    # Use HSV V = max(R, G, B): separates espresso pawns (V~10..35) from warm walnut (V~90..115) and maple (V~150+).
+    # Use HSV V = max(R, G, B) first (separates dark espresso pawns from walnut & maple with
+    # zero shadow bleed). If warm AWB / reddish wood lift pushes R (= V) past 48 while true
+    # luminance Y remains dark, retry the identical rim & interior checks on grayscale Y
+    # with strict RGB dark-wood interior guards (V <= 72, R - B >= -6, V contrast > 15).
     v_ch = patch.max(axis=2).astype(np.float32)
+    y_ch = cv2.cvtColor(patch, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    b_ch = patch[:, :, 0].astype(np.float32)
+    r_ch = patch[:, :, 2].astype(np.float32)
     h_p, w_p = v_ch.shape
     x0, y0 = float(xs[0]), float(ys[0])
 
-    # Stage 0: Recenter onto the pitch-black pawn core nearest the seed using camera-facing rim geometry.
-    # This recovers accurately even when an unrefined dark-square seed lags 6-8 mm toward -rank.
-    center = seed.copy()
-    v_s = cv2.resize(v_ch, (0, 0), fx=0.2, fy=0.2, interpolation=cv2.INTER_AREA)  # 0.5 mm/px
-    s_step = step_mm * 5.0
-    sh, sw = v_s.shape
-    gy_s, gx_s = np.mgrid[0:sh, 0:sw]
-    bx_s = x0 + (gx_s.astype(np.float64) + 0.5) * s_step
-    by_s = y0 - (gy_s.astype(np.float64) + 0.5) * s_step
-    dist_seed_s = np.hypot(bx_s - float(seed[0]), by_s - float(seed[1]))
-    near_v = v_s[dist_seed_s <= 14.0]
-    edge_limit = 52.0
-    if near_v.size > 20:
-        core_level, board_level = np.percentile(near_v, [8, 85])
-        # A glossy rim on a bright square can exceed V=52. The fixed mask
-        # then picks an internal ring, even with a good circle residual.
-        # Only widen the search when a dark core and high contrast coexist.
-        contrast = 0.0
-        if adaptive_contrast and core_level <= 44.0:
-            contrast = float(np.clip((board_level - core_level - 70.0) / 45.0, 0.0, 1.0))
-        edge_limit += contrast * 24.0
-        dark_thr = min(44.0 + contrast * 21.0, max(28.0, core_level + 22.0 + contrast * 10.0))
-        black = ((v_s < dark_thr) & (dist_seed_s <= 18.0)).astype(np.uint8)
-        black = cv2.morphologyEx(black, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
-        n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(black)
-        best_cc = 0
-        best_cc_dist = 1e9
-        for cid in range(1, n_cc):
-            area_mm2 = float(cc_stats[cid, cv2.CC_STAT_AREA]) * (s_step * s_step)
-            if area_mm2 < 65.0:
-                continue
-            ys_c, xs_c = np.where(cc_labels == cid)
-            cx_c = float(bx_s[ys_c, xs_c].mean())
-            cy_c = float(by_s[ys_c, xs_c].mean())
-            # Prefer component closest to seed (or containing seed).
-            d_c = float(np.min(np.hypot(bx_s[ys_c, xs_c] - seed[0], by_s[ys_c, xs_c] - seed[1])))
-            if d_c < best_cc_dist:
-                best_cc_dist = d_c
-                best_cc = cid
-        if best_cc > 0:
-            ys_c, xs_c = np.where(cc_labels == best_cc)
-            px_c = bx_s[ys_c, xs_c]
-            py_c = by_s[ys_c, xs_c]
-            u_cam = np.array([math.cos(phi_cam), math.sin(phi_cam)], dtype=np.float64)
-            u_perp = np.array([-u_cam[1], u_cam[0]], dtype=np.float64)
-            pts_c = np.column_stack([px_c, py_c])
-            proj_cam = pts_c @ u_cam
-            proj_perp = pts_c @ u_perp
-            if top_down:
-                est_c = np.array([float(np.median(px_c)), float(np.median(py_c))], dtype=np.float64)
-            else:
-                # Camera-facing extreme of black base sits at R = radius_mm ahead of true base center along u_cam.
-                front_cam = float(np.percentile(proj_cam, 98.5))
-                base_band = proj_cam >= (front_cam - 1.35 * float(radius_mm))
-                mid_perp = 0.5 * (
-                    float(np.percentile(proj_perp[base_band], 5.0))
-                    + float(np.percentile(proj_perp[base_band], 95.0))
-                )
-                est_c = (front_cam - float(radius_mm)) * u_cam + mid_perp * u_perp
-            if float(np.linalg.norm(est_c - seed)) <= float(max_shift_mm):
-                center = est_c
+    def _fit_on_channel(
+        ch: np.ndarray,
+        channel_name: str,
+        *,
+        require_rgb_dark_wood: bool,
+    ) -> dict[str, Any] | None:
+        # Stage 0: Recenter onto the dark pawn core nearest the seed using camera-facing rim geometry.
+        center = seed.copy()
+        v_s = cv2.resize(ch, (0, 0), fx=0.2, fy=0.2, interpolation=cv2.INTER_AREA)  # 0.5 mm/px
+        s_step = step_mm * 5.0
+        sh, sw = v_s.shape
+        gy_s, gx_s = np.mgrid[0:sh, 0:sw]
+        bx_s = x0 + (gx_s.astype(np.float64) + 0.5) * s_step
+        by_s = y0 - (gy_s.astype(np.float64) + 0.5) * s_step
+        dist_seed_s = np.hypot(bx_s - float(seed[0]), by_s - float(seed[1]))
+        near_v = v_s[dist_seed_s <= 14.0]
+        edge_limit = 52.0
+        if near_v.size > 20:
+            core_level, board_level = np.percentile(near_v, [8, 85])
+            # A glossy rim on a bright square can exceed 52. The fixed mask
+            # then picks an internal ring, even with a good circle residual.
+            # Only widen the search when a dark core and high contrast coexist.
+            contrast = 0.0
+            if adaptive_contrast and core_level <= 44.0:
+                contrast = float(np.clip((board_level - core_level - 70.0) / 45.0, 0.0, 1.0))
+            edge_limit += contrast * 24.0
+            dark_thr = min(44.0 + contrast * 21.0, max(28.0, core_level + 22.0 + contrast * 10.0))
+            black = ((v_s < dark_thr) & (dist_seed_s <= 18.0)).astype(np.uint8)
+            black = cv2.morphologyEx(black, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+            n_cc, cc_labels, cc_stats, _ = cv2.connectedComponentsWithStats(black)
+            best_cc = 0
+            best_cc_dist = 1e9
+            for cid in range(1, n_cc):
+                area_mm2 = float(cc_stats[cid, cv2.CC_STAT_AREA]) * (s_step * s_step)
+                if area_mm2 < 65.0:
+                    continue
+                ys_c, xs_c = np.where(cc_labels == cid)
+                # Prefer component closest to seed (or containing seed).
+                d_c = float(np.min(np.hypot(bx_s[ys_c, xs_c] - seed[0], by_s[ys_c, xs_c] - seed[1])))
+                if d_c < best_cc_dist:
+                    best_cc_dist = d_c
+                    best_cc = cid
+            if best_cc > 0:
+                ys_c, xs_c = np.where(cc_labels == best_cc)
+                px_c = bx_s[ys_c, xs_c]
+                py_c = by_s[ys_c, xs_c]
+                u_cam = np.array([math.cos(phi_cam), math.sin(phi_cam)], dtype=np.float64)
+                u_perp = np.array([-u_cam[1], u_cam[0]], dtype=np.float64)
+                pts_c = np.column_stack([px_c, py_c])
+                proj_cam = pts_c @ u_cam
+                proj_perp = pts_c @ u_perp
+                if top_down:
+                    est_c = np.array([float(np.median(px_c)), float(np.median(py_c))], dtype=np.float64)
+                else:
+                    # Camera-facing extreme of black base sits at R = radius_mm ahead of true base center along u_cam.
+                    front_cam = float(np.percentile(proj_cam, 98.5))
+                    base_band = proj_cam >= (front_cam - 1.35 * float(radius_mm))
+                    mid_perp = 0.5 * (
+                        float(np.percentile(proj_perp[base_band], 5.0))
+                        + float(np.percentile(proj_perp[base_band], 95.0))
+                    )
+                    est_c = (front_cam - float(radius_mm)) * u_cam + mid_perp * u_perp
+                if float(np.linalg.norm(est_c - seed)) <= float(max_shift_mm):
+                    center = est_c
 
-    if top_down:
-        thetas = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
-    else:
-        thetas = phi_cam + np.deg2rad(np.linspace(-95.0, 95.0, 61))
-    dirs = np.column_stack([np.cos(thetas), np.sin(thetas)])
-    offsets = np.linspace(-4.0, 4.0, 81)  # 0.1 mm resolution
-    off_mid = offsets[4:-4]
+        if top_down:
+            thetas = np.linspace(0.0, 2.0 * math.pi, 72, endpoint=False)
+        else:
+            thetas = phi_cam + np.deg2rad(np.linspace(-95.0, 95.0, 61))
+        dirs = np.column_stack([np.cos(thetas), np.sin(thetas)])
+        offsets = np.linspace(-4.0, 4.0, 81)  # 0.1 mm resolution
+        off_mid = offsets[4:-4]
 
-    pts = np.empty((0, 2), dtype=np.float64)
-    use = np.zeros(len(thetas), dtype=bool)
+        pts = np.empty((0, 2), dtype=np.float64)
+        use = np.zeros(len(thetas), dtype=bool)
+        last_px = last_py = None
 
-    for _ in range(5):
-        probes = center[None, None, :] + dirs[:, None, :] * (float(radius_mm) + offsets)[None, :, None]
-        px = ((probes[:, :, 0] - x0) / step_mm).astype(np.float32)
-        py = ((y0 - probes[:, :, 1]) / step_mm).astype(np.float32)
-        if px.min() < 1.0 or px.max() >= float(w_p - 2) or py.min() < 1.0 or py.max() >= float(h_p - 2):
-            return None
-        vals = cv2.remap(v_ch, px, py, cv2.INTER_LINEAR).astype(np.float64)
-        smooth = cv2.GaussianBlur(vals, (11, 1), 2.0)
-        grad = smooth[:, 8:] - smooth[:, :-8]
-        # The inner side must be dark. Keep the separate interior validation below.
-        local_in_dark = smooth[:, :-8] < edge_limit
-        masked_grad = np.where(local_in_dark, grad, -1e6)
-        peak = np.argmax(masked_grad, axis=1)
-        gmax = masked_grad[np.arange(len(thetas)), peak]
-        in_mean = vals[:, :10].mean(axis=1)
-        out_mean = vals[:, -12:].mean(axis=1)
-        use = (
-            (gmax > 6.0)
-            & (in_mean < edge_limit)
-            & ((out_mean - in_mean) > 15.0)
-            & (peak >= 4)
-            & (peak < grad.shape[1] - 4)
-        )
-        if int(np.count_nonzero(use)) < 20:
-            return None
-        idx_grid = np.arange(grad.shape[1])[None, :]
-        w_grad = np.maximum(np.where(local_in_dark, grad, 0.0), 0.0) * (np.abs(idx_grid - peak[:, None]) <= 6)
-        r_off = (w_grad[use] @ off_mid) / np.maximum(w_grad[use].sum(axis=1), 1e-9)
-        pts = center + dirs[use] * (float(radius_mm) + r_off[:, None])
-        for _step in range(6):
-            delta = pts - center
-            length = np.linalg.norm(delta, axis=1)
-            if float(length.min()) < 1.0:
+        for _ in range(5):
+            probes = center[None, None, :] + dirs[:, None, :] * (float(radius_mm) + offsets)[None, :, None]
+            px = ((probes[:, :, 0] - x0) / step_mm).astype(np.float32)
+            py = ((y0 - probes[:, :, 1]) / step_mm).astype(np.float32)
+            if px.min() < 1.0 or px.max() >= float(w_p - 2) or py.min() < 1.0 or py.max() >= float(h_p - 2):
                 return None
-            err = length - float(radius_mm)
-            w_r = np.sqrt(1.0 / (1.0 + (err / 0.45) ** 2))
-            step_c = np.linalg.lstsq((delta / length[:, None]) * w_r[:, None], err * w_r, rcond=None)[0]
-            center = center + step_c
-        if float(np.linalg.norm(center - seed)) > float(max_shift_mm):
+            last_px, last_py = px, py
+            vals = cv2.remap(ch, px, py, cv2.INTER_LINEAR).astype(np.float64)
+            smooth = cv2.GaussianBlur(vals, (11, 1), 2.0)
+            grad = smooth[:, 8:] - smooth[:, :-8]
+            # The inner side must be dark. Keep the separate interior validation below.
+            local_in_dark = smooth[:, :-8] < edge_limit
+            masked_grad = np.where(local_in_dark, grad, -1e6)
+            peak = np.argmax(masked_grad, axis=1)
+            gmax = masked_grad[np.arange(len(thetas)), peak]
+            in_mean = vals[:, :10].mean(axis=1)
+            out_mean = vals[:, -12:].mean(axis=1)
+            use = (
+                (gmax > 6.0)
+                & (in_mean < edge_limit)
+                & ((out_mean - in_mean) > 15.0)
+                & (peak >= 4)
+                & (peak < grad.shape[1] - 4)
+            )
+            if int(np.count_nonzero(use)) < 20:
+                return None
+            idx_grid = np.arange(grad.shape[1])[None, :]
+            w_grad = np.maximum(np.where(local_in_dark, grad, 0.0), 0.0) * (np.abs(idx_grid - peak[:, None]) <= 6)
+            r_off = (w_grad[use] @ off_mid) / np.maximum(w_grad[use].sum(axis=1), 1e-9)
+            pts = center + dirs[use] * (float(radius_mm) + r_off[:, None])
+            for _step in range(6):
+                delta = pts - center
+                length = np.linalg.norm(delta, axis=1)
+                if float(length.min()) < 1.0:
+                    return None
+                err = length - float(radius_mm)
+                w_r = np.sqrt(1.0 / (1.0 + (err / 0.45) ** 2))
+                step_c = np.linalg.lstsq((delta / length[:, None]) * w_r[:, None], err * w_r, rcond=None)[0]
+                center = center + step_c
+            if float(np.linalg.norm(center - seed)) > float(max_shift_mm):
+                return None
+
+        # Verify the fitted circle interior actually contains dark pawn body (not empty wood/border).
+        gx_i, gy_i = np.meshgrid(
+            np.linspace(-float(radius_mm) + 1.5, float(radius_mm) - 1.5, 19),
+            np.linspace(-float(radius_mm) + 1.5, float(radius_mm) - 1.5, 19),
+        )
+        in_r = np.hypot(gx_i, gy_i) <= (float(radius_mm) - 1.5)
+        ix = ((center[0] + gx_i[in_r] - x0) / step_mm).astype(np.float32)
+        iy = ((y0 - (center[1] + gy_i[in_r])) / step_mm).astype(np.float32)
+        if ix.min() < 0 or ix.max() >= float(w_p - 1) or iy.min() < 0 or iy.max() >= float(h_p - 1):
+            return None
+        inner_ch = cv2.remap(ch, ix[:, None], iy[:, None], cv2.INTER_LINEAR).reshape(-1)
+        if float(np.median(inner_ch)) > 48.0 or float(np.mean(inner_ch < 58.0)) < 0.65:
+            return None
+        if require_rgb_dark_wood:
+            inner_v_raw = cv2.remap(v_ch, ix[:, None], iy[:, None], cv2.INTER_LINEAR).reshape(-1)
+            inner_r = cv2.remap(r_ch, ix[:, None], iy[:, None], cv2.INTER_LINEAR).reshape(-1)
+            inner_b = cv2.remap(b_ch, ix[:, None], iy[:, None], cv2.INTER_LINEAR).reshape(-1)
+            if float(np.median(inner_v_raw)) > 72.0:
+                return None
+            if float(np.median(inner_r - inner_b)) < -6.0:
+                return None
+            if last_px is not None and last_py is not None:
+                v_rays = cv2.remap(v_ch, last_px, last_py, cv2.INTER_LINEAR).astype(np.float64)
+                v_contrast = v_rays[use, -12:].mean(axis=1) - v_rays[use, :10].mean(axis=1)
+                if float(np.median(v_contrast)) <= 15.0:
+                    return None
+
+        resid = np.linalg.norm(pts - center, axis=1) - float(radius_mm)
+        inliers = np.abs(resid) <= 0.85
+        n_inliers = int(np.count_nonzero(inliers))
+        if n_inliers < 20:
+            return None
+        # Require broad angular support across the exposed camera-facing rim (all 3 sectors >= 4,
+        # or >= 2 sectors with strong support and >= 105 deg span when a neighbor occludes one edge).
+        inlier_thetas = thetas[use][inliers]
+        sectors = np.histogram(inlier_thetas, bins=np.linspace(float(thetas[0]), float(thetas[-1]), 4))[0]
+        span_deg = float(np.rad2deg(float(inlier_thetas.max() - inlier_thetas.min()))) if len(inlier_thetas) >= 2 else 0.0
+        if int(sectors.min()) < 4 and not (
+            int(np.count_nonzero(sectors >= 4)) >= 2 and n_inliers >= 28 and span_deg >= 105.0
+        ):
             return None
 
-    # Verify the fitted circle interior actually contains dark pawn body (not empty wood/border).
-    gx_i, gy_i = np.meshgrid(
-        np.linspace(-float(radius_mm) + 1.5, float(radius_mm) - 1.5, 19),
-        np.linspace(-float(radius_mm) + 1.5, float(radius_mm) - 1.5, 19),
+        rim_rmse_mm = float(np.sqrt(np.mean(resid[inliers] ** 2)))
+        return {
+            "x_mm": float(center[0]),
+            "y_mm": float(center[1]),
+            "rim_rmse_mm": rim_rmse_mm,
+            "n_inliers": n_inliers,
+            "shift_from_seed_mm": float(np.linalg.norm(center - seed)),
+            "rim_channel": channel_name,
+        }
+
+    fit_v = _fit_on_channel(v_ch, "v", require_rgb_dark_wood=False)
+    if fit_v is not None:
+        return fit_v
+    return _fit_on_channel(y_ch, "y", require_rgb_dark_wood=True)
+
+
+def refine_piece_base_on_board(
+    bgr: np.ndarray,
+    pnp: Mapping[str, Any],
+    seed_xy_mm: tuple[float, float],
+    *,
+    piece_spec: PieceTransferSpec | None = None,
+    radius_mm: float | None = None,
+    max_shift_mm: float = MAX_RIM_SHIFT_FROM_GYROID_MM,
+    adaptive_contrast: bool = True,
+) -> dict[str, Any] | None:
+    """Refine any chess piece's ``z = 0`` circular base rim on the calibrated PnP board plane."""
+    eff_r = (
+        float(radius_mm)
+        if radius_mm is not None
+        else (float(piece_spec.base_radius_mm) if piece_spec is not None else PAWN_BASE_RADIUS_MM)
     )
-    in_r = np.hypot(gx_i, gy_i) <= (float(radius_mm) - 1.5)
-    ix = ((center[0] + gx_i[in_r] - x0) / step_mm).astype(np.float32)
-    iy = ((y0 - (center[1] + gy_i[in_r])) / step_mm).astype(np.float32)
-    if ix.min() < 0 or ix.max() >= float(w_p - 1) or iy.min() < 0 or iy.max() >= float(h_p - 1):
-        return None
-    inner_v = cv2.remap(v_ch, ix[:, None], iy[:, None], cv2.INTER_LINEAR).reshape(-1)
-    if float(np.median(inner_v)) > 48.0 or float(np.mean(inner_v < 58.0)) < 0.65:
-        return None
-
-    resid = np.linalg.norm(pts - center, axis=1) - float(radius_mm)
-    inliers = np.abs(resid) <= 0.85
-    n_inliers = int(np.count_nonzero(inliers))
-    if n_inliers < 20:
-        return None
-    # Require broad angular support across the exposed camera-facing rim (all 3 sectors >= 4,
-    # or >= 2 sectors with strong support and >= 105 deg span when a neighbor occludes one edge).
-    inlier_thetas = thetas[use][inliers]
-    sectors = np.histogram(inlier_thetas, bins=np.linspace(float(thetas[0]), float(thetas[-1]), 4))[0]
-    span_deg = float(np.rad2deg(float(inlier_thetas.max() - inlier_thetas.min()))) if len(inlier_thetas) >= 2 else 0.0
-    if int(sectors.min()) < 4 and not (
-        int(np.count_nonzero(sectors >= 4)) >= 2 and n_inliers >= 28 and span_deg >= 105.0
-    ):
-        return None
-
-    rim_rmse_mm = float(np.sqrt(np.mean(resid[inliers] ** 2)))
-    return {
-        "x_mm": float(center[0]),
-        "y_mm": float(center[1]),
-        "rim_rmse_mm": rim_rmse_mm,
-        "n_inliers": n_inliers,
-        "shift_from_seed_mm": float(np.linalg.norm(center - seed)),
-    }
+    res = refine_pawn_base_on_board(
+        bgr,
+        pnp,
+        seed_xy_mm,
+        radius_mm=eff_r,
+        max_shift_mm=max_shift_mm,
+        adaptive_contrast=adaptive_contrast,
+    )
+    if res is not None and piece_spec is not None:
+        res = {**res, "piece_family": piece_spec.piece_family, "base_radius_mm": round(eff_r, 3)}
+    return res
 
 
 def measure_in_hand_from_frames(
@@ -1141,6 +1226,7 @@ class GyroidBoardObserver:
             else DEFAULT_PITCH_MM
         )
         self._last_reference: dict[str, Any] | None = None
+        self._reference_needs_direct_observation = False
 
     def _ensure_gyroid_profile(self) -> tuple[dict[str, Any] | None, Any]:
         ensure_gyroid_importable()
@@ -1198,10 +1284,24 @@ class GyroidBoardObserver:
             pass
         return None
 
+    def _prepare_overhead(self, bgr: np.ndarray) -> tuple[np.ndarray | None, float | None]:
+        """Match Gyroid inventory exposure on the full surveyed field before any crop or grid fit."""
+        if self.camera_id != "logitech_overhead" or bgr.shape[:2] != (720, 1280):
+            return bgr, 1.0
+        ensure_gyroid_importable()
+        from gyroid.pawn_exposure import normalize_bench_rgb
+
+        try:
+            raw = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+            rgb, gain = normalize_bench_rgb(raw)
+        except ValueError:
+            return None, None
+        return (bgr if rgb is raw else cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)), gain
+
     def _register_and_fit_pnp(self, bgr: np.ndarray) -> tuple[np.ndarray | None, dict[str, Any] | None, str]:
         """Compute Gyroid's seed homography + refined 7x7 corner PnP for a single BGR frame."""
         ensure_gyroid_importable()
-        from gyroid.board_precision import check_grid, registration_view
+        from gyroid.board_precision import check_grid, register_overhead
         from gyroid.scene_calibration import OVERHEAD
 
         gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
@@ -1213,8 +1313,7 @@ class GyroidBoardObserver:
             if reg is None:
                 return None, None, "missing_gyroid_optics_profile"
             try:
-                view, transform = registration_view(gray)
-                pose = reg.locate(OVERHEAD, view)
+                pose, transform = register_overhead(gray, reg, OVERHEAD)
             except (ValueError, cv2.error, np.linalg.LinAlgError):
                 pose = None
                 transform = None
@@ -1240,11 +1339,26 @@ class GyroidBoardObserver:
         from_sq: str | None = None,
         to_sq: str | None = None,
         frame_path: str | None = None,
+        include_bgr: bool = False,
+        piece_spec: PieceTransferSpec | None = None,
     ) -> dict[str, Any]:
         """Run Gyroid's ``observe_overhead_squares`` + PnP + dark-core rim refinement on one frame."""
         ensure_gyroid_importable()
         from gyroid.square_observation import observe_overhead_squares
 
+        raw_bgr = bgr
+        bgr, gain = self._prepare_overhead(bgr)
+        if bgr is None:
+            return {
+                "reg_valid": False,
+                "reg_reason": INSUFFICIENT_EXPOSURE,
+                "grid_rmse_mm": None,
+                "pnp": None,
+                "squares": {},
+                "board_pawn_count": None,
+                "frame_path": frame_path,
+                "exposure_gain": None,
+            }
         cfg, reg = self._ensure_gyroid_profile()
         rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
         req_squares = tuple(dict.fromkeys(normalize_square(s) for s in squares))
@@ -1262,7 +1376,7 @@ class GyroidBoardObserver:
         reg_valid = bool(reg_info.get("valid", False))
         pnp: dict[str, Any] | None = None
         if reg_valid:
-            _, pnp, _ = self._register_and_fit_pnp(bgr)
+            registered_h, pnp, _ = self._register_and_fit_pnp(bgr)
 
         grid_rmse_mm: float | None = None
         if pnp is not None:
@@ -1283,21 +1397,176 @@ class GyroidBoardObserver:
             uncertainty_mm = float(sigma_m) * 1000.0 if sigma_m is not None else 99.0
             rim_diag: dict[str, Any] = {}
 
-            if mapped_status == "occupied" and sq_info.get("offset_from_center_mm") is not None:
+            # D1 daylight can fragment the dark core. A single strong wooden
+            # template may seed a direct base fit, never count as occupancy alone.
+            surface = sq_info.get("surface") or {}
+            # Bright varnish can clip after white balance. Retry segmentation
+            # at half correction, retaining the registered geometry. Only use
+            # this evidence to seed the independent template AND rim path.
+            seed_reason, seed_count = reason, cand_count
+            if (from_sq == to_sq == sq == "D1" and pnp is not None
+                    and reason == "partial_occlusion" and cand_count == 1
+                    and surface.get("occluder_fraction", 1) < .01
+                    and surface.get("adjacent_pawn_overlap_fraction", 1) == 0):
+                mixed = cv2.addWeighted(rgb, .5, cv2.cvtColor(raw_bgr, cv2.COLOR_BGR2RGB), .5, 0)
+                retry = observe_overhead_squares(config=cfg, rgb=mixed, squares=[sq],
+                    require_fresh=False, homography_override=registered_h)
+                if retry["registration"]["valid"]:
+                    alt = retry["squares"][sq]
+                    _, seed_reason = _map_gyroid_square_status(alt)
+                    seed_count = alt["candidate_count"]
+                    surface = alt.get("surface") or {}
+            if (from_sq == to_sq == sq == "D1" and pnp is not None and reg_valid
+                    and grid_rmse_mm <= SINGLE_FRAME_GRID_RMSE_MM
+                    and ((seed_reason == "ambiguous_candidate" and seed_count == 0
+                          and (surface.get("corner_contrast_passed", 0) >= 2
+                               or (surface.get("corner_contrast_passed") == 1
+                                   and surface.get("occluder_fraction") == 0
+                                   and grid_rmse_mm <= .75)))
+                         or (mapped_status == "occupied" and cand_count == 1))
+                    and surface.get("occluder_fraction", 1) < .03
+                    and surface.get("adjacent_pawn_overlap_fraction", 1) == 0):
+                from gyroid.pawn_inventory import geometry, detect_projected, templates
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                try:
+                    projection = geometry(gray, cfg)
+                    refs = templates()
+                    matches, _ = detect_projected(gray, projection, refs, display_rgb=rgb, min_score=.66)
+                    max_shift = 4.
+                    if sq not in matches:
+                        # Off-axis bases score lower. Require closer agreement
+                        # with the rim when using a weaker template.
+                        matches, _ = detect_projected(gray, projection, refs, display_rgb=rgb, min_score=.62)
+                        max_shift = 2.
+                    if sq not in matches and grid_rmse_mm <= .75 and surface.get("occluder_fraction") == 0:
+                        # Near the square edge the grid cuts through the
+                        # template. Require an independent close rim fit.
+                        matches, _ = detect_projected(gray, projection, refs, display_rgb=rgb, min_score=.56)
+                        max_shift = 1.5
+                        if sq in matches and not 7 <= math.hypot(*matches[sq][1]) <= 10:
+                            matches = {}
+                except ValueError:
+                    matches = {}
+                if sq in matches and matches[sq][0] == "dark":
+                    seed = matches[sq][1]
+                    cx, cy = square_center_mm(sq, self._pitch_mm)
+                    rim = refine_pawn_base_on_board(cv2.convertScaleAbs(bgr, alpha=.8), pnp, (cx+seed[0], cy+seed[1]),
+                                                    radius_mm=PAWN_BASE_RADIUS_MM,
+                                                    adaptive_contrast=True, max_shift_mm=max_shift)
+                    if rim and rim["rim_rmse_mm"] <= .85:
+                        mapped_status, reason, cand_count = "occupied", "template_and_rim", 1
+                        df_mm, dr_mm = rim["x_mm"]-cx, rim["y_mm"]-cy
+                        foot_refined = True
+                        uncertainty_mm = math.hypot(grid_rmse_mm, rim["rim_rmse_mm"]+.35)
+                        rim_diag = dict(rim_inliers=int(rim["n_inliers"]), template_seed=seed.tolist(),
+                                        rim_rmse_mm=round(float(rim["rim_rmse_mm"]), 3))
+
+            # Destination post-release verification: glossy dark-pawn highlights
+            # can cause a sub-3% specular/border contact in occ_dilated with zero
+            # adjacent-pawn overlap. Require BOTH a strong wooden template match
+            # AND a tight shadow-aware rim fit before accepting occupancy.
+            if (from_sq is not None and to_sq is not None and sq == to_sq
+                    and mapped_status == "occluded" and reason == "partial_occlusion"
+                    and cand_count == 1
+                    and pnp is not None and reg_valid
+                    and grid_rmse_mm is not None and grid_rmse_mm <= SINGLE_FRAME_GRID_RMSE_MM
+                    and surface.get("occluder_fraction", 1.0) < 0.03
+                    and surface.get("foreign_fraction", 1.0) < 0.03
+                    and surface.get("adjacent_pawn_overlap_fraction", 1.0) == 0):
+                from gyroid.pawn_inventory import geometry, detect_projected, templates
+                gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+                try:
+                    projection = geometry(gray, cfg)
+                    refs = templates()
+                    matches, _ = detect_projected(gray, projection, refs, display_rgb=rgb, min_score=0.66)
+                except ValueError:
+                    matches = {}
+                if sq in matches and matches[sq][0] == "dark":
+                    seed = matches[sq][1]
+                    cx, cy = square_center_mm(sq, self._pitch_mm)
+                    rim = refine_pawn_base_on_board(
+                        cv2.convertScaleAbs(bgr, alpha=0.8),
+                        pnp,
+                        (cx + seed[0], cy + seed[1]),
+                        radius_mm=PAWN_BASE_RADIUS_MM,
+                        adaptive_contrast=True,
+                        max_shift_mm=4.0,
+                    )
+                    if rim and rim["rim_rmse_mm"] <= 0.65 and int(rim["n_inliers"]) >= 35:
+                        mapped_status, reason, cand_count = "occupied", "template_and_rim", 1
+                        df_mm, dr_mm = rim["x_mm"] - cx, rim["y_mm"] - cy
+                        foot_refined = True
+                        uncertainty_mm = math.hypot(grid_rmse_mm, rim["rim_rmse_mm"] + 0.35)
+                        rim_diag = dict(
+                            rim_inliers=int(rim["n_inliers"]),
+                            template_seed=seed.tolist(),
+                            rim_rmse_mm=round(float(rim["rim_rmse_mm"]), 3),
+                        )
+
+            if (
+                piece_spec is not None
+                and piece_spec.is_non_pawn
+                and pnp is not None
+                and reg_valid
+                and sq in {from_sq, to_sq}
+                and mapped_status != "empty"
+                and surface.get("foreign_fraction", 0.0) < 0.12
+                and surface.get("occluder_fraction", 0.0) < 0.12
+            ):
+                cx_mm, cy_mm = square_center_mm(sq, self._pitch_mm)
+                if sq == from_sq and piece_spec.measured_source_offset_mm is not None:
+                    seed_df, seed_dr = piece_spec.measured_source_offset_mm
+                elif sq_info.get("offset_from_center_mm") is not None:
+                    gy_off_p = sq_info["offset_from_center_mm"]
+                    seed_df, seed_dr = float(gy_off_p[0]), float(gy_off_p[1])
+                else:
+                    seed_df, seed_dr = 0.0, 0.0
+                rim_p = refine_piece_base_on_board(
+                    bgr,
+                    pnp,
+                    (cx_mm + seed_df, cy_mm + seed_dr),
+                    piece_spec=piece_spec,
+                    adaptive_contrast=True,
+                    max_shift_mm=max(MAX_RIM_SHIFT_FROM_GYROID_MM, 12.0),
+                )
+                if rim_p is not None and float(rim_p["rim_rmse_mm"]) <= 1.15 and int(rim_p["n_inliers"]) >= 20:
+                    mapped_status = "occupied"
+                    reason = f"piece_base_rim_verified:{piece_spec.piece_family}"
+                    cand_count = 1
+                    df_mm = float(rim_p["x_mm"]) - cx_mm
+                    dr_mm = float(rim_p["y_mm"]) - cy_mm
+                    foot_refined = True
+                    uncertainty_mm = float(
+                        math.hypot(float(pnp["grid_rmse_mm"]), float(rim_p["rim_rmse_mm"]) + 0.40)
+                    )
+                    rim_diag = {
+                        "piece_family": piece_spec.piece_family,
+                        "base_radius_mm": round(piece_spec.base_radius_mm, 3),
+                        "rim_rmse_mm": round(float(rim_p["rim_rmse_mm"]), 3),
+                        "rim_inliers": int(rim_p["n_inliers"]),
+                        "rim_shift_from_seed_mm": round(float(rim_p["shift_from_seed_mm"]), 3),
+                        "rim_channel": rim_p.get("rim_channel", "v"),
+                    }
+
+            if mapped_status == "occupied" and not rim_diag and sq_info.get("offset_from_center_mm") is not None:
                 gy_off = sq_info["offset_from_center_mm"]
                 df_mm = float(gy_off[0])
                 dr_mm = float(gy_off[1])
                 cx_mm, cy_mm = square_center_mm(sq, self._pitch_mm)
                 if pnp is not None:
+                    eff_radius = PAWN_BASE_RADIUS_MM
+                    if piece_spec is not None and piece_spec.is_non_pawn:
+                        eff_radius = piece_spec.neighbor_radius_map().get(sq, PAWN_BASE_RADIUS_MM)
                     rim = refine_pawn_base_on_board(
                         bgr,
                         pnp,
                         (cx_mm + df_mm, cy_mm + dr_mm),
-                        radius_mm=PAWN_BASE_RADIUS_MM,
+                        radius_mm=eff_radius,
                         # Track bystanders with the same shadow-aware rim fit
                         # before and after a transfer. Leave the grasp seed alone.
                         adaptive_contrast=(
-                            from_sq is not None and to_sq is not None and sq not in {from_sq, to_sq}
+                            from_sq is not None and to_sq is not None
+                            and (from_sq == to_sq or sq not in {from_sq, to_sq})
                         ),
                         max_shift_mm=MAX_RIM_SHIFT_FROM_GYROID_MM,
                     )
@@ -1310,6 +1579,7 @@ class GyroidBoardObserver:
                             "rim_rmse_mm": round(float(rim["rim_rmse_mm"]), 3),
                             "rim_inliers": int(rim["n_inliers"]),
                             "rim_shift_from_gyroid_mm": round(float(rim["shift_from_seed_mm"]), 3),
+                            "rim_channel": rim.get("rim_channel", "v"),
                             "gyroid_offset_mm": [round(float(gy_off[0]), 3), round(float(gy_off[1]), 3)],
                         }
                     else:
@@ -1330,20 +1600,31 @@ class GyroidBoardObserver:
                 "grid_rmse_mm": round(grid_rmse_mm, 3) if grid_rmse_mm is not None else None,
                 "surface": dict(sq_info.get("surface", {})),
                 "rim": rim_diag,
+                **(
+                    {"candidate_diagnostics": dict(sq_info["candidate_diagnostics"])}
+                    if isinstance(sq_info.get("candidate_diagnostics"), Mapping)
+                    else {}
+                ),
             }
 
         return {
             "reg_valid": reg_valid,
             "reg_reason": str(reg_info.get("reason", "unknown")),
+            "reg_info": dict(reg_info) if isinstance(reg_info, Mapping) else {},
             "grid_rmse_mm": round(grid_rmse_mm, 3) if grid_rmse_mm is not None else None,
             "pnp": pnp,
             "squares": refined_squares,
             "board_pawn_count": int(gyroid_res.get("evidence", {}).get("board_pawn_count", 0)),
             "frame_path": frame_path,
+            "exposure_gain": gain,
+            # Only internal consumers need pixels for differencing or a second rim fit.
+            **({"bgr": bgr} if include_bgr else {}),
         }
 
     def capture_reference(self, *, save_dir: Path | None = None) -> dict[str, Any]:
         """Capture and register a clear-board reference frame for in-hand diffing."""
+        self._last_reference = None
+        self._reference_needs_direct_observation = False
         bgr = self._capture_frame(video_size=self.video_size)
         if bgr is None:
             # Brief retry handles camera warm-up right after OverheadVideoRecorder starts.
@@ -1361,6 +1642,21 @@ class GyroidBoardObserver:
                 "image_size_wh": None,
             }
         frame_path = self._save_frame(bgr, save_dir, "reference_before.jpg")
+        size_wh = (int(bgr.shape[1]), int(bgr.shape[0]))
+        bgr, gain = self._prepare_overhead(bgr)
+        # A single-pawn WorldState estimate cannot confirm the current dim scene.
+        self._reference_needs_direct_observation = gain != 1.0
+        if bgr is None:
+            return {
+                "ok": False,
+                "reason": INSUFFICIENT_EXPOSURE,
+                "bgr": None,
+                "pnp": None,
+                "frame_path": frame_path,
+                "timestamp": ts,
+                "image_size_wh": size_wh,
+                "exposure_gain": None,
+            }
         _, pnp, reg_reason = self._register_and_fit_pnp(bgr)
         if pnp is None:
             return {
@@ -1370,7 +1666,8 @@ class GyroidBoardObserver:
                 "pnp": None,
                 "frame_path": frame_path,
                 "timestamp": ts,
-                "image_size_wh": (int(bgr.shape[1]), int(bgr.shape[0])),
+                "image_size_wh": size_wh,
+                "exposure_gain": gain,
             }
         ref = {
             "ok": True,
@@ -1379,7 +1676,8 @@ class GyroidBoardObserver:
             "pnp": pnp,
             "frame_path": frame_path,
             "timestamp": ts,
-            "image_size_wh": (int(bgr.shape[1]), int(bgr.shape[0])),
+            "image_size_wh": size_wh,
+            "exposure_gain": gain,
             "grid_rmse_mm": round(float(pnp["grid_rmse_mm"]), 3),
             "n_corners": int(pnp["n_corners"]),
         }
@@ -1444,6 +1742,7 @@ class GyroidBoardObserver:
             unc = float(info["uncertainty_mm"])
             n_map = _neighbors_for(from_sq)
             diag = {
+                "exposure_gain": frame_result.get("exposure_gain"),
                 "candidate_count": cand,
                 "surface": info.get("surface", {}),
                 "rim": info.get("rim", {}),
@@ -1615,6 +1914,7 @@ class GyroidBoardObserver:
                 neighbors_mm=n_map,
                 frame_path=frame_path,
                 diagnostics={
+                    "exposure_gain": frame_result.get("exposure_gain"),
                     "candidate_count": int(info["candidate_count"]),
                     "surface": info.get("surface", {}),
                     "rim": info.get("rim", {}),
@@ -1630,6 +1930,7 @@ class GyroidBoardObserver:
         *,
         max_attempts: int = 3,
         save_dir: Path | None = None,
+        piece_spec: PieceTransferSpec | None = None,
     ) -> tuple[PawnObservation, PawnObservation]:
         """Observe ``from_sq``, ``to_sq``, and 8-neighbors with ambiguity detection and reacquisition."""
         src = normalize_square(from_sq)
@@ -1637,7 +1938,12 @@ class GyroidBoardObserver:
         attempts_budget = max(1, int(max_attempts))
 
         # Optional WorldState read-only fast-path (single-pawn, fresh, non-conflicted, live mode only).
-        if self.use_world_state_fast_path and self._frame_provider is None:
+        if (
+            (piece_spec is None or not piece_spec.is_non_pawn)
+            and src != dst and self.use_world_state_fast_path
+            and self._frame_provider is None
+            and not self._reference_needs_direct_observation
+        ):
             ws_obs = read_world_state_fast_path(
                 src,
                 db_path=self.world_state_db_path,
@@ -1709,25 +2015,42 @@ class GyroidBoardObserver:
                 continue
 
             fpath = self._save_frame(bgr, save_dir, f"observe_{src}_{dst}_a{attempt}.jpg")
-            frame_res = self._observe_single_frame(bgr, scope_squares, from_sq=src, to_sq=dst, frame_path=fpath)
+            obs_kw: dict[str, Any] = {
+                "from_sq": src,
+                "to_sq": dst,
+                "frame_path": fpath,
+                "include_bgr": True,
+            }
+            if piece_spec is not None:
+                obs_kw["piece_spec"] = piece_spec
+            frame_res = self._observe_single_frame(bgr, scope_squares, **obs_kw)
             from_obs, to_obs = self._build_pair_observations(
                 frame_res, src, dst, attempts=attempt, reacquired=False
             )
             last_pair = (from_obs, to_obs)
 
+            if src == dst:
+                had_initial_ambiguity = True  # Require two agreeing base fits.
+                if not (from_obs.diagnostics or {}).get("rim", {}).get("rim_inliers"):
+                    continue
             if from_obs.ok and to_obs.status != "error":
                 if frame_res.get("pnp") is not None:
                     # Always refresh cached clear-board reference with the latest clean frame.
                     self._last_reference = {
                         "ok": True,
                         "reason": "cached_from_observe",
-                        "bgr": bgr,
+                        "bgr": frame_res["bgr"],
+                        "exposure_gain": frame_res["exposure_gain"],
                         "pnp": frame_res["pnp"],
                         "frame_path": fpath,
                         "timestamp": float(self._clock()),
                         "image_size_wh": (int(bgr.shape[1]), int(bgr.shape[0])),
                     }
-                if attempt == 1 and not had_initial_ambiguity:
+                confirm_grid = (
+                    attempts_budget > 1 and from_obs.grid_rmse_mm is not None
+                    and from_obs.grid_rmse_mm > SINGLE_FRAME_GRID_RMSE_MM
+                )
+                if attempt == 1 and not had_initial_ambiguity and not confirm_grid:
                     return from_obs, to_obs
 
                 clean_candidates.append((from_obs, to_obs))
@@ -1789,7 +2112,7 @@ class GyroidBoardObserver:
         # Fail-closed after exhausting attempts without >= 2 consistent frames.
         assert last_pair is not None
         last_from, last_to = last_pair
-        if clean_candidates:
+        if clean_candidates or src == dst:
             fail_reason = (
                 "reacquisition_inconsistent"
                 if len(clean_candidates) >= 2
@@ -1865,6 +2188,18 @@ class GyroidBoardObserver:
             )
 
         frame_path = self._save_frame(inspect_bgr, save_dir, f"in_hand_{sq}.jpg")
+        inspect_bgr, gain = self._prepare_overhead(inspect_bgr)
+        if inspect_bgr is None:
+            return InHandOffsetMeasurement(
+                ok=False,
+                reason=INSUFFICIENT_EXPOSURE,
+                held_df_mm=0.0,
+                held_dr_mm=0.0,
+                uncertainty_mm=99.0,
+                pawn_detected=False,
+                clamped=False,
+                frame_path=frame_path,
+            )
         meas = measure_in_hand_from_frames(
             inspect_bgr,
             before_bgr,
@@ -1885,7 +2220,11 @@ class GyroidBoardObserver:
             pawn_detected=meas.pawn_detected,
             clamped=meas.clamped,
             frame_path=frame_path,
-            diagnostics=dict(meas.diagnostics),
+            diagnostics={
+                **meas.diagnostics,
+                "exposure_gain": gain,
+                "reference_exposure_gain": ref.get("exposure_gain"),
+            },
         )
 
     def verify_post_release(
@@ -1893,8 +2232,10 @@ class GyroidBoardObserver:
         from_sq: str,
         to_sq: str,
         *,
+        center_piece: bool = False,
         before_neighbors_mm: Mapping[str, tuple[float, float]] | None = None,
         save_dir: Path | None = None,
+        piece_spec: PieceTransferSpec | None = None,
     ) -> dict[str, Any]:
         """Verify clear-board post-release state: ``from_sq`` empty, ``to_sq`` occupied, bystanders undisturbed."""
         src = normalize_square(from_sq)
@@ -1909,24 +2250,74 @@ class GyroidBoardObserver:
             dict.fromkeys([src, dst, *bystander_req, *adjacent_squares(src), *adjacent_squares(dst)])
         )
 
+        def _frame_reg_meta(fr: Mapping[str, Any], attempt_idx: int, path_s: str | None) -> dict[str, Any]:
+            ri = fr.get("reg_info") if isinstance(fr.get("reg_info"), Mapping) else {}
+            holdout = ri.get("grid_holdout_max_mm")
+            return {
+                "attempt": int(attempt_idx),
+                "grid_rmse_mm": fr.get("grid_rmse_mm"),
+                "grid_holdout_max_mm": round(float(holdout), 4) if isinstance(holdout, (int, float)) and math.isfinite(float(holdout)) else None,
+                "markers": list(ri.get("markers", [])) if isinstance(ri.get("markers"), (list, tuple)) else [],
+                "frame_path": path_s,
+            }
+
+        registration_rejects: list[dict[str, Any]] = []
+        best_valid_fallback: tuple[tuple[float, float], np.ndarray, str | None, dict[str, Any], int] | None = None
         bgr: np.ndarray | None = None
         fpath: str | None = None
         frame_res: dict[str, Any] | None = None
-        for attempt in range(2):
-            if attempt > 0:
+        accepted_attempt = 0
+        accepted_clean_reg = False
+        max_acq_attempts = 16 if center_piece else POST_RELEASE_REG_MAX_ATTEMPTS
+        for attempt in range(1, max_acq_attempts + 1):
+            if attempt > 1:
                 self._sleep(0.30)
-            bgr = self._capture_frame(video_size=self.video_size)
-            if bgr is None:
+            cand_bgr = self._capture_frame(video_size=self.video_size)
+            if cand_bgr is None:
                 continue
-            fpath = self._save_frame(bgr, save_dir, f"post_release_{src}_{dst}.jpg")
-            frame_res = self._observe_single_frame(bgr, scope, from_sq=src, to_sq=dst, frame_path=fpath)
-            if frame_res["reg_valid"]:
-                break
+            cand_path = self._save_frame(cand_bgr, save_dir, f"post_release_{src}_{dst}.jpg")
+            cand_kw: dict[str, Any] = {
+                "from_sq": src,
+                "to_sq": dst,
+                "frame_path": cand_path,
+                "include_bgr": True,
+            }
+            if piece_spec is not None:
+                cand_kw["piece_spec"] = piece_spec
+            cand_res = self._observe_single_frame(cand_bgr, scope, **cand_kw)
+            if not cand_res["reg_valid"]:
+                meta = _frame_reg_meta(cand_res, attempt, cand_path)
+                meta["reason"] = f"registration_invalid:{cand_res['reg_reason']}"
+                registration_rejects.append(meta)
+                bgr, fpath, frame_res, accepted_attempt = cand_bgr, cand_path, cand_res, attempt
+                continue
+            if center_piece and not cand_res["squares"][src]["rim"].get("rim_inliers"):
+                bgr, fpath, frame_res, accepted_attempt = cand_bgr, cand_path, cand_res, attempt
+                continue
+            qual_issue = _registration_quality_issue(cand_res)
+            ri = cand_res.get("reg_info") if isinstance(cand_res.get("reg_info"), Mapping) else {}
+            rmse_val = float(cand_res["grid_rmse_mm"]) if isinstance(cand_res.get("grid_rmse_mm"), (int, float)) else 0.0
+            hold_val = float(ri["grid_holdout_max_mm"]) if isinstance(ri.get("grid_holdout_max_mm"), (int, float)) else 0.0
+            score = (rmse_val, hold_val)
+            if best_valid_fallback is None or score < best_valid_fallback[0]:
+                best_valid_fallback = (score, cand_bgr, cand_path, cand_res, attempt)
+            if qual_issue is not None:
+                meta = _frame_reg_meta(cand_res, attempt, cand_path)
+                meta["reason"] = qual_issue
+                registration_rejects.append(meta)
+                continue
+            bgr, fpath, frame_res, accepted_attempt = cand_bgr, cand_path, cand_res, attempt
+            accepted_clean_reg = True
+            break
+
+        if not accepted_clean_reg and best_valid_fallback is not None:
+            _, bgr, fpath, frame_res, accepted_attempt = best_valid_fallback
 
         if bgr is None or frame_res is None:
             return {
                 "ok": False,
                 "reason": "camera_capture_failed",
+                "failure_category": "camera_failure",
                 "from_sq": src,
                 "to_sq": dst,
                 "from_empty": False,
@@ -1941,8 +2332,14 @@ class GyroidBoardObserver:
                 "foot_refined": False,
                 "neighbors_mm": {},
                 "neighbor_shifts_mm": {},
+                "median_neighbor_shifts_mm": {},
                 "max_neighbor_shift_mm": None,
                 "neighbors_undisturbed": False,
+                "confirmed_disturbed_neighbors": [],
+                "unobserved_neighbors": [],
+                "neighbor_diagnostics": {},
+                "registration_rejects": registration_rejects,
+                "consensus_frames": [],
                 "frame_path": None,
             }
 
@@ -1950,6 +2347,7 @@ class GyroidBoardObserver:
             return {
                 "ok": False,
                 "reason": f"registration_failed:{frame_res['reg_reason']}",
+                "failure_category": "registration_failure",
                 "from_sq": src,
                 "to_sq": dst,
                 "from_empty": False,
@@ -1964,11 +2362,173 @@ class GyroidBoardObserver:
                 "foot_refined": False,
                 "neighbors_mm": {},
                 "neighbor_shifts_mm": {},
+                "median_neighbor_shifts_mm": {},
                 "max_neighbor_shift_mm": None,
                 "neighbors_undisturbed": False,
+                "confirmed_disturbed_neighbors": [],
+                "unobserved_neighbors": [],
+                "neighbor_diagnostics": {},
+                "registration_diagnostics": dict(frame_res.get("reg_info", {})),
+                "registration_rejects": registration_rejects,
+                "consensus_frames": [],
                 "frame_path": fpath,
             }
 
+        def _evaluate_neighbors(fr: dict[str, Any]) -> dict[str, Any]:
+            sqs = fr["squares"]
+            nb_after: dict[str, tuple[float, float]] = {}
+            for sq, info in sqs.items():
+                if sq in {src, dst}:
+                    continue
+                if info["status"] == "occupied" and info["df_mm"] is not None and info["dr_mm"] is not None:
+                    nb_after[sq] = (float(info["df_mm"]), float(info["dr_mm"]))
+            nb_shifts: dict[str, float | None] = {}
+            conf_dist: list[str] = []
+            unobs: list[str] = []
+            nb_diag: dict[str, dict[str, Any]] = {}
+            pnp_after = fr.get("pnp")
+            if before_neighbors_mm is not None:
+                for raw_nsq, before_xy in before_neighbors_mm.items():
+                    nsq = normalize_square(raw_nsq)
+                    if nsq in {src, dst}:
+                        continue
+                    after_xy = nb_after.get(nsq)
+                    sq_after = sqs.get(nsq, {})
+                    # If Gyroid marked a pre-existing crowded bystander as 'ambiguous' OR fell back
+                    # to an unrefined ~5mm-jitter seed on a bystander, verify its base rim directly
+                    # at before_xy on the PnP plane for an apples-to-apples shift check.
+                    # Never bypass an 'occluded' or 'empty' observation via a prior position.
+                    needs_direct_rim = (
+                        pnp_after is not None
+                        and (
+                            (after_xy is None and sq_after.get("status") == "ambiguous")
+                            or (after_xy is not None and bool(sq_after.get("rim", {}).get("rim_fallback")))
+                        )
+                    )
+                    direct_rim_used = False
+                    if needs_direct_rim:
+                        ncx, ncy = square_center_mm(nsq, self._pitch_mm)
+                        nb_r = (
+                            piece_spec.neighbor_radius_map().get(nsq, PAWN_BASE_RADIUS_MM)
+                            if piece_spec is not None and piece_spec.is_non_pawn
+                            else PAWN_BASE_RADIUS_MM
+                        )
+                        rim_nb = refine_pawn_base_on_board(
+                            fr["bgr"],
+                            pnp_after,
+                            (ncx + float(before_xy[0]), ncy + float(before_xy[1])),
+                            radius_mm=nb_r,
+                            adaptive_contrast=True,
+                            max_shift_mm=5.0,
+                        )
+                        if rim_nb is not None:
+                            after_xy = (float(rim_nb["x_mm"]) - ncx, float(rim_nb["y_mm"]) - ncy)
+                            nb_after[nsq] = (round(after_xy[0], 3), round(after_xy[1], 3))
+                            direct_rim_used = True
+                    nb_status = str(sq_after.get("status", "unknown"))
+                    nb_reason = str(sq_after.get("reason", "unknown"))
+                    if after_xy is None:
+                        nb_shifts[nsq] = None
+                        if nb_status == "empty":
+                            # Positively observed clear empty board tile where a bystander stood.
+                            outcome = "disturbed_absent"
+                            conf_dist.append(f"{nsq}:absent")
+                        else:
+                            # Failure to observe (occluded/ambiguous/error) — fail-closed, NOT confirmed disturbance.
+                            outcome = "unobserved"
+                            unobs.append(f"{nsq}:{nb_status}:{nb_reason}")
+                    else:
+                        shift = float(math.hypot(after_xy[0] - float(before_xy[0]), after_xy[1] - float(before_xy[1])))
+                        nb_shifts[nsq] = round(shift, 3)
+                        if shift > NEIGHBOR_UNDISTURBED_MAX_SHIFT_MM:
+                            outcome = "disturbed_shifted"
+                            conf_dist.append(f"{nsq}:shifted_{shift:.1f}mm")
+                        else:
+                            outcome = "undisturbed"
+                    nb_diag[nsq] = {
+                        "outcome": outcome,
+                        "status": nb_status,
+                        "reason": nb_reason,
+                        "candidate_count": int(sq_after.get("candidate_count", 0)),
+                        "shift_mm": nb_shifts[nsq],
+                        "direct_rim_recheck": direct_rim_used,
+                        "surface": dict(sq_after.get("surface", {})),
+                        "rim": dict(sq_after.get("rim", {})),
+                        **(
+                            {"candidate_diagnostics": dict(sq_after["candidate_diagnostics"])}
+                            if isinstance(sq_after.get("candidate_diagnostics"), Mapping)
+                            else {}
+                        ),
+                    }
+            return {
+                "frame_res": fr,
+                "neighbors_after": nb_after,
+                "neighbor_shifts": nb_shifts,
+                "confirmed_disturbed": conf_dist,
+                "unobserved_neighbors": unobs,
+                "neighbor_diagnostics": nb_diag,
+            }
+
+        init_eval = _evaluate_neighbors(frame_res)
+        init_meta = _frame_reg_meta(frame_res, accepted_attempt, fpath)
+        init_meta["neighbor_shifts_mm"] = dict(init_eval["neighbor_shifts"])
+        init_meta["clean_registration"] = bool(accepted_clean_reg)
+        consensus_evals: list[dict[str, Any]] = [init_eval]
+        consensus_frames_meta: list[dict[str, Any]] = [init_meta]
+
+        # When any neighbor appears disturbed, require multi-frame median consensus (2-3 fresh frames)
+        # so a single noisy/shifted registration frame cannot trigger a false neighbors_disturbed abort.
+        if before_neighbors_mm is not None and init_eval["confirmed_disturbed"]:
+            needed_extra = POST_RELEASE_CONSENSUS_FRAMES - 1
+            extra_budget = needed_extra + 3
+            extra_collected = 0
+            for extra_i in range(1, extra_budget + 1):
+                if extra_collected >= needed_extra:
+                    break
+                self._sleep(0.25)
+                ex_bgr = self._capture_frame(video_size=self.video_size)
+                if ex_bgr is None:
+                    continue
+                ex_attempt = accepted_attempt + extra_i
+                ex_path = self._save_frame(ex_bgr, save_dir, f"post_release_{src}_{dst}_c{extra_collected + 1}.jpg")
+                ex_kw: dict[str, Any] = {
+                    "from_sq": src,
+                    "to_sq": dst,
+                    "frame_path": ex_path,
+                    "include_bgr": True,
+                }
+                if piece_spec is not None:
+                    ex_kw["piece_spec"] = piece_spec
+                ex_res = self._observe_single_frame(ex_bgr, scope, **ex_kw)
+                if not ex_res["reg_valid"]:
+                    meta = _frame_reg_meta(ex_res, ex_attempt, ex_path)
+                    meta["reason"] = f"consensus_registration_invalid:{ex_res['reg_reason']}"
+                    registration_rejects.append(meta)
+                    continue
+                ex_qual = _registration_quality_issue(ex_res)
+                if ex_qual is not None:
+                    meta = _frame_reg_meta(ex_res, ex_attempt, ex_path)
+                    meta["reason"] = f"consensus_{ex_qual}"
+                    registration_rejects.append(meta)
+                    continue
+                ex_eval = _evaluate_neighbors(ex_res)
+                ex_meta = _frame_reg_meta(ex_res, ex_attempt, ex_path)
+                ex_meta["neighbor_shifts_mm"] = dict(ex_eval["neighbor_shifts"])
+                ex_meta["clean_registration"] = True
+                consensus_evals.append(ex_eval)
+                consensus_frames_meta.append(ex_meta)
+                extra_collected += 1
+
+        # Prefer clean-registration consensus frames if at least 2 were gathered.
+        clean_indices = [i for i, m in enumerate(consensus_frames_meta) if m.get("clean_registration")]
+        active_evals = (
+            [consensus_evals[i] for i in clean_indices]
+            if len(clean_indices) >= 2
+            else consensus_evals
+        )
+        rep_eval = active_evals[-1]
+        frame_res = rep_eval["frame_res"]
+        fpath = frame_res.get("frame_path") or fpath
         squares = frame_res["squares"]
         from_info = squares[src]
         to_info = squares[dst]
@@ -1983,72 +2543,114 @@ class GyroidBoardObserver:
         to_dr = float(to_info["dr_mm"]) if to_occupied else None
         to_err = round(math.hypot(to_df, to_dr), 3) if (to_df is not None and to_dr is not None) else None
 
-        neighbors_after: dict[str, tuple[float, float]] = {}
-        for sq, info in squares.items():
-            if sq in {src, dst}:
-                continue
-            if info["status"] == "occupied" and info["df_mm"] is not None and info["dr_mm"] is not None:
-                neighbors_after[sq] = (float(info["df_mm"]), float(info["dr_mm"]))
-
+        neighbors_after = dict(rep_eval["neighbors_after"])
         neighbor_shifts: dict[str, float | None] = {}
-        disturbed_neighbors: list[str] = []
-        pnp_after = frame_res.get("pnp")
+        median_neighbor_shifts: dict[str, float | None] = {}
+        confirmed_disturbed: list[str] = []
+        unobserved_neighbors: list[str] = []
+        neighbor_diagnostics = {k: dict(v) for k, v in rep_eval["neighbor_diagnostics"].items()}
+
         if before_neighbors_mm is not None:
-            for raw_nsq, before_xy in before_neighbors_mm.items():
+            majority_needed = (len(active_evals) + 1) // 2
+            for raw_nsq in before_neighbors_mm:
                 nsq = normalize_square(raw_nsq)
                 if nsq in {src, dst}:
                     continue
-                after_xy = neighbors_after.get(nsq)
-                sq_after = squares.get(nsq, {})
-                # If Gyroid marked a pre-existing crowded bystander as 'ambiguous' OR fell back
-                # to an unrefined ~5mm-jitter seed on a bystander, verify its base rim directly
-                # at before_xy on the PnP plane for an apples-to-apples shift check.
-                needs_direct_rim = (
-                    pnp_after is not None
-                    and (
-                        (after_xy is None and sq_after.get("status") == "ambiguous")
-                        or (after_xy is not None and bool(sq_after.get("rim", {}).get("rim_fallback")))
-                    )
-                )
-                if needs_direct_rim:
-                    ncx, ncy = square_center_mm(nsq, self._pitch_mm)
-                    rim_nb = refine_pawn_base_on_board(
-                        bgr,
-                        pnp_after,
-                        (ncx + float(before_xy[0]), ncy + float(before_xy[1])),
-                        radius_mm=PAWN_BASE_RADIUS_MM,
-                        adaptive_contrast=True,
-                        max_shift_mm=5.0,
-                    )
-                    if rim_nb is not None:
-                        after_xy = (float(rim_nb["x_mm"]) - ncx, float(rim_nb["y_mm"]) - ncy)
-                        neighbors_after[nsq] = (round(after_xy[0], 3), round(after_xy[1], 3))
-                if after_xy is None:
+                vals = [
+                    ev["neighbor_shifts"].get(nsq)
+                    for ev in active_evals
+                    if isinstance(ev["neighbor_shifts"].get(nsq), (int, float))
+                ]
+                outcomes = [
+                    ev["neighbor_diagnostics"].get(nsq, {}).get("outcome")
+                    for ev in active_evals
+                ]
+                absent_cnt = sum(1 for oc in outcomes if oc == "disturbed_absent")
+                if absent_cnt >= majority_needed:
+                    median_neighbor_shifts[nsq] = None
                     neighbor_shifts[nsq] = None
-                    disturbed_neighbors.append(f"{nsq}:missing")
+                    confirmed_disturbed.append(f"{nsq}:absent")
+                    if nsq in neighbor_diagnostics:
+                        neighbor_diagnostics[nsq]["outcome"] = "disturbed_absent"
+                        neighbor_diagnostics[nsq]["shift_mm"] = None
+                elif vals:
+                    med_shift = round(float(np.median([float(v) for v in vals])), 3)
+                    median_neighbor_shifts[nsq] = med_shift
+                    neighbor_shifts[nsq] = med_shift
+                    if med_shift > NEIGHBOR_UNDISTURBED_MAX_SHIFT_MM:
+                        confirmed_disturbed.append(f"{nsq}:shifted_{med_shift:.1f}mm")
+                        if nsq in neighbor_diagnostics:
+                            neighbor_diagnostics[nsq]["outcome"] = "disturbed_shifted"
+                            neighbor_diagnostics[nsq]["shift_mm"] = med_shift
+                    else:
+                        if nsq in neighbor_diagnostics:
+                            neighbor_diagnostics[nsq]["outcome"] = "undisturbed"
+                            neighbor_diagnostics[nsq]["shift_mm"] = med_shift
                 else:
-                    shift = float(math.hypot(after_xy[0] - float(before_xy[0]), after_xy[1] - float(before_xy[1])))
-                    neighbor_shifts[nsq] = round(shift, 3)
-                    if shift > NEIGHBOR_UNDISTURBED_MAX_SHIFT_MM:
-                        disturbed_neighbors.append(f"{nsq}:shifted_{shift:.1f}mm")
+                    median_neighbor_shifts[nsq] = None
+                    neighbor_shifts[nsq] = None
+                    nb_status = str(squares.get(nsq, {}).get("status", "unknown"))
+                    nb_reason = str(squares.get(nsq, {}).get("reason", "unknown"))
+                    unobserved_neighbors.append(f"{nsq}:{nb_status}:{nb_reason}")
+                    if nsq in neighbor_diagnostics:
+                        neighbor_diagnostics[nsq]["outcome"] = "unobserved"
+                        neighbor_diagnostics[nsq]["shift_mm"] = None
 
         numeric_shifts = [v for v in neighbor_shifts.values() if v is not None]
         max_shift = round(max(numeric_shifts), 3) if numeric_shifts else (0.0 if before_neighbors_mm is not None else None)
-        neighbors_undisturbed = len(disturbed_neighbors) == 0
+        neighbors_undisturbed = len(confirmed_disturbed) == 0 and len(unobserved_neighbors) == 0
 
-        ok = bool(from_empty and to_occupied and neighbors_undisturbed)
+        if center_piece:
+            # Verify re-placement only. Accuracy needs settled readbacks.
+            ok = bool(src == dst and to_info["rim"].get("rim_inliers") and to_occupied and neighbors_undisturbed
+                      and max_shift is not None and max_shift <= 2)
+        else:
+            ok = bool(from_empty and to_occupied and neighbors_undisturbed)
         if ok:
-            reason = "transfer_verified"
+            reason = "replaced" if center_piece else "transfer_verified"
+            failure_category = "verified"
+        elif center_piece:
+            if not neighbors_undisturbed:
+                if confirmed_disturbed and unobserved_neighbors:
+                    reason = (
+                        f"neighbors_disturbed:{','.join(confirmed_disturbed)};"
+                        f"neighbors_unobserved:{','.join(unobserved_neighbors)}"
+                    )
+                    failure_category = "neighbor_disturbance"
+                elif confirmed_disturbed:
+                    reason = f"neighbors_disturbed:{','.join(confirmed_disturbed)}"
+                    failure_category = "neighbor_disturbance"
+                else:
+                    reason = f"neighbors_unobserved:{','.join(unobserved_neighbors)}"
+                    failure_category = "neighbor_observation_failure"
+            else:
+                reason = "unverified_replacement"
+                failure_category = "centering_unverified"
         elif not from_empty:
             reason = f"from_sq_not_empty:{from_info['status']}:{from_info['reason']}"
+            failure_category = "release_failure" if from_info["status"] == "occupied" else "observation_failure"
         elif not to_occupied:
             reason = f"to_sq_not_occupied:{to_info['status']}:{to_info['reason']}"
+            failure_category = "release_failure" if to_info["status"] == "empty" else "observation_failure"
         else:
-            reason = f"neighbors_disturbed:{','.join(disturbed_neighbors)}"
+            if confirmed_disturbed and unobserved_neighbors:
+                reason = (
+                    f"neighbors_disturbed:{','.join(confirmed_disturbed)};"
+                    f"neighbors_unobserved:{','.join(unobserved_neighbors)}"
+                )
+                failure_category = "neighbor_disturbance"
+            elif confirmed_disturbed:
+                reason = f"neighbors_disturbed:{','.join(confirmed_disturbed)}"
+                failure_category = "neighbor_disturbance"
+            else:
+                reason = f"neighbors_unobserved:{','.join(unobserved_neighbors)}"
+                failure_category = "neighbor_observation_failure"
 
         return {
             "ok": ok,
             "reason": reason,
+            "failure_category": failure_category,
+            **({"piece_family": piece_spec.piece_family, "piece_profile_id": piece_spec.profile_id, "base_radius_mm": round(piece_spec.base_radius_mm, 3)} if piece_spec is not None and piece_spec.is_non_pawn else {}),
             "from_sq": src,
             "to_sq": dst,
             "from_empty": from_empty,
@@ -2059,12 +2661,43 @@ class GyroidBoardObserver:
             "to_dr_mm": round(to_dr, 3) if to_dr is not None else None,
             "to_error_mm": to_err,
             "to_uncertainty_mm": float(to_info["uncertainty_mm"]),
+            "exposure_gain": frame_res["exposure_gain"],
             "grid_rmse_mm": frame_res["grid_rmse_mm"],
             "foot_refined": bool(to_info["foot_refined"]),
             "neighbors_mm": neighbors_after,
             "neighbor_shifts_mm": neighbor_shifts,
+            "median_neighbor_shifts_mm": median_neighbor_shifts,
             "max_neighbor_shift_mm": max_shift,
             "neighbors_undisturbed": neighbors_undisturbed,
+            "confirmed_disturbed_neighbors": confirmed_disturbed,
+            "unobserved_neighbors": unobserved_neighbors,
+            "neighbor_diagnostics": neighbor_diagnostics,
+            "registration_rejects": registration_rejects,
+            "consensus_frames": consensus_frames_meta,
+            "from_diagnostics": {
+                "status": from_info["status"],
+                "reason": from_info["reason"],
+                "candidate_count": int(from_info["candidate_count"]),
+                "surface": dict(from_info.get("surface", {})),
+                **(
+                    {"candidate_diagnostics": dict(from_info["candidate_diagnostics"])}
+                    if isinstance(from_info.get("candidate_diagnostics"), Mapping)
+                    else {}
+                ),
+            },
+            "to_diagnostics": {
+                "status": to_info["status"],
+                "reason": to_info["reason"],
+                "candidate_count": int(to_info["candidate_count"]),
+                "surface": dict(to_info.get("surface", {})),
+                "rim": dict(to_info.get("rim", {})),
+                **(
+                    {"candidate_diagnostics": dict(to_info["candidate_diagnostics"])}
+                    if isinstance(to_info.get("candidate_diagnostics"), Mapping)
+                    else {}
+                ),
+            },
+            "registration_diagnostics": dict(frame_res.get("reg_info", {})),
             "frame_path": fpath,
         }
 

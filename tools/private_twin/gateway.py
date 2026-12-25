@@ -11,6 +11,7 @@ import http.client
 import ipaddress
 import json
 import os
+import sys
 import time
 from http.cookies import CookieError, SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -18,6 +19,11 @@ from urllib.parse import parse_qs, quote, urlsplit
 
 COOKIE_NAME = "sim2claw_session"
 SESSION_TTL = 30 * 24 * 3600
+FAILED_LOGIN_DELAY_S = 1.0
+MAX_LOGIN_BODY = 8 * 1024
+MAX_PROXY_BODY = 4 * 1024 * 1024
+# Digest of the fallback password that older versions of this file published.
+PUBLISHED_PASSWORD_SHA256 = "8d7d5397f8842b4181d38bc57b85b9ff1860456f92872c43f991a904c45062d5"
 HOP_BY_HOP = frozenset({
     "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
     "te", "trailers", "transfer-encoding", "upgrade", "content-length",
@@ -39,6 +45,14 @@ __ERROR_HTML__<button type="submit">Sign In</button></form></body></html>"""
 
 def _safe_next(path: str) -> str:
     return path if path.startswith("/") and not path.startswith("//") and not path.startswith("/login") else "/"
+
+
+class BodyError(ValueError):
+    """The request body is malformed or too large to read."""
+
+    def __init__(self, status: int, message: str) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class GatewayServer(ThreadingHTTPServer):
@@ -78,6 +92,7 @@ class GatewayServer(ThreadingHTTPServer):
 
 class GatewayHandler(BaseHTTPRequestHandler):
     server: GatewayServer
+    timeout = 30  # a stalled client must not hold a thread forever
 
     def log_message(self, fmt: str, *args: object) -> None:
         if args and str(args[1])[:1] in {"4", "5"}:
@@ -111,8 +126,13 @@ class GatewayHandler(BaseHTTPRequestHandler):
         if self.command != "HEAD" and code not in (204, 304) and body:
             self.wfile.write(body)
 
-    def _read_body(self) -> bytes:
-        n = int(self.headers.get("Content-Length") or "0")
+    def _read_body(self, limit: int) -> bytes:
+        length = self.headers.get("Content-Length") or "0"
+        if not (length.isascii() and length.isdigit()):
+            raise BodyError(400, "Invalid Content-Length")
+        n = int(length)
+        if n > limit:
+            raise BodyError(413, "Request body too large")
         return self.rfile.read(n) if n > 0 else b""
 
     def _login_page(self, next_url: str, error: str = "", status: int = 200) -> None:
@@ -121,7 +141,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._send(status, page.encode("utf-8"), "text/html; charset=utf-8")
 
     def _handle_login(self) -> None:
-        raw = self._read_body()
+        raw = self._read_body(MAX_LOGIN_BODY)
         ctype = (self.headers.get("Content-Type") or "").lower()
         as_json = "application/json" in ctype or "application/json" in (self.headers.get("Accept") or "").lower()
         if "application/json" in ctype:
@@ -135,6 +155,8 @@ class GatewayHandler(BaseHTTPRequestHandler):
             pw, next_url = (form.get("password") or [""])[0], _safe_next((form.get("next") or ["/"])[0])
 
         if not hmac.compare_digest(pw.encode("utf-8"), self.server.password.encode("utf-8")):
+            # Slow guessing down. The right password is never delayed or locked out.
+            time.sleep(FAILED_LOGIN_DELAY_S)
             if as_json:
                 return self._send(401, b'{"error":"Invalid password"}', "application/json")
             return self._login_page(next_url, "Wrong password", 401)
@@ -145,7 +167,7 @@ class GatewayHandler(BaseHTTPRequestHandler):
         self._send(302, b"", "text/plain; charset=utf-8", {"Set-Cookie": cookie, "Location": next_url})
 
     def _proxy(self) -> None:
-        body = self._read_body()
+        body = self._read_body(MAX_PROXY_BODY)
         fwd = {k: v for k, v in self.headers.items() if k.lower() not in HOP_BY_HOP and k.lower() != "host"}
         fwd["Host"] = f"{self.server.upstream_host}:{self.server.upstream_port}"
         if body:
@@ -183,6 +205,9 @@ class GatewayHandler(BaseHTTPRequestHandler):
                     return self._send(401, b'{"error":"Authentication required"}', "application/json")
                 return self._send(302, b"", "text/plain", {"Location": "/login?next=" + quote(self.path, safe="/?=&")})
             self._proxy()
+        except BodyError as exc:
+            self.close_connection = True
+            self._send(exc.status, json.dumps({"error": str(exc)}).encode("utf-8"), "application/json")
         except (BrokenPipeError, ConnectionResetError):
             pass
 
@@ -198,7 +223,18 @@ def create_gateway_server(
     upstream_host: str = "127.0.0.1",
     upstream_port: int = 4174,
 ) -> GatewayServer:
-    pw = password if password is not None else (viewer_password if viewer_password is not None else (os.environ.get("SIM2CLAW_TWIN_PASSWORD") or "turkey"))
+    pw = password if password is not None else viewer_password
+    if pw is None:
+        pw = os.environ.get("SIM2CLAW_TWIN_PASSWORD")
+    if not pw:
+        raise ValueError("Set SIM2CLAW_TWIN_PASSWORD to a private password before starting the gateway.")
+    if hmac.compare_digest(hashlib.sha256(pw.encode("utf-8")).hexdigest(), PUBLISHED_PASSWORD_SHA256):
+        # Warn instead of refusing, so a restart never cuts off remote access.
+        print(
+            "WARNING: the gateway password is the old published default. "
+            "Set SIM2CLAW_TWIN_PASSWORD to a private password and restart the gateway.",
+            file=sys.stderr, flush=True,
+        )
     return GatewayServer((host, port), password=pw, upstream_host=upstream_host, upstream_port=upstream_port)
 
 
@@ -215,7 +251,10 @@ def main(argv: list[str] | None = None) -> None:
         up_host, up_port = p.hostname or args.upstream_host, int(p.port or args.upstream_port)
     else:
         up_host, up_port = args.upstream_host, args.upstream_port
-    server = create_gateway_server(host=args.host, port=args.port, upstream_host=up_host, upstream_port=up_port)
+    try:
+        server = create_gateway_server(host=args.host, port=args.port, upstream_host=up_host, upstream_port=up_port)
+    except ValueError as exc:
+        parser.error(str(exc))
     print(f"sim2claw gateway: http://{args.host}:{args.port} -> http://{up_host}:{up_port}", flush=True)
     try:
         server.serve_forever()

@@ -13,7 +13,7 @@ import cv2
 import numpy as np
 import pytest
 
-from sim2claw.control import cameras
+from sim2claw.control import board_observer, cameras
 from sim2claw.control.board_observer import (
     DEFAULT_GYROID_OPTICS_PATH,
     DEFAULT_PITCH_MM,
@@ -383,7 +383,8 @@ def test_bright_square_glossy_rim(square: str) -> None:
     assert math.dist((fit["x_mm"], fit["y_mm"]), center) < 0.6
 
 
-def test_synthetic_ambiguity_reacquisition_and_fail_closed() -> None:
+@pytest.mark.parametrize("factor", [1.0, 0.5])
+def test_synthetic_ambiguity_reacquisition_and_fail_closed(factor: float) -> None:
     c1x, c1y = square_center_mm("C1")
     clean_img, K, dist, _, _, H_p2b = _render_synthetic_board([(c1x + 4.0, c1y - 3.0)])
     clean_img_shifted, _, _, _, _, _ = _render_synthetic_board([(c1x - 5.0, c1y + 4.0)])
@@ -400,7 +401,7 @@ def test_synthetic_ambiguity_reacquisition_and_fail_closed() -> None:
 
         def _prov(_sz: str) -> np.ndarray:
             last["f"] = next(it, last["f"])
-            return last["f"]
+            return cv2.convertScaleAbs(last["f"], alpha=factor)
 
         return GyroidBoardObserver(
             frame_provider=_prov,
@@ -443,6 +444,23 @@ def test_synthetic_ambiguity_reacquisition_and_fail_closed() -> None:
     assert fr.status == "ambiguous"
     assert fr.reason == "reacquisition_inconsistent"
     assert fr.df_mm is None
+
+    # A valid but noisy first registration must not win over two agreeing
+    # registrations at the actual location of the stationary pawn.
+    noisy = _make_observer([clean_img_shifted, clean_img, clean_img])
+    observe = noisy._observe_single_frame
+    quality = iter((1.45, 0.52, 0.51))
+
+    def with_grid_noise(*args, **kwargs):
+        result = observe(*args, **kwargs)
+        result["grid_rmse_mm"] = next(quality)
+        return result
+
+    noisy._observe_single_frame = with_grid_noise
+    fr, to = noisy.observe_pawn_for_transfer("C1", "C2", max_attempts=3)
+    assert fr.ok and fr.reacquired and fr.attempts == 3
+    assert math.dist((fr.df_mm, fr.dr_mm), (4.0, -3.0)) < 1.5
+    assert to.status == "empty"
 
 
 def test_synthetic_in_hand_offset_and_clamping() -> None:
@@ -498,7 +516,102 @@ def test_synthetic_in_hand_offset_and_clamping() -> None:
     assert m4.ok is False and m4.pawn_detected is False
 
 
-def test_synthetic_post_release_detects_disturbed_neighbor() -> None:
+def test_bench_exposure_preserves_raw_and_normalizes_reference_and_held(tmp_path: Path) -> None:
+    ensure_gyroid_importable()
+    from gyroid.pawn_exposure import normalize_bench_rgb
+
+    cx, cy = square_center_mm("C2")
+    before, K, dist, _, _, H = _render_synthetic_board([square_center_mm("C1")])
+    carry, *_ = _render_synthetic_board(
+        [], held_pawn_xyz_mm=(cx + 8, cy - 4, 14), gripper_xyz_mm=(cx, cy, 14)
+    )
+    dim = cv2.convertScaleAbs(before, alpha=0.5)
+    raw = dim.copy()
+    image = dim
+    obs = GyroidBoardObserver(
+        frame_provider=lambda _: image, homography_override=H, camera_intrinsics=(K, dist), sleeper=lambda _: None
+    )
+    normal, gain = obs._prepare_overhead(before)
+    assert normal is before and gain == 1.0
+    other = np.zeros((1080, 1920, 3), np.uint8)
+    assert obs._prepare_overhead(other)[0] is other
+    assert GyroidBoardObserver(camera_id="other")._prepare_overhead(dim)[0] is dim
+    expected, expected_gain = normalize_bench_rgb(cv2.cvtColor(raw, cv2.COLOR_BGR2RGB))
+    ref = obs.capture_reference(save_dir=tmp_path)
+    assert ref["ok"] and ref["exposure_gain"] == expected_gain > 1
+    assert np.array_equal(ref["bgr"], cv2.cvtColor(expected, cv2.COLOR_RGB2BGR))
+    assert np.array_equal(dim, raw)
+    assert Path(ref["frame_path"]).read_bytes() == cv2.imencode(".jpg", raw)[1].tobytes()
+    src, dst = obs.observe_pawn_for_transfer("C1", "C2")
+    assert src.ok and src.foot_refined and dst.status == "empty"
+    assert src.diagnostics["exposure_gain"] == dst.diagnostics["exposure_gain"] == expected_gain
+
+    image = cv2.convertScaleAbs(carry, alpha=0.4)
+    for reference in (ref, None):  # explicit clear-board image and cached observation
+        held = obs.measure_in_hand_offset(
+            target_sq="C2", fk_pinch_board_mm=(cx, cy, 28), z_base_mm=14, reference=reference
+        )
+        assert held.ok and math.dist((held.held_df_mm, held.held_dr_mm), (8, -4)) < 2
+        assert held.diagnostics["exposure_gain"] > held.diagnostics["reference_exposure_gain"] == expected_gain
+
+
+@pytest.mark.parametrize("level", [8, 115])
+def test_bad_exposure_never_establishes_an_empty_square_or_hold(level: int, monkeypatch: pytest.MonkeyPatch) -> None:
+    clean, K, dist, _, _, H = _render_synthetic_board([square_center_mm("C1")])
+    bad = np.full_like(clean, level)
+    image = clean
+    obs = GyroidBoardObserver(homography_override=H, camera_intrinsics=(K, dist), sleeper=lambda _: None)
+    monkeypatch.setattr(obs, "_capture_frame", lambda **_: image)
+    monkeypatch.setattr(board_observer, "read_world_state_fast_path", lambda *a, **kw: pytest.fail("stale shortcut"))
+    good_ref = obs.capture_reference()
+    assert good_ref["ok"]
+    image = bad
+    ref = obs.capture_reference()
+    assert not ref["ok"] and ref["reason"] == board_observer.INSUFFICIENT_EXPOSURE
+    src, dst = obs.observe_pawn_for_transfer("C1", "C2")
+    assert not src.ok and not dst.ok and src.status == dst.status == "error" and src.attempts == 3
+    assert board_observer.INSUFFICIENT_EXPOSURE in src.reason
+    post = obs.verify_post_release("C1", "C2")
+    assert not post["ok"] and not post["from_empty"] and not post["to_occupied"]
+    assert board_observer.INSUFFICIENT_EXPOSURE in post["reason"]
+    held = obs.measure_in_hand_offset(
+        target_sq="C2", fk_pinch_board_mm=(0, 0, 28), z_base_mm=14, reference=good_ref
+    )
+    assert not held.ok and not held.pawn_detected and held.reason == board_observer.INSUFFICIENT_EXPOSURE
+    assert obs._last_reference is None
+    frames = iter([bad, clean, clean])
+    monkeypatch.setattr(obs, "_capture_frame", lambda **_: next(frames))
+    src, dst = obs.observe_pawn_for_transfer("C1", "C2")
+    assert src.ok and src.reacquired and src.attempts == 3 and dst.status == "empty"
+
+
+def test_dim_neighbor_recheck_reuses_grid_pixels(monkeypatch: pytest.MonkeyPatch) -> None:
+    board, K, dist, _, _, H = _render_synthetic_board([square_center_mm(sq) for sq in ("B1", "C2")])
+    dim = cv2.convertScaleAbs(board, alpha=0.5)
+    obs = GyroidBoardObserver(frame_provider=lambda _: dim, homography_override=H, camera_intrinsics=(K, dist))
+    observe = obs._observe_single_frame
+    refine = board_observer.refine_pawn_base_on_board
+    calls = []
+
+    def ambiguous_neighbor(*args, **kwargs):
+        result = observe(*args, **kwargs)
+        result["squares"]["B1"]["status"] = "ambiguous"
+        return result
+
+    def record_refinement(bgr, *args, **kwargs):
+        calls.append((bgr, kwargs["max_shift_mm"]))
+        return refine(bgr, *args, **kwargs)
+
+    monkeypatch.setattr(obs, "_observe_single_frame", ambiguous_neighbor)
+    monkeypatch.setattr(board_observer, "refine_pawn_base_on_board", record_refinement)
+    post = obs.verify_post_release("C1", "C2", before_neighbors_mm={"B1": (0.0, 0.0)})
+    assert post["ok"] and post["neighbor_shifts_mm"]["B1"] < 1.5
+    assert len(calls) >= 2 and calls[-1][1] == 5.0
+    assert calls[0][0] is calls[-1][0] and calls[0][0] is not dim
+
+
+@pytest.mark.parametrize("factor", [1.0, 0.5])
+def test_synthetic_post_release_detects_disturbed_neighbor(factor: float) -> None:
     b1x, b1y = square_center_mm("B1")
     c1x, c1y = square_center_mm("C1")
     d1x, d1y = square_center_mm("D1")
@@ -510,7 +623,7 @@ def test_synthetic_post_release_detects_disturbed_neighbor() -> None:
 
     state = {"img": before_img}
     obs = GyroidBoardObserver(
-        frame_provider=lambda _sz: state["img"],
+        frame_provider=lambda _sz: cv2.convertScaleAbs(state["img"], alpha=factor),
         use_world_state_fast_path=False,
         homography_override=H_p2b,
         camera_intrinsics=(K, dist),
@@ -522,6 +635,7 @@ def test_synthetic_post_release_detects_disturbed_neighbor() -> None:
     state["img"] = after_clean
     res_ok = obs.verify_post_release("C1", "C2", before_neighbors_mm=from_obs.neighbors_mm)
     assert res_ok["ok"] is True
+    assert (res_ok["exposure_gain"] > 1.0) == (factor < 1.0)
     assert res_ok["neighbors_undisturbed"] is True
     assert res_ok["max_neighbor_shift_mm"] < 1.5
 
@@ -742,3 +856,274 @@ def test_cameras_index_matching_capture_bgr_and_recorder(
     stopped = rec2.stop(timeout_s=0.5)
     assert stopped == out_mp4
     assert f"sig:{int(signal.SIGINT)}" in events
+
+
+def test_center_f1_replacement_requires_a_measured_base(monkeypatch):
+    image, K, dist, _, _, H = _render_synthetic_board([square_center_mm("F1")])
+    obs = GyroidBoardObserver(homography_override=H, camera_intrinsics=(K, dist), sleeper=lambda _: None)
+    monkeypatch.setattr(obs, "_capture_frame", lambda **_: image)
+    result = obs.verify_post_release("F1", "F1", center_piece=True, before_neighbors_mm={})
+    assert result["ok"] and result["reason"] == "replaced", result
+    monkeypatch.setattr(board_observer, "refine_pawn_base_on_board", lambda *a, **kw: None)
+    bad = obs.verify_post_release("F1", "F1", center_piece=True, before_neighbors_mm={})
+    assert not bad["ok"] and bad["failure_category"] == "centering_unverified"
+
+
+def test_luminance_rim_fallback_and_post_release_failure_distinctions() -> None:
+    """Verify Y-channel rim fallback for warm reddish-brown dark pawns while rejecting
+    blue/light/empty impostors, and confirm verify_post_release distinguishes confirmed
+    disturbance (shifted/absent), failure to observe (occluded), and release failure.
+    """
+    c1x, c1y = square_center_mm("C1")
+    c2x, c2y = square_center_mm("C2")
+    d1x, d1y = square_center_mm("D1")
+    b1x, b1y = square_center_mm("B1")
+
+    # 1. Warm reddish-brown espresso pawn (RGB=(54, 35, 25) -> BGR=(25, 35, 54)):
+    #    V = 54 > 48 fails V-channel, while Y = 39 <= 48 succeeds via guarded Y-channel fallback.
+    base_img, K, dist, rvec, tvec, H_p2b = _render_synthetic_board([(c2x, c2y)])
+    pnp = fit_board_pnp_from_frame(base_img, H_p2b, K=K, dist=dist)
+    assert pnp is not None
+
+    def _paint_3d_pawn(img: np.ndarray, cx_mm: float, cy_mm: float, bgr_col: tuple[int, int, int]) -> None:
+        ang = np.linspace(0.0, 2.0 * math.pi, 48, endpoint=False)
+        for dz_mm, rad_mm in (
+            (0.0, 9.1), (2.0, 9.1), (5.0, 7.7), (10.0, 5.2),
+            (18.0, 4.4), (24.0, 5.8), (29.0, 6.2), (34.0, 4.2),
+        ):
+            pts = np.column_stack([
+                cx_mm / 1000.0 + (rad_mm / 1000.0) * np.cos(ang),
+                cy_mm / 1000.0 + (rad_mm / 1000.0) * np.sin(ang),
+                np.full_like(ang, dz_mm / 1000.0),
+            ])
+            uv = np.rint(_project_pts(pts, rvec, tvec, K, dist)).astype(np.int32)
+            cv2.fillConvexPoly(img, uv, bgr_col)
+
+    warm_img = base_img.copy()
+    _paint_3d_pawn(warm_img, d1x, d1y, (25, 35, 54))  # RGB=(54, 35, 25)
+    rim_y = refine_pawn_base_on_board(warm_img, pnp, (d1x, d1y), adaptive_contrast=True)
+    assert rim_y is not None and rim_y["rim_channel"] == "y"
+    assert math.hypot(rim_y["x_mm"] - d1x, rim_y["y_mm"] - d1y) < 1.5
+
+    # Pure-blue (BGR=(255,0,0) -> Y=29, V=255) and dark-blue (BGR=(70,15,10)) impostors MUST fail rim fit.
+    for bad_bgr in ((255, 0, 0), (70, 15, 10), (166, 198, 212)):
+        bad_img = base_img.copy()
+        _paint_3d_pawn(bad_img, d1x, d1y, bad_bgr)
+        assert refine_pawn_base_on_board(bad_img, pnp, (d1x, d1y), adaptive_contrast=True) is None
+    # Empty square MUST fail rim fit.
+    assert refine_pawn_base_on_board(base_img, pnp, (b1x, b1y), adaptive_contrast=True) is None
+
+    # 2. Post-release diagnostics: undisturbed warm pawn (no prior-seeded recheck), absent, shifted, occluded, release failure.
+    obs_ok = GyroidBoardObserver(
+        frame_provider=lambda _sz: warm_img,
+        use_world_state_fast_path=False,
+        homography_override=H_p2b,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    res_ok = obs_ok.verify_post_release("C1", "C2", before_neighbors_mm={"D1": (0.0, 0.0)})
+    assert res_ok["ok"] is True
+    assert res_ok["failure_category"] == "verified"
+    assert res_ok["neighbor_diagnostics"]["D1"]["outcome"] == "undisturbed"
+    assert res_ok["neighbor_diagnostics"]["D1"]["direct_rim_recheck"] is False
+    assert res_ok["neighbor_diagnostics"]["D1"]["rim"]["rim_channel"] == "y"
+
+    # Absent neighbor (D1 positively empty) -> confirmed neighbor disturbance, fail-closed
+    obs_absent = GyroidBoardObserver(
+        frame_provider=lambda _sz: base_img,
+        use_world_state_fast_path=False,
+        homography_override=H_p2b,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    res_abs = obs_absent.verify_post_release("C1", "C2", before_neighbors_mm={"D1": (0.0, 0.0)})
+    assert res_abs["ok"] is False
+    assert res_abs["neighbors_undisturbed"] is False
+    assert res_abs["failure_category"] == "neighbor_disturbance"
+    assert res_abs["reason"] == "neighbors_disturbed:D1:absent"
+    assert res_abs["neighbor_diagnostics"]["D1"]["outcome"] == "disturbed_absent"
+
+    # Occluded neighbor (orange occluder on D1) -> neighbor_observation_failure, fail-closed, NEVER bypassed!
+    occ_img, _, _, _, _, _ = _render_synthetic_board([(c2x, c2y), (d1x, d1y)], occluder_sq="D1")
+    obs_occ = GyroidBoardObserver(
+        frame_provider=lambda _sz: occ_img,
+        use_world_state_fast_path=False,
+        homography_override=H_p2b,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    res_occ = obs_occ.verify_post_release("C1", "C2", before_neighbors_mm={"D1": (0.0, 0.0)})
+    assert res_occ["ok"] is False
+    assert res_occ["neighbors_undisturbed"] is False
+    assert res_occ["failure_category"] == "neighbor_observation_failure"
+    assert res_occ["reason"].startswith("neighbors_unobserved:D1:occluded:")
+    assert res_occ["neighbor_diagnostics"]["D1"]["outcome"] == "unobserved"
+    assert res_occ["neighbor_diagnostics"]["D1"]["direct_rim_recheck"] is False
+
+    # Release failure: source C1 still occupied -> release_failure
+    both_img, _, _, _, _, _ = _render_synthetic_board([(c1x, c1y), (c2x, c2y)])
+    obs_rel = GyroidBoardObserver(
+        frame_provider=lambda _sz: both_img,
+        use_world_state_fast_path=False,
+        homography_override=H_p2b,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    res_rel = obs_rel.verify_post_release("C1", "C2", before_neighbors_mm={})
+    assert res_rel["ok"] is False
+    assert res_rel["failure_category"] == "release_failure"
+    assert res_rel["reason"].startswith("from_sq_not_empty:occupied:")
+
+
+def test_post_release_rejects_single_frame_high_rmse_uniform_shift() -> None:
+    """A single noisy registration frame (high RMSE/holdout, uniform shift) is rejected and reacquired cleanly."""
+    c2x, c2y = square_center_mm("C2")
+    g2x, g2y = square_center_mm("G2")
+    clean_img, K, dist, _, _, H_p2b = _render_synthetic_board([(c2x, c2y), (g2x, g2y)])
+    # Simulate a uniform shifted/noisy frame on attempt 1, followed by clean frames.
+    shifted_img, _, _, _, _, _ = _render_synthetic_board([(c2x - 2.35, c2y - 1.97), (g2x - 2.35, g2y - 1.97)])
+    # Also craft a genuine single-frame spike that passes registration quality check.
+    spike_img, _, _, _, _, _ = _render_synthetic_board([(c2x, c2y), (g2x - 3.5, g2y - 2.0)])
+
+    call_idx = {"n": 0}
+    frames = [shifted_img, clean_img, clean_img]
+
+    class _ControlledObserver(GyroidBoardObserver):
+        def _observe_single_frame(self, bgr, req_squares, *, from_sq=None, to_sq=None, frame_path=None, include_bgr=False):
+            idx = call_idx["n"]
+            call_idx["n"] += 1
+            res = super()._observe_single_frame(
+                bgr, req_squares, from_sq=from_sq, to_sq=to_sq, frame_path=frame_path, include_bgr=include_bgr
+            )
+            if idx == 0:
+                res["grid_rmse_mm"] = 1.53
+                res["reg_info"] = {
+                    **res.get("reg_info", {}),
+                    "grid_holdout_max_mm": 3.3548,
+                    "markers": [5, 7],
+                }
+            else:
+                res["grid_rmse_mm"] = 0.52
+                res["reg_info"] = {
+                    **res.get("reg_info", {}),
+                    "grid_holdout_max_mm": 0.91,
+                    "markers": [4, 5, 6, 7],
+                }
+            return res
+
+    it = iter(frames)
+    obs = _ControlledObserver(
+        frame_provider=lambda _sz: next(it, clean_img),
+        use_world_state_fast_path=False,
+        homography_override=H_p2b,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    res = obs.verify_post_release("D1", "C2", before_neighbors_mm={"G2": (0.0, 0.0)})
+    assert res["ok"] is True
+    assert res["neighbors_undisturbed"] is True
+    assert len(res["registration_rejects"]) == 1
+    assert "grid_rmse_mm=1.530" in res["registration_rejects"][0]["reason"]
+    assert res["median_neighbor_shifts_mm"]["G2"] < 1.5
+
+    # Now verify a single-frame spike that passes registration quality is ALSO cleared by 3-frame median consensus.
+    seq2 = [spike_img, clean_img, clean_img]
+    it2 = iter(seq2)
+    obs2 = GyroidBoardObserver(
+        frame_provider=lambda _sz: next(it2, clean_img),
+        use_world_state_fast_path=False,
+        homography_override=H_p2b,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    res2 = obs2.verify_post_release("D1", "C2", before_neighbors_mm={"G2": (0.0, 0.0)})
+    assert res2["ok"] is True
+    assert res2["neighbors_undisturbed"] is True
+    assert len(res2["consensus_frames"]) == 3
+    assert res2["median_neighbor_shifts_mm"]["G2"] < 1.5
+
+
+def test_post_release_consensus_still_aborts_on_real_neighbor_displacement() -> None:
+    """A genuinely moved neighbor stays shifted across all consensus frames and still aborts."""
+    c2x, c2y = square_center_mm("C2")
+    g2x, g2y = square_center_mm("G2")
+    moved_img, K, dist, _, _, H_p2b = _render_synthetic_board([(c2x, c2y), (g2x + 6.5, g2y)])
+    obs = GyroidBoardObserver(
+        frame_provider=lambda _sz: moved_img,
+        use_world_state_fast_path=False,
+        homography_override=H_p2b,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    res = obs.verify_post_release("D1", "C2", before_neighbors_mm={"G2": (0.0, 0.0)})
+    assert res["ok"] is False
+    assert res["failure_category"] == "neighbor_disturbance"
+    assert res["neighbors_undisturbed"] is False
+    assert len(res["consensus_frames"]) == 3
+    assert res["median_neighbor_shifts_mm"]["G2"] > 4.5
+    assert any(item.startswith("G2:shifted_") for item in res["confirmed_disturbed_neighbors"])
+
+
+def test_destination_specular_retry_margin_accepts_border_glare_and_fails_closed(monkeypatch) -> None:
+    """Sub-3% destination specular border with zero adjacent overlap verifies via
+    template+rim; >=3% occluder or nonzero adjacent overlap still fails closed."""
+    f1x, f1y = square_center_mm("F1")
+    image, K, dist, _, _, H = _render_synthetic_board([(f1x, f1y)])
+    obs = GyroidBoardObserver(
+        use_world_state_fast_path=False,
+        homography_override=H,
+        camera_intrinsics=(K, dist),
+        sleeper=lambda _: None,
+    )
+    obs._ensure_gyroid_profile()
+    import gyroid.pawn_inventory as pi
+    import gyroid.square_observation as sq_obs
+    import numpy as np
+
+    def _run_case(occ_frac: float, foreign_frac: float, adj_overlap: float) -> dict:
+        def _fake_observe(**_kw):
+            return {
+                "registration": {"valid": True, "grid_max_mm": 0.52},
+                "squares": {
+                    "F1": {
+                        "state": "unknown",
+                        "occupancy": "occluded",
+                        "reason": "partial_occlusion",
+                        "candidate_count": 1,
+                        "surface": {
+                            "occluder_fraction": occ_frac,
+                            "foreign_fraction": foreign_frac,
+                            "adjacent_pawn_overlap_fraction": adj_overlap,
+                        },
+                    }
+                },
+            }
+
+        monkeypatch.setattr(sq_obs, "observe_overhead_squares", _fake_observe)
+        monkeypatch.setattr(pi, "geometry", lambda *_a, **_kw: {})
+        monkeypatch.setattr(pi, "templates", lambda *_a, **_kw: {})
+        monkeypatch.setattr(
+            pi,
+            "detect_projected",
+            lambda *_a, **_kw: ({"F1": ("dark", np.array([0.0, 0.0], dtype=np.float64))}, {}),
+        )
+        monkeypatch.setattr(
+            board_observer,
+            "refine_pawn_base_on_board",
+            lambda *_a, **_kw: {"x_mm": f1x, "y_mm": f1y, "rim_rmse_mm": 0.35, "n_inliers": 48},
+        )
+        res = obs._observe_single_frame(image, ["F1"], from_sq="D1", to_sq="F1")
+        return res["squares"]["F1"]
+
+    ok_sq = _run_case(0.0185, 0.0185, 0.0)
+    assert ok_sq["status"] == "occupied"
+    assert ok_sq["reason"] == "template_and_rim"
+
+    bad_occ = _run_case(0.032, 0.0185, 0.0)
+    assert bad_occ["status"] == "occluded"
+
+    bad_foreign = _run_case(0.0185, 0.031, 0.0)
+    assert bad_foreign["status"] == "occluded"
+
+    bad_adj = _run_case(0.012, 0.012, 0.01)
+    assert bad_adj["status"] == "occluded"

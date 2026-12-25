@@ -381,7 +381,14 @@ def _make_harness(
     return bcal, world, bus, arm, phases
 
 
+@pytest.fixture()
+def no_default_pickup_offset(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Start from exactly the error a test sets up, not one shifted by the bench's pickup calibration."""
+    monkeypatch.setattr(chess_transfer, "RELEASE_PROFILE_PATH", tmp_path / "no_release_profile.json")
+
+
 @pytest.mark.parametrize("src,dst", [("D1", "D2"), ("D2", "D1")])
+@pytest.mark.usefixtures("no_default_pickup_offset")
 def test_guided_preclose_multistep_converges_from_transfer4_5mm_error(
     tmp_path: Path, src: str, dst: str
 ) -> None:
@@ -435,6 +442,7 @@ def test_guided_preclose_multistep_converges_from_transfer4_5mm_error(
 
 
 @pytest.mark.parametrize("src,dst", [("D1", "D2"), ("D2", "D1")])
+@pytest.mark.usefixtures("no_default_pickup_offset")
 def test_guided_preclose_backlash_hysteresis_and_deadband_converge(
     tmp_path: Path, src: str, dst: str
 ) -> None:
@@ -525,6 +533,7 @@ def test_guided_preclose_stall_retry_escalates_backlash_takeup_and_converges(tmp
     assert pa["final_error_mm"] <= 1.5
 
 
+@pytest.mark.usefixtures("no_default_pickup_offset")
 def test_align_pose_yaw_and_yaw_lag_recovery_and_jammed_yaw_abort(tmp_path: Path) -> None:
     """Verifies align_pose_yaw helper, yaw-only recovery on lag, and fail-closed on jammed yaw."""
     bcal = board_calibration.load_board_calibration()
@@ -596,6 +605,7 @@ def test_align_pose_yaw_and_yaw_lag_recovery_and_jammed_yaw_abort(tmp_path: Path
     assert r_jam["state"]["awake"] is False
 
 
+@pytest.mark.usefixtures("no_default_pickup_offset")
 def test_fresh_reacquisition_recovers_inconsistent_spread_and_stale_frames(tmp_path: Path) -> None:
     """Reproduces transfer4's preclose_frame_spread_exceeded on recheck and verifies fresh recovery."""
     bcal, world, bus, arm, phases = _make_harness(
@@ -854,6 +864,7 @@ def test_invalid_observations_and_gates_fail_closed_with_safe_retreat(
     assert receipt["state"]["awake"] is False
 
 
+@pytest.mark.usefixtures("no_default_pickup_offset")
 def test_invalid_arguments_and_neighbor_bounds_fail_closed(tmp_path: Path) -> None:
     """Invalid control arguments raise ValueError pre-motion; neighbor collision aborts safely."""
     bcal, world, bus, arm, phases = _make_harness(
@@ -966,3 +977,47 @@ def test_estop_during_guided_align_halts_immediately_without_extra_motion(tmp_pa
     assert "unfold_return" not in [p[0] for p in phases]
     assert "grasp_close" not in [p[0] for p in phases]
     assert receipt["state"]["estop_triggered"] is True
+
+
+@pytest.mark.parametrize("neighbor_mm,refused", [((-6.95, -2.43), True), ((6.0, 0.0), False)])
+def test_default_pickup_offset_keeps_the_neighbor_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, neighbor_mm: tuple[float, float], refused: bool
+) -> None:
+    """The offset applied by default must be reported, and a step too near a neighbor still refused."""
+    bcal, world, bus, arm, phases = _make_harness(
+        tmp_path, src_sq="D1", dst_sq="D2", start_offset_mm=(0.0, 0.0), overhead_bias_mm=(17.5, 0.0)
+    )
+    world.neighbors_mm = {"E1": neighbor_mm}
+    wobs = _GuidedWristObserver(world, bcal, bus=bus)
+    profile = tmp_path / "profile.json"
+    profile.write_text(json.dumps({
+        "board_id": bcal.calibration_id,
+        "wrist_id": wobs.calibration.calibration_id,
+        "pickup_by_square_mm": {"D1": [-0.95, -2.43]},
+    }), encoding="utf-8")
+    monkeypatch.setattr(chess_transfer, "RELEASE_PROFILE_PATH", profile)
+    look = wobs.check_preclose_alignment
+
+    def push_toward_neighbor(arm_arg: SO101Arm, **kwargs: Any) -> WristAlignmentResult:
+        res = look(arm_arg, **kwargs)
+        res.df_err_mm, res.dr_err_mm = -8.5, 0.0
+        res.applied_df_mm, res.applied_dr_mm = 5.5, 0.0
+        return res
+
+    monkeypatch.setattr(wobs, "check_preclose_alignment", push_toward_neighbor)
+    try:
+        receipt = chess_transfer.run_observed_transfer(
+            arm, from_sq="D1", to_sq="D2", observer=_GuidedOverheadObserver(world), wrist_observer=wobs,
+            use_wrist=True, board_cal=bcal, speed_scale=30.0,
+        )
+    finally:
+        arm.disconnect()
+    pa = receipt["pickup_alignment"]
+    assert pa["approach_bias_source"] == "exact_square"
+    assert pa["approach_bias_mm"] == [-0.95, -2.43]
+    assert receipt["ok"] is False and "grasp_close" not in [p[0] for p in phases]
+    if refused:
+        assert receipt["error"] == "preclose_correction_out_of_bounds"
+        assert (pa["stop_reason"], pa["steps_executed"]) == ("out_of_bounds", 0)
+    else:
+        assert pa["steps_executed"] == 1  # a clear neighbor does not block the step

@@ -1,0 +1,102 @@
+{
+  "calibration_id": "wrist_calibration_v2_20261218",
+  "updated_utc": "2026-12-18T03:18:00+00:00",
+  "camera_id": "innomaker_312",
+  "unique_id": "0x31200000ffff001",
+  "video_size": "1280x720",
+  "pixel_format": "uyvy422",
+  "framerate": 10,
+  "exposure_latency_s": 0.075,
+  "pre_close": {
+    "working_height_z_mm": 48.0,
+    "fk_z_ref_mm": 40.0,
+    "u_head_0": 526.12,
+    "ku_df_px_per_mm": 5.79,
+    "ku_dz_px_per_mm": 3.32,
+    "v_head_0": 411.81,
+    "kv_dr_px_per_mm": -6.87,
+    "kv_dz_px_per_mm": -0.97,
+    "kernel_scale": 1.08,
+    "min_match_score": 0.38,
+    "search_half_u_px": 65,
+    "search_half_v_px": 70,
+    "max_correction_mm": 5.5,
+    "deadband_mm": 0.7,
+    "max_frame_spread_mm": 1.4,
+    "validation": {
+      "samples": 7,
+      "squares": ["E2"],
+      "rmse_file_mm": 0.11,
+      "rmse_rank_mm": 0.09,
+      "loop_closure_file_mm": 0.17
+    }
+  },
+  "grasp_verify": {
+    "min_jaw_gap_px": 18.0,
+    "plinth_min_gap_px": 80.0,
+    "max_pinch_p25_v": 112.0,
+    "min_jaw_pad_area_px": 2000,
+    "neutral_plinth_aperture_min_pct": 7.0,
+    "neutral_plinth_aperture_max_pct": 8.6,
+    "neutral_lift_ref_min_pct": 7.0,
+    "neutral_lift_ref_max_pct": 8.6,
+    "neutral_pad_validation": {
+      "date": "2026-12-22",
+      "pad_material": "black_silicone",
+      "measured_held_gripper_pct": 7.578,
+      "measured_held_gripper_pct_range": [7.51, 7.578],
+      "measured_gap_px_range": [117.0, 123.0],
+      "profiled_roundtrip": {
+        "D1->F1": {
+          "receipt": "04_D1_to_F1_profiled",
+          "ok": true,
+          "held_gripper_pct": 7.578,
+          "gap_px": [120.0, 120.0],
+          "to_error_mm": 4.931,
+          "max_neighbor_shift_mm": 0.206
+        },
+        "F1->D1": {
+          "receipt": "05c_F1_to_D1_profiled",
+          "held_gripper_pct": 7.51,
+          "gap_px": [117.0, 118.0],
+          "to_df_mm": 0.023,
+          "to_dr_mm": -0.749,
+          "to_error_mm": 0.749,
+          "max_neighbor_shift_mm": 0.043,
+          "visual_note": "G2 flagged partial_occlusion glare under mirek=320/br=55; visually verified intact in 05c_final_overhead.jpg"
+        }
+      },
+      "live_receipts": [
+        "01_D1_to_F1",
+        "02b_F1_to_D1_profiled",
+        "04_D1_to_F1_profiled",
+        "05c_F1_to_D1_profiled"
+      ]
+    },
+    "validation": {
+      "samples": 13,
+      "correct": 13
+    }
+  },
+  "held_pawn": {
+    "u_edge_0_plinth": 583.0,
+    "su_held_px_per_mm": 10.6,
+    "v_base_0_plinth": 435.0,
+    "sv_held_px_per_mm": 8.57,
+    "u_edge_0_waist": 583.0,
+    "waist_hang_px_per_mm": 8.5,
+    "waist_rank_gain": 0.40,
+    "waist_place_z_lift_gain": 0.5,
+    "waist_place_z_lift_max_mm": 4.0,
+    "min_edge_gx": 28.0,
+    "min_right_bg_v": 74.0,
+    "neutral_min_rim_diameter_px": 80.0,
+    "max_frame_spread_mm": 1.2,
+    "max_uncertainty_mm": 1.8,
+    "validation": {
+      "ground_truth_transfers": 4,
+      "rmse_file_mm": 0.24,
+      "cross_pose_repeatability_mm": 0.22
+    }
+  }
+}

@@ -1,0 +1,75 @@
+{
+  "schema": "sim2claw.bench_registration_regression.v1",
+  "reserved": {
+    "held_a": {
+      "points": 8,
+      "archived_rms_px": [
+        3.229,
+        5.426
+      ],
+      "native_rms_px": [
+        3.289,
+        5.543
+      ]
+    },
+    "held_b": {
+      "points": 13,
+      "archived_rms_px": [
+        11.997,
+        20.037
+      ],
+      "native_rms_px": [
+        12.068,
+        20.071
+      ]
+    },
+    "repeat": {
+      "points": 11,
+      "archived_rms_px": [
+        3.844,
+        5.431
+      ],
+      "native_rms_px": [
+        3.869,
+        5.474
+      ]
+    },
+    "unloaded_probe_middle": {
+      "points": 10,
+      "archived_rms_px": [
+        12.587,
+        24.456
+      ],
+      "native_rms_px": [
+        12.597,
+        24.471
+      ]
+    }
+  },
+  "july_adjacent_pitch_mm": [
+    [
+      41.924,
+      42.317,
+      41.894
+    ],
+    [
+      41.921,
+      42.243,
+      41.767
+    ],
+    [
+      41.947,
+      42.278,
+      41.781
+    ]
+  ],
+  "december_rim_conditional_mm": [
+    41.841,
+    42.039,
+    41.741,
+    42.023
+  ],
+  "december_grid_inliers": 26,
+  "rms_tolerance_px": 0.05,
+  "length_tolerance_mm": 0.1
+}

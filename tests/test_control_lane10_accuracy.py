@@ -249,6 +249,43 @@ def test_arm_trim_preserved_across_gripper_only_and_carried_on_local_descent(tmp
     assert arm._last_trim_arm_targets is None
 
 
+def test_bend_only_approach_compensates_lag_once_after_full_hover(tmp_path: Path) -> None:
+    cal = load_calibration()
+    lag = {"shoulder_lift": 10, "elbow_flex": 2, "wrist_flex": 0}
+    bus = _LaggingArmBus(lag)
+    arm = SO101Arm(bus=bus, telemetry_root=tmp_path)
+    arm.wake(torque_ramp_s=0.0)
+    hover = solve_square_ik("F1", z_offset_m=IK_APPROACH_Z_M, gripper_pct=24.0)
+    arm.move_trajectory([("hover", hover, 0.04)], record=False, trim_phases={"hover"}, trim_settle_s=0)
+    goal = solve_square_ik("F1", z_offset_m=0.020, seed_deg=hover, gripper_pct=24.0)
+    bend = {j: goal[j] for j in lag}
+    approach = {j: goal[j] - lag[j] * 360 / 4095 for j in lag}
+    bus.goal_writes.clear()
+    result = arm.move_trajectory(
+        [("down", bend, 0.04)], record=False, trim_phases={"down"}, trim_settle_s=0,
+        trim_approach={"down": approach},
+    )
+    assert result["ok"]
+    assert all(set(cmd) <= set(lag) for cmd in bus.goal_writes)
+    desired = {j: user_to_raw(j, bend[j], cal) for j in lag}
+    assert bus.goal_writes[-1] == {j: desired[j] - lag[j] for j in lag}
+    assert {j: bus.read_positions_raw()[j] for j in lag} == desired
+    assert arm._last_trim_arm_targets == bend
+
+
+def test_invalid_trim_approach_rejected_before_wake(tmp_path: Path) -> None:
+    bus = _LaggingArmBus({})
+    arm = SO101Arm(bus=bus, telemetry_root=tmp_path)
+    for joint, phase, value in (("gripper", "down", 1), ("shoulder_lift", "other", 1),
+                                ("shoulder_lift", "down", 12)):
+        with pytest.raises(ValueError, match="Approach"):
+            arm.move_trajectory(
+                [("down", {joint: 0.0}, 0.04)], trim_phases={"down"},
+                trim_approach={phase: {joint: value}},
+            )
+    assert not bus.goal_writes
+
+
 def test_arm_never_unclamps_stalled_gripper_across_hold_segments(tmp_path: Path) -> None:
     """Verify consecutive segments holding gripper=0% never write actual stalled width (unclamping pawn)."""
     jcal = load_calibration()

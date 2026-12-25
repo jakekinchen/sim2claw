@@ -13,10 +13,12 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, TextIO
+from uuid import uuid4
 
 if TYPE_CHECKING:
     from .trajectory import TimedMotion
 
+from .goal_events import GoalEvents
 from .poses import (
     JOINTS,
     MOTOR_IDS,
@@ -36,8 +38,11 @@ WAKE_INITIAL_TORQUE_LIMIT = 150
 SOFT_SLEEP_TORQUE_STEPS: tuple[int, ...] = (600, 350, 180, 90, 40, 0)
 DEFAULT_MOTION_ACCELERATION = 40
 DEFAULT_MOTION_VELOCITY = 600
-TRIM_MOTION_VELOCITY = 180
-MIN_SEGMENT_VELOCITY = 80
+SLOW_SEGMENT_ACCELERATION = 14
+SLOW_SEGMENT_VELOCITY_THRESHOLD = 120.0
+TRIM_MOTION_ACCELERATION = 12
+TRIM_MOTION_VELOCITY = 70
+MIN_SEGMENT_VELOCITY = 28
 MAX_SEGMENT_VELOCITY = 1400
 SEGMENT_VELOCITY_HEADROOM = 1.80
 TELEMETRY_SAMPLE_HZ = 10.0
@@ -361,6 +366,8 @@ class SO101Arm:
         self._last_state: ArmState | None = None
         self._cached_raw: dict[str, int] | None = None
         self._encoder_sample: tuple[float, dict[str, int]] | None = None
+        self._encoder_session = str(uuid4())
+        self._encoder_history: deque[tuple[float, float, dict[str, int]]] = deque(maxlen=128)
         self._pose_history: deque[tuple[float, dict[str, float]]] = deque(maxlen=600)
         self._last_trim_bias_raw: dict[str, int] | None = None
         self._last_trim_arm_targets: dict[str, float] | None = None
@@ -393,15 +400,36 @@ class SO101Arm:
                     self._busy, self._active_action = prev_busy, prev_action
 
     @contextmanager
-    def _telemetry_writer(self, record: bool) -> Iterator[tuple[Path | None, TextIO | None]]:
+    def _telemetry_writer(
+        self, record: bool, t_origin: float,
+    ) -> Iterator[tuple[Path | None, TextIO | None, GoalEvents | None]]:
         if not record:
-            yield None, None
+            yield None, None, None
             return
         utc_ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
         path = self.telemetry_root / utc_ts / "telemetry.jsonl"
         path.parent.mkdir(parents=True, exist_ok=True)
-        with path.open("w", encoding="utf-8") as fh:
-            yield path, fh
+        events = GoalEvents(path, t_origin, self.mode, self.calibration)
+        try:
+            with path.open("w", encoding="utf-8") as fh:
+                yield path, fh, events
+        except BaseException:
+            events.outcome = "failed"
+            raise
+        finally:
+            events.save()
+
+    def _write_trajectory_goal(
+        self, cmd: Mapping[str, int], events: GoalEvents | None, stage: str, index: int,
+    ) -> None:
+        started = (time.time(), time.monotonic()) if events is not None else None
+        outcome = "failed"
+        try:
+            self.bus.write_goal_raw(cmd)
+            outcome = "returned"
+        finally:
+            if events is not None:
+                events.goal(stage, index, cmd, outcome, started)
 
     def _build_state(
         self,
@@ -474,16 +502,50 @@ class SO101Arm:
         """Only a completed present-position bus read can update this sample."""
         return self._read_encoder_snapshot(timed=timed)[0]
 
-    def _read_encoder_snapshot(self, *, timed: TimedMotion | None = None) -> tuple[dict[str, int], float]:
+    def _read_encoder_snapshot(
+        self, *, timed: TimedMotion | None = None, events: GoalEvents | None = None,
+        stage: str = "start", index: int = 0, telemetry_step: int | None = None,
+    ) -> tuple[dict[str, int], float]:
         """Return this read and its acquisition time together, even under concurrent polling."""
+        session = self._encoder_session
         raw = self.bus.read_positions_raw()
         stamp, mono = time.time(), time.monotonic()
         with self._state_lock:
+            if session == self._encoder_session and (
+                not self._encoder_history or mono > self._encoder_history[-1][1]
+            ):
+                if self._encoder_history:
+                    wall, previous, _ = self._encoder_history[-1]
+                    if stamp <= wall or abs((stamp - wall) - (mono - previous)) > 0.03:
+                        self._reset_encoder_history()
+                self._encoder_history.append((stamp, mono, dict(raw)))
             if self._encoder_sample is None or stamp > self._encoder_sample[0]:
                 self._encoder_sample = stamp, dict(raw)
         if timed is not None:
             timed.sample(raw, stamp, mono)
+        if events is not None:
+            events.add("encoder", clock=(stamp, mono), stage=stage, index=index,
+                       telemetry_step=telemetry_step, raw=dict(raw))
         return raw, stamp
+
+    def _reset_encoder_history(self) -> None:
+        # Caller holds _state_lock. Never span a disconnect or a wall-clock step.
+        self._encoder_session = str(uuid4())
+        self._encoder_history.clear()
+
+    def encoder_history(self) -> dict[str, Any]:
+        """Cached present-position reads only. Camera consumers never poll the motor bus."""
+        with self._state_lock:
+            session = self._encoder_session
+            rows = tuple(self._encoder_history)
+        now = time.monotonic()
+        return {
+            "session": session,
+            "samples": [
+                {"timestamp": stamp, "monotonic": mono, "positions": pose_raw_to_user(raw, self.calibration)}
+                for stamp, mono, raw in rows if 0 <= now - mono <= 1.0
+            ],
+        }
 
     def encoder_sample(self) -> dict[str, Any] | None:
         with self._state_lock:
@@ -625,6 +687,7 @@ class SO101Arm:
             self._last_state = None
             self._cached_raw = None
             self._encoder_sample = None
+            self._reset_encoder_history()
 
     def read_state(self, *, use_cache_if_busy: bool = False) -> ArmState:
         with self._state_lock:
@@ -751,11 +814,12 @@ class SO101Arm:
         timed: TimedMotion | None = None,
         segment_end: float = 0.0,
         cancelled: Callable[[], bool] | None = None,
+        events: GoalEvents | None = None,
     ) -> tuple[int, bool]:
         move_joints = [self._validate_joint(j) for j in targets]
         if not move_joints or self._abort_event.is_set():
             return step_start, self._abort_event.is_set()
-        actual_start_raw = self.read_encoders()
+        actual_start_raw = self._read_encoder_snapshot(events=events)[0]
         self.record_pose_sample(raw=actual_start_raw)
         start_raw = dict(actual_start_raw)
         if initial_cmd_raw:
@@ -787,16 +851,27 @@ class SO101Arm:
             # A timed hold keeps its requested setpoint even if the encoder lags.
             start_raw.update({j: target_raw_state[j] for j in move_joints})
         steps = max(1, int(round(max(0.0, duration_s) * hz)))
+        if events is not None:
+            events.current.update(start_raw=dict(start_raw), goal_raw=dict(goal_raw), steps=steps)
         dt = (duration_s / steps) if duration_s > 0 else 0.0
 
         effective_dur = max(duration_s, 0.05)
-        seg_accel = {j: DEFAULT_MOTION_ACCELERATION for j in move_joints}
+        v_peak_raw = {
+            j: (math.pi / 2.0) * abs(goal_raw[j] - start_raw[j]) / effective_dur
+            for j in move_joints
+        }
+        seg_accel = {
+            j: SLOW_SEGMENT_ACCELERATION
+            if 0.0 < v_peak_raw[j] < SLOW_SEGMENT_VELOCITY_THRESHOLD
+            else DEFAULT_MOTION_ACCELERATION
+            for j in move_joints
+        }
         seg_vel = {
             j: max(
                 MIN_SEGMENT_VELOCITY,
                 min(
                     MAX_SEGMENT_VELOCITY,
-                    int(round(((math.pi / 2.0) * abs(goal_raw[j] - start_raw[j]) / effective_dur) * SEGMENT_VELOCITY_HEADROOM)),
+                    int(round(v_peak_raw[j] * SEGMENT_VELOCITY_HEADROOM)),
                 ),
             )
             for j in move_joints
@@ -852,16 +927,20 @@ class SO101Arm:
                     if self._abort_event.is_set() or (cancelled and cancelled()):
                         aborted = True
                         return step_num, True
-                    self.bus.write_goal_raw(cmd)
+                    self._write_trajectory_goal(cmd, events, "interpolate", i)
                     if timed is not None:
                         timed.written(cmd)
                     if "gripper" in cmd:
                         self._last_gripper_goal_raw = int(cmd["gripper"])
                     last_sent_cmd = dict(cmd)
                     sent_any = True
+                elif events is not None:
+                    events.goal("interpolate", i, cmd, "coalesced")
                 sample_due = timed is not None or i == 1 or i == steps or i % sample_stride == 0
                 if sample_due:
-                    raw, encoder_timestamp = self._read_encoder_snapshot(timed=timed)
+                    raw, encoder_timestamp = self._read_encoder_snapshot(
+                        timed=timed, events=events, stage="interpolate", index=i, telemetry_step=step_num + 1,
+                    )
                     self.record_pose_sample(raw=raw)
                 if record_fh is not None and sample_due:
                     if i == steps and not self._abort_event.is_set():
@@ -911,10 +990,16 @@ class SO101Arm:
             self._ensure_awake(check_joints=active, wake_joints=active if joints is not None else None)
             if self._abort_event.is_set():
                 return self.read_state()
-            with self._telemetry_writer(record) as (_, fh):
+            origin = time.monotonic()
+            with self._telemetry_writer(record, origin) as (_, fh, events):
+                if events is not None:
+                    events.begin(phase, targets, duration_s, hz)
                 _, aborted = self._interpolate_segment(
-                    targets, duration_s, hz, phase, self.bus.read_positions_raw(), record_fh=fh, t_origin=time.monotonic()
+                    targets, duration_s, hz, phase, self.bus.read_positions_raw(), record_fh=fh,
+                    t_origin=origin, events=events,
                 )
+                if events is not None:
+                    events.outcome = "aborted" if aborted else "completed"
             if not hold and not aborted:
                 self.sleep()
         return self.read_state()
@@ -942,6 +1027,7 @@ class SO101Arm:
         settle_s: float = 0.14,
         initial_cmd_raw: Mapping[str, int] | None = None,
         timed: TimedMotion | None = None,
+        events: GoalEvents | None = None,
     ) -> bool:
         """Closed-loop static settle trim on arm joints (JOINTS[:5] only; never touches gripper)."""
         arm_joints = [j for j in JOINTS[:5] if j in targets]
@@ -961,15 +1047,21 @@ class SO101Arm:
                         cmd_raw[j] = max(cal_j.range_min, min(cal_j.range_max, cand))
         wrote_trim = False
         last_pass_nudged = False
+        prev_errors: dict[str, int] = {}
+        prev_actual: dict[str, int] = {}
+        reversed_joints: set[str] = set()
+        near_deadband = max(2, tol_ticks + 1)
         try:
-            for _ in range(max_passes):
+            for attempt in range(1, max_passes + 1):
                 if self._abort_event.is_set():
                     self._last_settle_trim_raw = dict(cmd_raw)
                     return True
                 if settle_s > 0 and self._abort_event.wait(settle_s):
                     self._last_settle_trim_raw = dict(cmd_raw)
                     return True
-                actual = self.read_encoders(timed=timed)
+                actual = self._read_encoder_snapshot(
+                    timed=timed, events=events, stage="trim", index=attempt,
+                )[0]
                 self.record_pose_sample(raw=actual)
                 if timed is not None:
                     if timed.interrupted() or time.monotonic() + settle_s >= timed.deadline:
@@ -984,7 +1076,14 @@ class SO101Arm:
                     err = errors[j]
                     if abs(err) <= tol_ticks:
                         continue
-                    delta = max(-max_nudge, min(max_nudge, int(round(0.75 * err))))
+                    if j in prev_errors and prev_errors[j] * err < 0:
+                        reversed_joints.add(j)
+                        if abs(err) <= near_deadband:
+                            continue
+                    if j in prev_actual and actual[j] == prev_actual[j] and abs(err) <= near_deadband:
+                        continue
+                    gain = 0.40 if j in reversed_joints else 0.75
+                    delta = max(-max_nudge, min(max_nudge, int(round(gain * err))))
                     if delta == 0:
                         delta = 1 if err > 0 else -1
                     cal_j = self.calibration[j]
@@ -999,15 +1098,19 @@ class SO101Arm:
                     last_pass_nudged = False
                     break
 
+                for j in nudged:
+                    prev_errors[j] = errors[j]
+                    prev_actual[j] = actual[j]
+
                 if not wrote_trim:
                     self.bus.write_motion_profile(
-                        acceleration={j: DEFAULT_MOTION_ACCELERATION for j in arm_joints},
+                        acceleration={j: TRIM_MOTION_ACCELERATION for j in arm_joints},
                         velocity={j: TRIM_MOTION_VELOCITY for j in arm_joints},
                     )
                     wrote_trim = True
                 if self._abort_event.is_set() or (timed is not None and timed.interrupted()):
                     return True
-                self.bus.write_goal_raw(nudged)
+                self._write_trajectory_goal(nudged, events, "trim", attempt)
                 if timed is not None:
                     timed.written(nudged)
                 with self._state_lock:
@@ -1036,8 +1139,29 @@ class SO101Arm:
         hz: float = 50.0,
         trim_phases: Collection[str] | None = None,
         trim_settle_s: float = 0.14,
+        trim_approach: Mapping[str, Mapping[str, float]] | None = None,
+        precise_trim_phases: Collection[str] = (),
     ) -> dict[str, Any]:
         trim_set = set(trim_phases) if trim_phases is not None else set()
+        # An approach is an interpolation endpoint only. The physical target
+        # for settling and caching stays in segments. Validate before wake.
+        approach_bias: dict[str, dict[str, int]] = {}
+        if trim_approach:
+            for phase, approach in trim_approach.items():
+                matches = [targets for name, targets, _ in segments if name == phase]
+                if phase not in trim_set or len(matches) != 1:
+                    raise ValueError("Approach requires a unique trimmed phase")
+                targets = matches[0]
+                if not approach or set(approach) != set(targets) or not set(approach) <= set(JOINTS[:5]):
+                    raise ValueError("Approach must match an arm-only segment")
+                bias = {
+                    j: user_to_raw(j, approach[j], self.calibration)
+                    - user_to_raw(j, targets[j], self.calibration)
+                    for j in targets
+                }
+                if max(map(abs, bias.values())) > 40:
+                    raise ValueError("Approach exceeds trim range")
+                approach_bias[phase] = bias
         with self._action("move_trajectory"):
             self._ensure_awake()
             t_origin = time.monotonic()
@@ -1054,7 +1178,7 @@ class SO101Arm:
             last_trim_bias_raw = (
                 dict(self._last_trim_bias_raw) if self._last_trim_bias_raw is not None else None
             )
-            with self._telemetry_writer(record) as (telemetry_path, fh):
+            with self._telemetry_writer(record, t_origin) as (telemetry_path, fh, events):
                 for phase_name, targets, duration_s in segments:
                     if self._abort_event.is_set():
                         aborted = True
@@ -1089,19 +1213,32 @@ class SO101Arm:
                                 <= 30.0
                             ):
                                 seg_goal_bias = last_trim_bias_raw
+                    if phase_name in approach_bias:
+                        # The planner already used measured hover error. Never
+                        # add a stale static bias to that compensation.
+                        seg_goal_bias = approach_bias[phase_name]
+                    if events is not None:
+                        events.begin(phase_name, targets, duration_s, hz)
                     step_num, aborted = self._interpolate_segment(
                         eff_targets, duration_s, hz, phase_name, target_raw_state,
                         record_fh=fh, step_start=step_num, t_origin=t_origin,
                         initial_cmd_raw=seg_initial_cmd,
-                        goal_bias_raw=seg_goal_bias,
+                        goal_bias_raw=seg_goal_bias, events=events,
                     )
                     if aborted:
                         break
                     if phase_name in trim_set:
+                        if events is not None:
+                            events.trimming = True
+                            events.add("trim_start", settle_s=trim_settle_s,
+                                       tol_ticks=0 if phase_name in precise_trim_phases else 1)
                         aborted = self._settle_trim_arm(
                             targets,
                             settle_s=trim_settle_s,
+                            tol_ticks=0 if phase_name in precise_trim_phases else 1,
+                            max_passes=6 if phase_name in precise_trim_phases else 4,
                             initial_cmd_raw=target_raw_state if seg_goal_bias is not None else None,
+                            events=events,
                         )
                         trimmed_raw = dict(self._last_settle_trim_raw)
                         if aborted:
@@ -1121,10 +1258,14 @@ class SO101Arm:
                         else:
                             last_trimmed_arm_targets = None
                             last_trim_bias_raw = None
-                    elif eff_targets is targets:
+                    elif arm_keys and eff_targets is targets:
                         last_trimmed_arm_targets = None
                         last_trim_bias_raw = None
+                    if events is not None:
+                        events.end_segment("completed")
                     phases_completed += 1
+                if events is not None:
+                    events.outcome = "aborted" if aborted else "completed"
             if aborted or not hold_end:
                 self._clear_trim_carry(clear_gripper=True)
             elif last_trimmed_arm_targets is not None and last_trim_bias_raw is not None:
